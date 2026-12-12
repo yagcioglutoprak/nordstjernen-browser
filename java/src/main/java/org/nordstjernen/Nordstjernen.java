@@ -1,6 +1,6 @@
 /* Nordstjernen — Java embedding API entry point.
  * Copyright 2026 Andreas Røsdal
- * SPDX-License-Identifier: LicenseRef-NSL-1.0
+ * SPDX-License-Identifier: LicenseRef-NSL-1.0 OR GPL-3.0-or-later
  */
 
 package org.nordstjernen;
@@ -121,8 +121,9 @@ public final class Nordstjernen {
 
     static native String nativeLinks(long handle);
 
-    static native byte[] nativeRenderRgba(long handle, int scrollX, int scrollY,
-                                          int width, int height, double scale);
+    static native int nativeRenderArgb(long handle, int scrollX, int scrollY,
+                                       int width, int height, double scale,
+                                       java.nio.ByteBuffer pixels);
 
     static native int nativeRenderImage(long handle, String path);
 

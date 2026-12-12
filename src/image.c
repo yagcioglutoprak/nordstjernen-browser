@@ -1,6 +1,6 @@
 /* Nordstjernen — image cache (PNG/JPEG/GIF/SVG).
  * Copyright 2026 Andreas Røsdal
- * SPDX-License-Identifier: LicenseRef-NSL-1.0
+ * SPDX-License-Identifier: LicenseRef-NSL-1.0 OR GPL-3.0-or-later
  */
 
 #include "image.h"
@@ -20,6 +20,9 @@ ns_image_builtin_supports_mime(const char *bare)
 #ifdef NS_HAVE_AVIF
     if (g_str_equal(bare, "image/avif")) return TRUE;
 #endif
+#ifdef NS_HAVE_JXL
+    if (g_str_equal(bare, "image/jxl")) return TRUE;
+#endif
     return FALSE;
 }
 #include <math.h>
@@ -38,17 +41,22 @@ ns_image_mime_blocked_on_platform(const char *bare)
            g_str_equal(bare, "image/heif")  ||
            g_str_equal(bare, "image/heic")  ||
            g_str_equal(bare, "image/heif-sequence") ||
-           g_str_equal(bare, "image/heic-sequence") ||
-           g_str_equal(bare, "image/jxl");
+           g_str_equal(bare, "image/heic-sequence")
+#ifndef NS_HAVE_JXL
+           || g_str_equal(bare, "image/jxl")
+#endif
+           ;
 }
 
 static gboolean
 ns_image_bytes_blocked_on_platform(const guchar *data, gsize len)
 {
     if (!data || len < 12) return FALSE;
+#ifndef NS_HAVE_JXL
     if (memcmp(data, "\xFF\x0A", 2) == 0) return TRUE;
     if (memcmp(data, "\x00\x00\x00", 3) == 0 &&
         memcmp(data + 4, "JXL ", 4) == 0) return TRUE;
+#endif
     if (memcmp(data + 4, "ftyp", 4) != 0) return FALSE;
     static const char *const brands[] = {
         "avif", "avis", "heic", "heix", "hevc", "hevx",
@@ -104,6 +112,7 @@ ns_image_free(gpointer p)
     g_free(img->timing_allow_origin);
     g_free(img->error);
     if (img->render_surface) cairo_surface_destroy(img->render_surface);
+    if (img->svg_source) g_bytes_unref(img->svg_source);
     if (img->anim_frames) g_array_free(img->anim_frames, TRUE);
     else ns_texture_unref(img->texture);
     g_free(img);
@@ -168,9 +177,11 @@ ns_image_cache_purge(ns_image_cache *cache, ns_image *img)
         cairo_surface_destroy(img->render_surface);
         img->render_surface = NULL;
     }
+    g_clear_pointer(&img->svg_source, g_bytes_unref);
     img->anim_current = 0;
     img->anim_total_ms = 0;
     img->anim_start_us = 0;
+    img->anim_loops = 0;
     img->loaded = FALSE;
     img->purged = TRUE;
 }
@@ -241,9 +252,12 @@ ns_image_supports_mime(const char *mime)
 }
 
 
-ns_texture *
-ns_image_decode_bytes(const guchar *data, gsize len, int *out_w, int *out_h)
+static ns_texture *
+image_decode_bytes_full(const guchar *data, gsize len, int *out_w, int *out_h,
+                        gboolean *out_svg, double *out_ratio_only)
 {
+    if (out_svg) *out_svg = FALSE;
+    if (out_ratio_only) *out_ratio_only = 0;
     if (!data || len == 0) return NULL;
 
     if (len >= 4 && data[0] == 0 && data[1] == 0 &&
@@ -269,18 +283,33 @@ ns_image_decode_bytes(const guchar *data, gsize len, int *out_w, int *out_h)
     }
 #endif
 
+#ifdef NS_HAVE_JXL
+    if (ns_image_jxl_supports_bytes(data, len)) {
+        ns_texture *tex = ns_image_decode_jxl(data, len, out_w, out_h);
+        if (tex) return tex;
+    }
+#endif
+
 #ifdef G_OS_WIN32
     if (ns_image_bytes_blocked_on_platform(data, len)) return NULL;
 #endif
 
     if (ns_svg_bytes_look_like_svg(data, len)) {
-        ns_texture *tex = ns_svg_decode_bytes(data, len, out_w, out_h);
+        ns_texture *tex = ns_svg_decode_bytes_ratio(data, len, out_w, out_h,
+                                                    out_ratio_only);
+        if (tex && out_svg) *out_svg = TRUE;
         if (tex) return tex;
     }
 
     (void)out_w;
     (void)out_h;
     return NULL;
+}
+
+ns_texture *
+ns_image_decode_bytes(const guchar *data, gsize len, int *out_w, int *out_h)
+{
+    return image_decode_bytes_full(data, len, out_w, out_h, NULL, NULL);
 }
 
 static guint8 *
@@ -351,6 +380,17 @@ ns_image_decode_bytes_to_pixels(const guchar *data, gsize len,
     }
 #endif
 
+#ifdef NS_HAVE_JXL
+    if (ns_image_jxl_supports_bytes(data, len)) {
+        guint8 *pix = ns_image_jxl_decode_to_bgra(data, len, out_w, out_h,
+                                                  out_stride, out_buf_len);
+        if (pix) {
+            if (out_format) *out_format = NS_TEXTURE_BGRA_PREMULTIPLIED;
+            return pix;
+        }
+    }
+#endif
+
 #ifdef G_OS_WIN32
     if (ns_image_bytes_blocked_on_platform(data, len)) return NULL;
 #endif
@@ -375,7 +415,7 @@ ns_image_anim_frames_from_pixels(GArray *pixel_frames,
     GArray *frames = g_array_new(FALSE, FALSE, sizeof(ns_image_anim_frame));
     g_array_set_clear_func(frames, ns_image_anim_frame_clear);
     gboolean ok = TRUE;
-    int total = 0;
+    gint64 total = 0;
     int w = 0, h = 0;
     for (guint i = 0; i < pixel_frames->len; i++) {
         ns_image_pixel_frame *pf =
@@ -409,35 +449,48 @@ ns_image_anim_frames_from_pixels(GArray *pixel_frames,
     }
     if (out_w) *out_w = w;
     if (out_h) *out_h = h;
-    if (out_total_ms) *out_total_ms = total > 0 ? total : 1;
+    if (out_total_ms) *out_total_ms = (int)CLAMP(total, 1, G_MAXINT);
     return frames;
 }
 
 static GArray *
-ns_image_pixel_frames_for(const guchar *data, gsize len, int *out_w, int *out_h)
+ns_image_pixel_frames_for(const guchar *data, gsize len, int *out_w, int *out_h,
+                          int *out_loops)
 {
+    *out_loops = 0;
     if ((len >= 6 && data[0] == 'G' && data[1] == 'I' && data[2] == 'F') ||
         ns_image_png_is_animated(data, len))
-        return ns_image_decode_wuffs_anim_to_pixels(data, len, out_w, out_h);
+        return ns_image_decode_wuffs_anim_to_pixels(data, len, out_w, out_h,
+                                                    out_loops);
     if (ns_image_webp_supports_bytes(data, len))
-        return ns_image_decode_webp_anim_to_pixels(data, len, out_w, out_h);
+        return ns_image_decode_webp_anim_to_pixels(data, len, out_w, out_h,
+                                                   out_loops);
+#ifdef NS_HAVE_JXL
+    if (ns_image_jxl_supports_bytes(data, len))
+        return ns_image_decode_jxl_anim_to_pixels(data, len, out_w, out_h,
+                                                  out_loops);
+#endif
     return NULL;
 }
 
 typedef struct {
     ns_texture *tex;
     GArray     *frames;
+    GBytes     *svg;
+    double      ratio_only;
     int         w;
     int         h;
+    int         loops;
 } ns_img_decoded;
 
 static ns_img_decoded
 ns_image_decode_body(const guchar *data, gsize len)
 {
-    ns_img_decoded d = { NULL, NULL, 0, 0 };
-    int w = 0, h = 0;
+    ns_img_decoded d = { 0 };
+    int w = 0, h = 0, loops = 0;
     GArray *frames = NULL;
-    GArray *pixel_frames = ns_image_pixel_frames_for(data, len, &w, &h);
+    GArray *pixel_frames = ns_image_pixel_frames_for(data, len, &w, &h,
+                                                     &loops);
     if (pixel_frames) {
         frames = ns_image_anim_frames_from_pixels(pixel_frames, &w, &h, NULL);
         g_array_free(pixel_frames, TRUE);
@@ -446,22 +499,44 @@ ns_image_decode_body(const guchar *data, gsize len)
         d.frames = frames;
         d.w = w;
         d.h = h;
+        d.loops = loops;
         return d;
     }
     if (frames) {
         g_array_set_clear_func(frames, ns_image_anim_frame_clear);
         g_array_free(frames, TRUE);
     }
-    d.tex = ns_image_decode_bytes(data, len, &w, &h);
+    gboolean svg = FALSE;
+    d.tex = image_decode_bytes_full(data, len, &w, &h, &svg, &d.ratio_only);
+    if (d.tex && svg) d.svg = g_bytes_new(data, len);
     d.w = w;
     d.h = h;
     return d;
 }
 
 static void
+ns_image_drop_decoded(ns_image *img)
+{
+    if (img->anim_frames) {
+        g_array_free(img->anim_frames, TRUE);
+        img->anim_frames = NULL;
+        img->texture = NULL;
+    } else {
+        ns_texture_clear(&img->texture);
+    }
+    if (img->render_surface) {
+        cairo_surface_destroy(img->render_surface);
+        img->render_surface = NULL;
+    }
+    g_clear_pointer(&img->svg_source, g_bytes_unref);
+    img->anim_current = 0;
+}
+
+static void
 ns_image_apply_decoded_state(ns_image *img, ns_img_decoded *d,
                              const char *content_type, gsize body_len)
 {
+    if (d->frames || d->tex) ns_image_drop_decoded(img);
     if (d->frames) {
         g_array_set_clear_func(d->frames, ns_image_anim_frame_clear);
         img->anim_frames = d->frames;
@@ -470,16 +545,19 @@ ns_image_apply_decoded_state(ns_image *img, ns_img_decoded *d,
         img->texture = f0->texture;
         img->natural_width  = d->w;
         img->natural_height = d->h;
-        int total = 0;
+        gint64 total = 0;
         for (guint i = 0; i < d->frames->len; i++)
             total += g_array_index(d->frames, ns_image_anim_frame, i).delay_ms;
-        img->anim_total_ms = total > 0 ? total : 1;
+        img->anim_total_ms = (int)CLAMP(total, 1, G_MAXINT);
         img->anim_start_us = g_get_monotonic_time();
+        img->anim_loops = d->loops;
         img->loaded = TRUE;
     } else if (d->tex) {
         img->texture = d->tex;
+        img->svg_source = g_steal_pointer(&d->svg);
         img->natural_width  = d->w;
         img->natural_height = d->h;
+        img->natural_ratio_only = d->ratio_only;
         img->loaded = TRUE;
     } else {
         img->failed = TRUE;
@@ -488,6 +566,7 @@ ns_image_apply_decoded_state(ns_image *img, ns_img_decoded *d,
             content_type && *content_type ? content_type : "unknown type",
             (unsigned)body_len);
     }
+    g_clear_pointer(&d->svg, g_bytes_unref);
 }
 
 typedef struct {
@@ -534,13 +613,14 @@ on_image_decoded(GObject *src, GAsyncResult *res, gpointer user_data)
                 g_array_free(d->frames, TRUE);
             }
             if (d->tex) ns_texture_unref(d->tex);
+            if (d->svg) g_bytes_unref(d->svg);
             g_free(d);
         }
         g_free(pending);
         ns_decode_job_free(job);
         return;
     }
-    ns_img_decoded result = { NULL, NULL, 0, 0 };
+    ns_img_decoded result = { 0 };
     if (d) {
         result = *d;
         g_free(d);
@@ -550,6 +630,16 @@ on_image_decoded(GObject *src, GAsyncResult *res, gpointer user_data)
     ns_image_cache_account(pending->cache, pending->img);
     ns_image_fire_pending(pending);
     ns_decode_job_free(job);
+}
+
+static gboolean
+ns_response_is_no_store(const ns_response *resp)
+{
+    g_autofree char *cc = ns_net_raw_header_values(resp->raw_headers,
+                                                   "cache-control");
+    if (!cc) return FALSE;
+    g_autofree char *lowered = g_ascii_strdown(cc, -1);
+    return strstr(lowered, "no-store") != NULL;
 }
 
 static void
@@ -582,12 +672,17 @@ on_image_fetched(GObject *src, GAsyncResult *result, gpointer user_data)
     pending->img->final_url = g_strdup(resp->final_url);
     g_free(pending->img->cors_allow_origin);
     pending->img->cors_allow_origin = g_strdup(resp->cors_allow_origin);
+    g_autofree char *acac =
+        ns_net_raw_header_values(resp->raw_headers, "Access-Control-Allow-Credentials");
+    pending->img->cors_allow_credentials =
+        acac && strcmp(g_strstrip(acac), "true") == 0;
     g_free(pending->img->next_hop_protocol);
     pending->img->next_hop_protocol = g_strdup(resp->next_hop_protocol);
     g_free(pending->img->timing_allow_origin);
     pending->img->timing_allow_origin =
         ns_net_raw_header_values(resp->raw_headers, "timing-allow-origin");
     pending->img->body_size = resp->body ? (gint64)resp->body->len : 0;
+    pending->img->no_store = ns_response_is_no_store(resp);
     if (resp->error) {
         pending->img->failed = TRUE;
         pending->img->failed_at_us = g_get_monotonic_time();
@@ -624,7 +719,7 @@ on_image_fetched(GObject *src, GAsyncResult *result, gpointer user_data)
     ns_image_fire_pending(pending);
 }
 
-gboolean
+static gboolean
 ns_image_should_retry(const ns_image *img, gint64 now_us)
 {
     if (!img || !img->failed || img->attempts >= 3) return FALSE;
@@ -650,6 +745,7 @@ ns_image_cache_start_request(ns_image_cache *cache,
                              ns_image *img,
                              const char *url,
                              const char *top_url,
+                             const char *priority_hint,
                              ns_image_ready_cb cb,
                              gpointer user_data)
 {
@@ -662,18 +758,30 @@ ns_image_cache_start_request(ns_image_cache *cache,
     img->attempts++;
     img->request_us = g_get_monotonic_time();
     img->response_us = 0;
+    const char *const *headers = ns_net_accept_headers_for(NS_FETCH_DEST_IMAGE);
+    g_auto(GStrv) hinted =
+        ns_net_headers_with_fetch_priority(headers, priority_hint);
     ns_net_request_async(
         url, top_url, "GET", NULL, 0, NULL,
-        ns_net_accept_headers_for(NS_FETCH_DEST_IMAGE), NULL,
+        hinted ? (const char *const *)hinted : headers, NULL,
         on_image_fetched, pending);
 }
 
+static gboolean
+ns_image_stale_for_doc(ns_image_cache *cache, ns_image *img, const void *doc)
+{
+    return doc && img->no_store && img->owner_doc != doc &&
+           (img->loaded || img->failed) && !ns_image_has_pending(cache, img);
+}
+
 ns_image *
-ns_image_cache_get(ns_image_cache *cache,
-                   const char *url,
-                   const char *top_url,
-                   ns_image_ready_cb cb,
-                   gpointer user_data)
+ns_image_cache_get_for_doc(ns_image_cache *cache,
+                           const char *url,
+                           const char *top_url,
+                           const void *doc,
+                           const char *priority_hint,
+                           ns_image_ready_cb cb,
+                           gpointer user_data)
 {
     if (!cache || !url) return NULL;
     const ns_config *cfg = ns_config_get();
@@ -685,10 +793,21 @@ ns_image_cache_get(ns_image_cache *cache,
                 cb(cached, user_data);
             return cached;
         }
+        if (ns_image_stale_for_doc(cache, cached, doc)) {
+            cached->owner_doc = doc;
+            cached->loaded = FALSE;
+            cached->failed = FALSE;
+            cached->http_status = 0;
+            cached->failed_at_us = 0;
+            g_clear_pointer(&cached->error, g_free);
+            ns_image_cache_start_request(cache, cached, url, top_url,
+                                         priority_hint, cb, user_data);
+            return cached;
+        }
         if (cached->purged && !ns_image_has_pending(cache, cached)) {
             cached->purged = FALSE;
             ns_image_cache_start_request(cache, cached, url, top_url,
-                                         cb, user_data);
+                                         priority_hint, cb, user_data);
             return cached;
         }
         if (ns_image_should_retry(cached, g_get_monotonic_time())) {
@@ -697,7 +816,7 @@ ns_image_cache_get(ns_image_cache *cache,
             cached->failed_at_us = 0;
             g_clear_pointer(&cached->error, g_free);
             ns_image_cache_start_request(cache, cached, url, top_url,
-                                         cb, user_data);
+                                         priority_hint, cb, user_data);
             return cached;
         }
         if (cached->loaded || cached->failed) {
@@ -726,6 +845,7 @@ ns_image_cache_get(ns_image_cache *cache,
 
     ns_image *img = g_new0(ns_image, 1);
     img->url = g_strdup(url);
+    img->owner_doc = doc;
     g_hash_table_insert(cache->by_url, g_strdup(url), img);
 
     if (cfg && !cfg->images_enabled) {
@@ -734,7 +854,8 @@ ns_image_cache_get(ns_image_cache *cache,
         return img;
     }
 
-    ns_image_cache_start_request(cache, img, url, top_url, cb, user_data);
+    ns_image_cache_start_request(cache, img, url, top_url, priority_hint, cb,
+                                 user_data);
     return img;
 }
 
@@ -760,8 +881,23 @@ ns_image_cache_peek(ns_image_cache *cache, const char *url)
     return img;
 }
 
+static gboolean
+ns_image_anim_finished(const ns_image *img, gint64 now_us)
+{
+    return img->anim_loops > 0 &&
+           (now_us - img->anim_start_us) / 1000 >=
+               (gint64)img->anim_loops * img->anim_total_ms;
+}
+
 gboolean
 ns_image_cache_tick(ns_image_cache *cache, gint64 now_us)
+{
+    return ns_image_cache_tick_frames(cache, now_us, NULL);
+}
+
+gboolean
+ns_image_cache_tick_frames(ns_image_cache *cache, gint64 now_us,
+                           GHashTable *advanced)
 {
     if (!cache) return FALSE;
     gboolean any = FALSE;
@@ -775,7 +911,8 @@ ns_image_cache_tick(ns_image_cache *cache, gint64 now_us)
         gint64 elapsed_ms = (now_us - img->anim_start_us) / 1000;
         if (elapsed_ms < 0) elapsed_ms = 0;
         int phase = (int)(elapsed_ms % img->anim_total_ms);
-        int idx = 0, acc = 0;
+        int idx = 0;
+        gint64 acc = 0;
         for (guint i = 0; i < img->anim_frames->len; i++) {
             ns_image_anim_frame *f =
                 &g_array_index(img->anim_frames, ns_image_anim_frame, i);
@@ -783,27 +920,65 @@ ns_image_cache_tick(ns_image_cache *cache, gint64 now_us)
             if (phase < acc) { idx = (int)i; break; }
             idx = (int)i;
         }
+        if (ns_image_anim_finished(img, now_us))
+            idx = (int)img->anim_frames->len - 1;
         if (idx != img->anim_current) {
             img->anim_current = idx;
             ns_image_anim_frame *f =
                 &g_array_index(img->anim_frames, ns_image_anim_frame, idx);
             img->texture = f->texture;
+            if (advanced) g_hash_table_add(advanced, img);
             any = TRUE;
         }
     }
     return any;
 }
 
-gboolean
-ns_image_cache_animating(const ns_image_cache *cache)
+gint64
+ns_image_cache_next_frame_us(const ns_image_cache *cache, gint64 now_us)
 {
-    if (!cache) return FALSE;
+    if (!cache) return -1;
+    gint64 next = -1;
     GHashTableIter it;
     gpointer key, value;
     g_hash_table_iter_init(&it, cache->by_url);
     while (g_hash_table_iter_next(&it, &key, &value)) {
         const ns_image *img = value;
-        if (img->loaded && img->anim_frames && img->anim_frames->len > 1)
+        if (!img->loaded || !img->anim_frames || img->anim_frames->len < 2 ||
+            img->anim_total_ms <= 0 || ns_image_anim_finished(img, now_us))
+            continue;
+        gint64 elapsed_ms = (now_us - img->anim_start_us) / 1000;
+        if (elapsed_ms < 0) elapsed_ms = 0;
+        gint64 phase = elapsed_ms % img->anim_total_ms;
+        gint64 boundary = img->anim_total_ms;
+        gint64 acc = 0;
+        for (guint i = 0; i < img->anim_frames->len; i++) {
+            acc += g_array_index(img->anim_frames, ns_image_anim_frame,
+                                 i).delay_ms;
+            if (phase < acc) {
+                boundary = acc;
+                break;
+            }
+        }
+        gint64 due = img->anim_start_us +
+                     (elapsed_ms - phase + boundary) * 1000;
+        if (next < 0 || due < next) next = due;
+    }
+    return next;
+}
+
+gboolean
+ns_image_cache_animating(const ns_image_cache *cache)
+{
+    if (!cache) return FALSE;
+    gint64 now = g_get_monotonic_time();
+    GHashTableIter it;
+    gpointer key, value;
+    g_hash_table_iter_init(&it, cache->by_url);
+    while (g_hash_table_iter_next(&it, &key, &value)) {
+        const ns_image *img = value;
+        if (img->loaded && img->anim_frames && img->anim_frames->len > 1 &&
+            !ns_image_anim_finished(img, now))
             return TRUE;
     }
     return FALSE;
@@ -815,7 +990,7 @@ ns_image_cache_has_pending(const ns_image_cache *cache)
     return cache && cache->pending->len > 0;
 }
 
-ns_image *
+static ns_image *
 ns_image_cache_insert_loaded(ns_image_cache *cache, const char *url,
                              ns_texture *texture, int width, int height)
 {
@@ -841,9 +1016,10 @@ ns_image_cache_insert_encoded(ns_image_cache *cache, const char *url,
     ns_image *existing = g_hash_table_lookup(cache->by_url, url);
     if (existing) return existing;
 
-    int w = 0, h = 0;
+    int w = 0, h = 0, loops = 0;
     {
-        GArray *pixel_frames = ns_image_pixel_frames_for(data, len, &w, &h);
+        GArray *pixel_frames = ns_image_pixel_frames_for(data, len, &w, &h,
+                                                         &loops);
         if (pixel_frames && pixel_frames->len > 1) {
             int fw = 0, fh = 0, total = 0;
             GArray *frames = ns_image_anim_frames_from_pixels(pixel_frames,
@@ -860,6 +1036,7 @@ ns_image_cache_insert_encoded(ns_image_cache *cache, const char *url,
                 img->natural_height = fh;
                 img->anim_total_ms = total;
                 img->anim_start_us = g_get_monotonic_time();
+                img->anim_loops = loops;
                 img->loaded = TRUE;
                 g_hash_table_insert(cache->by_url, g_strdup(url), img);
                 ns_image_cache_account(cache, img);
@@ -871,9 +1048,15 @@ ns_image_cache_insert_encoded(ns_image_cache *cache, const char *url,
         }
     }
 
-    ns_texture *tex = ns_image_decode_bytes(data, len, &w, &h);
+    gboolean svg = FALSE;
+    double ratio_only = 0;
+    ns_texture *tex = image_decode_bytes_full(data, len, &w, &h, &svg,
+                                              &ratio_only);
     if (!tex) return NULL;
-    return ns_image_cache_insert_loaded(cache, url, tex, w, h);
+    ns_image *img = ns_image_cache_insert_loaded(cache, url, tex, w, h);
+    if (img && svg && !img->svg_source) img->svg_source = g_bytes_new(data, len);
+    if (img) img->natural_ratio_only = ratio_only;
+    return img;
 }
 
 void

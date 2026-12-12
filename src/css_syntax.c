@@ -4,10 +4,13 @@
 
 #include <string.h>
 
+#define NS_CSS_SYNTAX_MAX_NESTING 128
+
 typedef struct ns_css_syntax_parser {
     const char *input;
     gsize length;
     gsize offset;
+    guint nesting;
     gboolean valid;
 } ns_css_syntax_parser;
 
@@ -139,7 +142,7 @@ css_component_new(ns_css_component_type type, gsize start)
     return component;
 }
 
-void
+static void
 ns_css_component_free(ns_css_component *component)
 {
     if (!component) return;
@@ -306,6 +309,12 @@ css_syntax_parse_list(ns_css_syntax_parser *parser, char closing)
 {
     GPtrArray *components =
         g_ptr_array_new_with_free_func((GDestroyNotify)ns_css_component_free);
+    if (parser->nesting >= NS_CSS_SYNTAX_MAX_NESTING) {
+        parser->valid = FALSE;
+        parser->offset = parser->length;
+        return components;
+    }
+    parser->nesting++;
     while (parser->offset < parser->length) {
         char c = parser->input[parser->offset];
         if (c == '/' && parser->offset + 1 < parser->length &&
@@ -315,16 +324,24 @@ css_syntax_parse_list(ns_css_syntax_parser *parser, char closing)
         }
         if (closing && c == closing) {
             parser->offset++;
-            return components;
+            break;
         }
         if (c == ')' || c == ']' || c == '}') {
             parser->valid = FALSE;
-            parser->offset++;
-            if (closing) return components;
+            if (closing) {
+                parser->offset++;
+                break;
+            }
+            ns_css_component *stray =
+                css_component_new(NS_CSS_COMPONENT_DELIM, parser->offset);
+            stray->delimiter = c;
+            stray->end = ++parser->offset;
+            g_ptr_array_add(components, stray);
             continue;
         }
         g_ptr_array_add(components, css_syntax_consume(parser));
     }
+    parser->nesting--;
     return components;
 }
 
@@ -339,56 +356,6 @@ ns_css_component_values_parse(const char *input, gssize len, gboolean *valid)
     GPtrArray *components = css_syntax_parse_list(&parser, 0);
     if (valid) *valid = parser.valid;
     return components;
-}
-
-const char *
-ns_css_syntax_scan(const char *input, const char *end,
-                   const char *terminators, char *terminator)
-{
-    const char *p = input;
-    char quote = 0;
-    char stack[128];
-    guint depth = 0;
-    if (terminator) *terminator = 0;
-    while (p < end) {
-        char c = *p;
-        if (quote) {
-            if (c == '\\' && p + 1 < end) {
-                p += 2;
-                continue;
-            }
-            if (c == quote) quote = 0;
-            p++;
-            continue;
-        }
-        if (c == '/' && p + 1 < end && p[1] == '*') {
-            p += 2;
-            while (p + 1 < end && !(p[0] == '*' && p[1] == '/')) p++;
-            p = p + 1 < end ? p + 2 : end;
-            continue;
-        }
-        if (c == '\\' && p + 1 < end) {
-            p += 2;
-            continue;
-        }
-        if (c == '"' || c == '\'') {
-            quote = c;
-            p++;
-            continue;
-        }
-        if (depth == 0 && strchr(terminators, c)) {
-            if (terminator) *terminator = c;
-            return p;
-        }
-        if (c == '(' || c == '[' || c == '{') {
-            if (depth < G_N_ELEMENTS(stack))
-                stack[depth++] = c == '(' ? ')' : c == '[' ? ']' : '}';
-        } else if (depth > 0 && c == stack[depth - 1]) {
-            depth--;
-        }
-        p++;
-    }
-    return p;
 }
 
 gboolean
@@ -452,14 +419,4 @@ ns_css_syntax_is_self_contained(const char *input, gsize len)
         p++;
     }
     return !quote && depth == 0 && stmt == STMT_NONE;
-}
-
-gboolean
-ns_css_component_value_valid(const char *input)
-{
-    gboolean valid = FALSE;
-    GPtrArray *components =
-        ns_css_component_values_parse(input ? input : "", -1, &valid);
-    g_ptr_array_free(components, TRUE);
-    return valid;
 }

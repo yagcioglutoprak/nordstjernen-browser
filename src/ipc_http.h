@@ -12,6 +12,7 @@ extern "C" {
 #define NS_HTTP_MAX_BODY    (64 * 1024 * 1024)
 #define NS_HTTP_MAX_REPLY   (16 * 1024 * 1024)
 #define NS_HTTP_MAX_HEADERS 64
+#define NS_HTTP_MAX_NUMBER  (1L << 30)
 
 typedef struct {
     int           fd;
@@ -26,13 +27,22 @@ typedef struct {
     int   status;
     long  content_length;
     long  x_w, x_h, x_stride, x_anim, x_unchanged, x_render_rc;
-    long  x_page_w, x_page_h, x_scroll_y, x_scroll_x, x_clipboard;
+    long  x_page_w, x_page_h, x_scroll_y, x_scroll_x, x_clipboard, x_tiles;
+    long  x_wake;
+    long  x_popup;
+    long  x_webauthn;
+    long  x_pointer_lock;
+    long  x_history_clear;
+    unsigned long x_session_gen;
     char  x_nav[2048];
     char  x_webgl[2048];
     char  x_camera[2048];
+    char  x_capability[2304];
     char  x_download[3072];
+    char  x_config[12288];
     char  x_audio[16384];
     char  x_window_action[32];
+    char  x_plugin[512];
 } http_head;
 
 void http_conn_init(http_conn *c, int fd);

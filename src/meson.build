@@ -1,62 +1,97 @@
 python = import('python').find_installation()
+embed_text = files('../scripts/embed-text.py')
 
-qjsc_prog = find_program('qjsc', required: false)
-qjs_prog  = find_program('qjs',  required: false)
+# The engine's own scripts run in every realm and every worker. A native
+# build compiles them to bytecode once, here, so a new process reads
+# bytecode instead of parsing 670 KB of JavaScript before the page starts.
+engine_bytecode = not meson.is_cross_build()
+engine_bundles = {}
+foreach name, src : {'polyfills': '../data/js/polyfills.js',
+                     'streaming': '../data/js/streaming.js',
+                     'typedom': '../data/js/typed-om.js'}
+  embed_input = src
+  embed_args = ['ns_js_' + name + '_src']
+  if engine_bytecode
+    embed_input = custom_target(
+      name + '.bc',
+      input: src,
+      output: name + '.bc',
+      command: [bqjs_bcgen, '<' + name + '>', '@INPUT@', '@OUTPUT@'],
+    )
+    embed_args = ['ns_js_' + name + '_bc', 'NS_ENGINE_BYTECODE']
+  endif
+  engine_bundles += {name: custom_target(
+    name + '.h',
+    input: [embed_text, embed_input],
+    output: name + '.h',
+    command: [python, '@INPUT0@', '@INPUT1@', '@OUTPUT@'] + embed_args,
+  )}
+endforeach
+polyfills_h = engine_bundles['polyfills']
+streaming_h = engine_bundles['streaming']
+typedom_h = engine_bundles['typedom']
 
-if not meson.is_cross_build() and not quickjs_original and qjsc_prog.found() and qjs_prog.found()
-  # files() so the script path is absolute — a raw '../scripts/...' string would
-  # be resolved relative to the build dir and break out-of-tree builds.
-  verify_polyfills_py = files('../scripts/verify-polyfills.py')
-  polyfills_verify = custom_target(
-    'polyfills-verify',
-    input: ['../data/js/polyfills.js', '../scripts/verify-polyfills.js'],
-    output: 'polyfills.verified',
-    command: [
-      python, verify_polyfills_py,
-      qjsc_prog, qjs_prog, '@INPUT0@', '@INPUT1@', '@OUTPUT@',
-    ],
-    build_by_default: true,
-  )
+sb_key_h = custom_target(
+  'ns_sb_key.h',
+  input: '../scripts/gen-safebrowsing-key.py',
+  output: 'ns_sb_key.h',
+  command: [python, '@INPUT@', '@OUTPUT@'],
+  build_always_stale: true,
+)
+
+embedded_text = {
+  'remote_page': ['../data/js/remote-page.js', 'ns_remote_page_src'],
+  'webdriver_page': ['../data/js/webdriver-page.js', 'ns_webdriver_page_src'],
+  'wpt_hook': ['../data/js/wpt-hook.js', 'ns_wpt_hook_src'],
+  'ext_api_js': ['../data/js/ext-api.js', 'ns_ext_api_js'],
+}
+if have_pdfjs
+  subdir('pdfjs')
+  embedded_text += {
+    'pdf_viewer_js': ['../data/js/pdf-viewer.js', 'ns_pdf_viewer_js'],
+    'pdf_viewer_css': ['../data/js/pdf-viewer.css', 'ns_pdf_viewer_css'],
+  }
 endif
-
-polyfills_h = custom_target(
-  'polyfills.h',
-  input: ['../scripts/embed-text.py', '../data/js/polyfills.js'],
-  output: 'polyfills.h',
-  command: [python, '@INPUT0@', '@INPUT1@', '@OUTPUT@',
-            'ns_js_polyfills_src'],
-)
-
-streaming_h = custom_target(
-  'streaming.h',
-  input: ['../scripts/embed-text.py', '../data/js/streaming.js'],
-  output: 'streaming.h',
-  command: [python, '@INPUT0@', '@INPUT1@', '@OUTPUT@',
-            'ns_js_streaming_src'],
-)
-
-wpt_hook_h = custom_target(
-  'wpt_hook.h',
-  input: ['../scripts/embed-text.py', '../data/js/wpt-hook.js'],
-  output: 'wpt_hook.h',
-  command: [python, '@INPUT0@', '@INPUT1@', '@OUTPUT@',
-            'ns_wpt_hook_src'],
-)
+embedded_headers = {}
+foreach name, spec : embedded_text
+  embedded_headers += {name: custom_target(
+    name + '.h',
+    input: [embed_text, spec[0]],
+    output: name + '.h',
+    command: [python, '@INPUT0@', '@INPUT1@', '@OUTPUT@', spec[1]],
+  )}
+endforeach
+remote_page_h = embedded_headers['remote_page']
+webdriver_page_h = embedded_headers['webdriver_page']
+wpt_hook_h = embedded_headers['wpt_hook']
+pdf_viewer_headers = []
+if have_pdfjs
+  pdf_viewer_headers = [embedded_headers['pdf_viewer_js'],
+                        embedded_headers['pdf_viewer_css']]
+endif
 
 nordstjernen_engine_sources = files(
   'anim.c',
   'bytecode_cache.c',
-  'bookmarks.c',
   'cache.c',
-  'config.c',
+  'compression_dictionary.c',
+  'connection_allowlist.c',
+  'cookies.c',
   'csp.c',
   'css.c',
+  'css_color.c',
+  'css_anchor.c',
+  'css_shape.c',
+  'css_sizes.c',
+  'css_filter.c',
+  'css_counter_style.c',
   'css_media.c',
   'css_prop_syntax.c',
+  'css_grammar.c',
   'css_syntax.c',
   'datetime.c',
-  'debuglog.c',
   'dom.c',
+  'download.c',
   'engine.c',
   'eventsource.c',
   'forms.c',
@@ -64,24 +99,27 @@ nordstjernen_engine_sources = files(
   'mic.c',
   'font.c',
   'glctx.c',
-  'history.c',
+  'glsl_validate.c',
+  'gpu_wire.c',
   'html.c',
-  'i18n.c',
   'image.c',
+  'smil.c',
   'svg.c',
+  'svg_external.c',
   'image_ico.c',
   'image_webp.c',
   'image_wuffs.c',
   'layout.c',
   'mathml.c',
   'net.c',
-  'netutil.c',
+  'content_decode.c',
   'paint.c',
+  'permissions_policy.c',
   'print.c',
   'pdf.c',
   'render.c',
   'safebrowsing.c',
-  'security.c',
+  'safebrowsing_google.c',
   'selection.c',
   'spellcheck.c',
   'texture.c',
@@ -89,180 +127,187 @@ nordstjernen_engine_sources = files(
   'video_decode.c',
   'webcrypto.c',
   'ws.c',
-  'html_lexbor.c',
+  'html_parser.c',
   'xml.c',
 )
 
-if js_engine == 'quickjs'
-  nordstjernen_engine_sources += files(
-    'ext.c',
-    'idb.c',
-    'js.c',
-    'js_canvas.c',
-    'js_intl.c',
-    'js_date.c',
-    'js_perf.c',
-    'js_realm.c',
-    'wasm.c',
-    'webaudio.c',
-    'webgl.c',
-  )
-  if quickjs_original
-    nordstjernen_engine_sources += files('ns_quickjs.c')
-  endif
-else
-  nordstjernen_engine_sources += files('js_v8.cc')
-endif
-
-ns_engine_override_options = js_engine == 'v8' ? ['cpp_std=c++20'] : []
-
-# GTK-free helpers used by the desktop executable but not the engine UI:
-# the headless render driver and the crash watchdog. Kept in src/ as common
-# code; the GTK frontend itself lives in src/gtk/.
-nordstjernen_app_sources = files(
-  'headless.c',
-  'watchdog.c',
+nordstjernen_engine_sources += files(
+  'dnr.c',
+  'ext.c',
+  'ext_archive.c',
+  'ext_store.c',
+  'idb.c',
+  'js.c',
+  'js_brand.c',
+  'js_canvas.c',
+  'js_canvas_api.c',
+  'offscreen_link.c',
+  'js_cage.c',
+  'js_perf.c',
+  'js_webauthn.c',
+  'js_realm.c',
+  'wasm.c',
+  'webaudio.c',
+  'webgl.c',
+  'ns_quickjs.c',
 )
+
+if not is_mobile and have_glslang
+  nordstjernen_engine_sources += files('webgl_validate.c')
+endif
 
 if have_avif
   nordstjernen_engine_sources += files('image_avif.c')
 endif
 
-if http_backend == 'nghttp2'
-  nordstjernen_engine_sources += files('net_http2.c')
+if have_jxl
+  nordstjernen_engine_sources += files('image_jxl.c')
+endif
+
+if have_woff2
+  nordstjernen_engine_sources += files('woff2.c')
 endif
 
 if have_webgpu
   nordstjernen_engine_sources += files('webgpu.c')
 endif
 
+nordstjernen_engine_sources += media_os_sources
+nordstjernen_engine_sources += [sb_key_h]
+nordstjernen_engine_sources += pdf_viewer_headers
+nordstjernen_engine_sources += [embedded_headers['ext_api_js']]
+if have_os_mp4
+  nordstjernen_engine_sources += files('mp4.c', 'video_mp4.c')
+endif
+
+nordstjernen_platform_sources = files(
+  'about_page.c',
+  'bookmarks.c',
+  'capability.c',
+  'config.c',
+  'db.c',
+  'debuglog.c',
+  'history.c',
+  'i18n.c',
+  'json_string.c',
+  'netutil.c',
+  'security.c',
+  'security_root.c',
+)
+
+nordstjernen_platform_deps = [glib, gobject, gio, sqlite3, libpsl]
+if have_seccomp
+  nordstjernen_platform_deps += [libseccomp]
+endif
+
+libns_platform = static_library(
+  'ns-platform',
+  nordstjernen_platform_sources,
+  dependencies: nordstjernen_platform_deps,
+  install: false,
+)
+
 nordstjernen_win_resources = []
+nordstjernen_renderer_win_resources = []
 if host_machine.system() == 'windows'
   windows = import('windows')
   nordstjernen_win_resources = windows.compile_resources(
     'nordstjernen.rc',
     depend_files: files('../data/icons/nordstjernen.ico'),
   )
+  nordstjernen_renderer_win_resources = windows.compile_resources(
+    'renderer.rc',
+    depend_files: files('renderer.manifest'),
+  )
 endif
 
-if is_mobile
-  nordstjernen_deps = [
-    glib,
-    gobject,
-    gio,
-    gmodule,
-    cairo,
-    pango,
-    pangocairo,
-    libcurl,
-    libcrypto,
-    libm,
-    libquickjs,
-    libwebp,
-    libwebpdemux,
-    libwuffs,
-    libplmpeg,
-    libuchardet,
-    liblexbor,
-    libwamr,
-    sqlite3,
-    zlib,
-  ]
-else
-  nordstjernen_deps = [
-    glib,
-    gobject,
-    gio,
-    cairo,
-    pango,
-    pangocairo,
-    epoxy,
-    gmodule,
-    libcurl,
-    libcrypto,
-    libm,
-    libquickjs,
-    libwebp,
-    libwebpdemux,
-    libwuffs,
-    libplmpeg,
-    libuchardet,
-    liblexbor,
-    libwamr,
-    sqlite3,
-    zlib,
-  ]
+ns_win_system_libs = []
+if host_machine.system() == 'windows'
+  foreach name : ['bcrypt', 'advapi32', 'shell32', 'user32', 'ws2_32']
+    ns_win_system_libs += cc.find_library(name)
+  endforeach
+endif
 
-  if have_seccomp
-    nordstjernen_deps += [libseccomp]
-  endif
-
-  if have_poppler
-    nordstjernen_deps += [libpoppler]
-  endif
-
-  if have_avif
-    nordstjernen_deps += [libavif]
-  endif
-
-  if have_enchant
-    nordstjernen_deps += [libenchant]
-  endif
-
+nordstjernen_deps = [
+  glib,
+  gobject,
+  gio,
+  gmodule,
+  cairo,
+  pango,
+  pangocairo,
+  libcurl,
+  libcrypto,
+  libm,
+  libquickjs,
+  libwebp,
+  libwebpdemux,
+  libwuffs,
+  libplmpeg,
+  libuchardet,
+  ns_parsers_rs_dep,
+  libwamr,
+  sqlite3,
+  zlib,
+  libpsl,
+  libfontconfig,
+  libfreetype,
+  libbrotlidec,
+  libzstd,
+  media_os_deps,
+  ns_win_system_libs,
+]
+if have_pangoft2
+  nordstjernen_deps += [libpangoft2]
+endif
+if not is_mobile
+  nordstjernen_deps += [epoxy, glslang_deps, libseccomp, libavif, libjxl,
+                        libenchant]
   if have_libav
     nordstjernen_deps += [libavformat, libavcodec, libavutil, libswscale]
   endif
 endif
 
-if have_fontconfig
-  nordstjernen_deps += [libfontconfig]
-endif
-
-if have_pangoft2
-  nordstjernen_deps += [libpangoft2]
-endif
-
-if have_freetype
-  nordstjernen_deps += [libfreetype]
-endif
-
-nordstjernen_deps += [libpsl]
-nordstjernen_deps += js_engine_deps
-
-if http_backend == 'nghttp2'
-  nordstjernen_deps += http_backend_deps
-endif
-
 # macOS WebGL: src/glctx.c creates the offscreen GL context through CGL, whose
 # symbols live in the OpenGL framework. Unused targets drop it via
-# -dead_strip_dylibs. iOS has no OpenGL framework (and WebGL is off there, like
-# Android), so it is desktop-macOS only.
-if host_machine.system() == 'darwin' and not is_ios
+# -dead_strip_dylibs.
+if host_machine.system() == 'darwin'
   nordstjernen_deps += [dependency('appleframeworks', modules: ['OpenGL'])]
 endif
 
-sdl2_dep = dependency('sdl2', required: get_option('audio'))
+ns_audio_opt = get_option('audio')
+ns_audio_optional = is_mobile or ns_profile_claude
+if ns_audio_opt.disabled()
+  sdl3_dep = dependency('', required: false)
+else
+  sdl3_dep = dependency('sdl3', version: '>=3.2.0',
+                        required: ns_audio_opt.enabled() or not ns_audio_optional,
+                        not_found_message: 'Nordstjernen needs SDL3 3.2 or ' +
+                          'newer for audio (libsdl3-dev, SDL3-devel, sdl3-dev, ' +
+                          'sdl3, or MSYS2 mingw-w64-*-sdl3). Pass ' +
+                          '-Daudio=disabled to build a browser that plays no sound.')
+endif
+if not sdl3_dep.found() and ns_profile_claude and not ns_audio_opt.disabled()
+  warning('profile=claude: SDL3 not found, building WITHOUT audio.')
+endif
 ns_lib_c_args = []
 ns_sdl_deps = []
-if sdl2_dep.found()
-  ns_sdl_deps += [sdl2_dep]
-  ns_lib_c_args += ['-DNS_HAVE_SDL']
+if sdl3_dep.found()
+  ns_sdl_deps += [sdl3_dep.partial_dependency(compile_args: true,
+                                              includes: true)]
+  ns_lib_c_args += ['-DNS_HAVE_SDL',
+                    '-DNS_SDL_LIBDIR="@0@"'.format(
+                      sdl3_dep.get_variable(pkgconfig: 'libdir',
+                                            default_value: ''))]
 endif
 
-if have_webgpu
-  nordstjernen_deps += [webgpu_dep]
-endif
-
-nordstjernen_win_subsystem = (
-  host_machine.system() == 'windows' ? 'windows' : 'console'
-)
+nordstjernen_deps += [webgpu_dep]
 
 nordstjernen_link_args = []
 if host_machine.system() == 'windows'
   nordstjernen_link_args += cc.get_supported_link_arguments(
     ['-Wl,--stack,8388608'],
   )
-  nordstjernen_link_args += ['-lbcrypt', '-ladvapi32', '-lshell32', '-luser32']
 endif
 
 # NetBSD pkgsrc libunistring (pulled in transitively through the libcurl /
@@ -279,7 +324,7 @@ if host_machine.system() == 'netbsd'
 endif
 
 # The gmodule-2.0 dependency injects -Wl,--export-dynamic, which dumps every
-# internal engine symbol (~6000: ns_*, lexbor, quickjs) into the executables'
+# internal engine symbol (~6000: ns_*, quickjs) into the executables'
 # .dynsym. Combined with -Wl,-z,now that bloats the dynamic-linker symbol
 # resolution done on every process start — and the renderer is forked+exec'd
 # afresh, so it pays that cost on each cold start. A version script localises
@@ -296,50 +341,47 @@ if host_machine.system() == 'windows'
     'nordstjernen-launcher',
     files('win_launcher.c') + nordstjernen_win_resources,
     win_subsystem: 'windows',
-    link_args: ['-luser32', '-lshell32'],
+    dependencies: [cc.find_library('user32'), cc.find_library('shell32')],
   )
 endif
 
 nordstjernen_embed_sources = nordstjernen_engine_sources + files(
   'embed_shim.c',
   'libnordstjernen.c',
-) + [polyfills_h, streaming_h]
+) + [polyfills_h, streaming_h, typedom_h, remote_page_h, webdriver_page_h]
 
 if is_android
   nordstjernen_embed_sources += files(
     'ipc_http.c',
     'renderer_serve.c',
+    'renderer_tiles.c',
     'rproc_http.c',
   )
 endif
 
-if v8_static_monolith
-  message('js_engine=v8 over a static monolith: skipping the shared ' +
-          'libnordstjernen (V8 monolith objects use local-exec TLS and ' +
-          'cannot enter a shared library); building the static engine ' +
-          'and executables only.')
-else
-  libnordstjernen_lib = library(
-    'nordstjernen',
-    nordstjernen_embed_sources,
-    dependencies: nordstjernen_deps + ns_sdl_deps,
-    c_args: ns_lib_c_args,
-    link_args: nordstjernen_link_args,
-    override_options: ns_engine_override_options,
-    install: true,
-  )
-endif
-
-# A static variant of the engine so the out-of-process renderer links it in
-# and ships as a single self-contained executable (no libnordstjernen.so
-# runtime dependency to bundle in distro packages).
+# The engine is compiled once, into this static library. The renderer links
+# it in (the GTK shell only on GTK < 4.22, for its SVG icon fallback; it
+# otherwise links just libns-platform), so each ships as a self-contained
+# executable (no
+# libnordstjernen.so runtime dependency to bundle in distro packages), and
+# the shared libnordstjernen is linked from the same position-independent
+# objects instead of compiling every source a second time.
 libnordstjernen_static = static_library(
   'nordstjernen-static',
   nordstjernen_embed_sources,
+  link_whole: libns_platform,
   dependencies: nordstjernen_deps + ns_sdl_deps,
   c_args: ns_lib_c_args,
-  override_options: ns_engine_override_options,
+  pic: true,
   install: false,
+)
+
+libnordstjernen_lib = library(
+  'nordstjernen',
+  objects: libnordstjernen_static.extract_all_objects(recursive: true),
+  dependencies: nordstjernen_deps + ns_sdl_deps,
+  link_args: nordstjernen_link_args,
+  install: true,
 )
 
 install_headers('libnordstjernen.h', subdir: 'nordstjernen')
@@ -356,18 +398,20 @@ if not is_mobile
 
   executable(
     'nordstjernen-renderer',
-    files('renderer_http.c', 'renderer_serve.c', 'ipc_http.c', 'threaddump.c'),
+    files('renderer_http.c', 'renderer_serve.c', 'renderer_tiles.c',
+          'ipc_http.c', 'threaddump.c', 'headless.c', 'headless_main.c',
+          'rproc_http.c', 'rproc_inproc.c') + [wpt_hook_h] +
+      nordstjernen_renderer_win_resources,
     link_with: libnordstjernen_static,
     include_directories: include_directories('.'),
-    dependencies: nordstjernen_deps + ns_sdl_deps + rproc_deps,
+    dependencies: nordstjernen_deps + rproc_deps,
     c_args: ns_lib_c_args,
     link_args: nordstjernen_exe_link_args,
     win_subsystem: 'windows',
     install: true,
   )
 
-  sdl2_dep = dependency('sdl2', required: get_option('audio'))
-  if sdl2_dep.found()
+  if sdl3_dep.found()
     libminimp3 = static_library(
       'minimp3',
       files('audio/minimp3_impl.c'),
@@ -376,23 +420,10 @@ if not is_mobile
       install: false,
     )
 
-    audio_deps = [dependency('libcurl'), sdl2_dep, libplmpeg]
+    audio_deps = [libcurl, sdl3_dep, libplmpeg, libm, ns_win_system_libs]
     if have_libav
       audio_deps += [libavformat, libavcodec, libavutil, libswresample]
     endif
-    if libvorbisfile.found()
-      audio_deps += [libvorbisfile]
-    endif
-    if libopusfile.found()
-      audio_deps += [libopusfile]
-    endif
-    # libm is needed by pl_mpeg / minimp3 on Linux and the BSDs; it is part of
-    # the C runtime on macOS and Windows, where find_library('m') is a harmless
-    # no-op. librt carries shm_open/shm_unlink (the audio clock's POSIX shared
-    # memory) on the BSDs, where they live outside libc; it is a harmless no-op
-    # where absent, matching the renderer and video-helper link lines.
-    audio_lib_deps = [cc.find_library('m', required: false),
-                      cc.find_library('rt', required: false)]
 
     # On Linux the helper confines itself with the same Landlock + seccomp
     # profile as the renderer once its audio device and network stack are up,
@@ -408,48 +439,22 @@ if not is_mobile
 
     executable(
       'nordstjernen-audio',
-      files('audio/main.c') + audio_sandbox_sources,
+      files('audio/main.c') + audio_sandbox_sources + media_os_sources,
       include_directories: include_directories('audio', '.'),
       link_with: libminimp3,
-      dependencies: audio_deps + audio_lib_deps,
+      dependencies: audio_deps + media_os_deps,
       link_args: nordstjernen_link_args,
       win_subsystem: 'windows',
       install: true,
     )
   else
-    message('SDL2 not found — audio playback helper (nordstjernen-audio) disabled')
-  endif
-
-  if have_libav
-    videoproc_deps = [libavformat, libavcodec, libavutil, libswscale,
-                      dependency('threads')]
-    videoproc_sources = files('videoproc/main.c')
-    if host_machine.system() == 'linux'
-      videoproc_sources += files('security.c')
-      videoproc_deps += [glib]
-      if have_seccomp
-        videoproc_deps += [libseccomp]
-      endif
-      videoproc_deps += [cc.find_library('rt', required: false)]
-    endif
-    executable(
-      'nordstjernen-video',
-      videoproc_sources,
-      include_directories: include_directories('.'),
-      dependencies: videoproc_deps + [cc.find_library('m', required: false)],
-      link_args: nordstjernen_link_args,
-      win_subsystem: 'windows',
-      install: true,
-    )
+    message('SDL3 not found — audio playback helper (nordstjernen-audio) disabled')
   endif
 endif
 
-if not is_mobile and have_gtk
+if have_gtk
   subdir('gtk')
-endif
-
-if not is_mobile and not have_gtk
+elif not is_mobile
   message('GTK 4 shell disabled — building the engine, out-of-process renderer' +
-          ' and embeddable library without GTK. WebGL is unavailable in this' +
-          ' configuration (its GL context is GTK-backed).')
+          ' and embeddable library without GTK.')
 endif

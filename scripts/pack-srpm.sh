@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Build a source RPM (.src.rpm) of Nordstjernen. Every subproject the build
-# needs (Wuffs, pl_mpeg) is vendored in the tarball, and the one remaining
-# wrap — ns-pango, cloned with git — is switched off in the spec, so
-# `rpmbuild --rebuild` resolves offline against the system Pango.
+# needs (Wuffs, pl_mpeg, web-text-lib) is vendored in the tarball, so
+# `rpmbuild --rebuild` resolves offline.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -46,17 +45,15 @@ cat > "$SPEC" <<SPEC_EOF
 Name:           ${NAME}
 Version:        ${RPMVERSION}
 Release:        1%{?dist}
-Summary:        Nordstjernen Web Navigator — a small, hand-written web browser
+Summary:        Nordstjernen Web Browser — a small, hand-written web browser
 
-License:        LicenseRef-NSL-1.0
+License:        LicenseRef-NSL-1.0 OR GPL-3.0-or-later
 URL:            https://nordstjernen.org
 Source0:        ${SLUG}.tar.gz
 
 BuildRequires:  gcc
-BuildRequires:  gcc-c++
-BuildRequires:  meson >= 1.0
+BuildRequires:  meson >= 1.3
 BuildRequires:  ninja-build
-BuildRequires:  cmake
 BuildRequires:  pkgconf-pkg-config
 BuildRequires:  pkgconfig(gtk4)
 BuildRequires:  pkgconfig(epoxy)
@@ -67,7 +64,8 @@ BuildRequires:  pkgconfig(libpsl)
 BuildRequires:  pkgconfig(libseccomp)
 BuildRequires:  pkgconfig(sqlite3)
 BuildRequires:  pkgconfig(libwebp)
-BuildRequires:  pkgconfig(sdl2)
+BuildRequires:  pkgconfig(sdl3) >= 3.2.0
+BuildRequires:  glslang-devel
 BuildRequires:  pkgconfig(libavcodec) >= 60
 BuildRequires:  pkgconfig(libavformat) >= 60
 BuildRequires:  pkgconfig(libavutil) >= 58
@@ -83,24 +81,22 @@ Requires:       libcurl
 Requires:       uchardet
 
 %description
-Nordstjernen is a small, source-available web browser written in C with
+Nordstjernen is a small, free software web browser written in C with
 GTK 4 and libcurl. The HTML parser, CSS engine, layout, paint and
-JavaScript glue are written from scratch — no third-party browser
+JavaScript glue are the project's own — no third-party browser
 engine is used. SVG images are rendered in-engine.
 
 %prep
 %setup -q -n ${SLUG}
 
 %build
-# A rebuild has no network: the vendored subprojects are in the tarball and
-# ns-pango, the one git wrap, gives way to the system Pango.
+# A rebuild has no network: the vendored subprojects are in the tarball.
 meson setup builddir \\
     --prefix=%{_prefix} \\
     --libdir=%{_libdir} \\
     --buildtype=release \\
     -Db_lto=true \\
     -Db_ndebug=true \\
-    -Dns-pango=disabled \\
     -Dwebgpu=disabled \\
     --wrap-mode=nodownload
 meson compile -C builddir
@@ -108,6 +104,7 @@ meson compile -C builddir
 %install
 rm -rf %{buildroot}
 DESTDIR=%{buildroot} meson install --no-rebuild -C builddir
+rm %{buildroot}%{_bindir}/open-browser-nordstjernen
 
 # The browser statically compiles the engine; the embedding shared library
 # and its header serve external embedders only.
@@ -117,11 +114,11 @@ rmdir %{buildroot}%{_includedir}/nordstjernen 2>/dev/null || :
 
 %files
 %license %{_datadir}/%{name}/License.md
+%license %{_datadir}/%{name}/COPYING
 %doc README.md
 %{_bindir}/nordstjernen
 %{_bindir}/nordstjernen-renderer
 %{_bindir}/nordstjernen-audio
-%{_bindir}/nordstjernen-video
 %{_datadir}/applications/org.nordstjernen.WebBrowser.desktop
 %{_datadir}/metainfo/org.nordstjernen.WebBrowser.metainfo.xml
 %{_datadir}/%{name}/
@@ -135,8 +132,17 @@ fi
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database -q %{_datadir}/applications || :
 fi
+if command -v update-alternatives >/dev/null 2>&1; then
+    update-alternatives --remove internet-browser %{_bindir}/nordstjernen \\
+        >/dev/null 2>&1 || :
+    update-alternatives --install %{_bindir}/open-browser-nordstjernen open-browser-nordstjernen \\
+        %{_bindir}/nordstjernen 60 || :
+fi
 
 %postun
+if [ "\$1" = 0 ] && command -v update-alternatives >/dev/null 2>&1; then
+    update-alternatives --remove open-browser-nordstjernen %{_bindir}/nordstjernen || :
+fi
 if command -v gtk-update-icon-cache >/dev/null 2>&1; then
     gtk-update-icon-cache -q -t %{_datadir}/icons/hicolor || :
 fi
@@ -145,7 +151,7 @@ if command -v update-desktop-database >/dev/null 2>&1; then
 fi
 
 %changelog
-* $(LC_ALL=C date "+%a %b %d %Y") Andreas Røsdal <andreas.rosdal@gmail.com> - ${RPMVERSION}-1
+* $(LC_ALL=C date "+%a %b %d %Y") ${NS_PACKAGER:-Andreas Røsdal} - ${RPMVERSION}-1
 - Source RPM release of Nordstjernen ${VERSION}.
 SPEC_EOF
 

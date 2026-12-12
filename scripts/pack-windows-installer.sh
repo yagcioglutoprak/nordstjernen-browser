@@ -5,7 +5,7 @@
 # wraps it with NSIS (Modern UI 2) into a single per-user installer.
 # Per-user means $LOCALAPPDATA\Programs\Nordstjernen — no Administrator
 # rights are required, which matches the binary's refuse-to-run-elevated
-# policy (src/security.c::ns_security_refuse_root).
+# policy (src/security_root.c::ns_security_refuse_root).
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
@@ -29,6 +29,9 @@ fi
 
 resolve_makensis() {
     for cand in "${MAKENSIS:-}" \
+                "${MINGW_PREFIX:+$MINGW_PREFIX/bin/makensis.exe}" \
+                /c/msys64/ucrt64/bin/makensis.exe \
+                /ucrt64/bin/makensis.exe \
                 /c/msys64/mingw64/bin/makensis.exe \
                 /mingw64/bin/makensis.exe \
                 "/c/Program Files (x86)/NSIS/makensis.exe" \
@@ -40,9 +43,10 @@ resolve_makensis() {
     return 1
 }
 
+"$ROOT/scripts/check-no-profile-data.sh" "$BUNDLE"
 MAKENSIS=$(resolve_makensis) || {
     echo "pack-windows-installer: makensis not found." >&2
-    echo "Install with: pacman -S mingw-w64-x86_64-nsis" >&2
+    echo "Install with: pacman -S mingw-w64-ucrt-x86_64-nsis" >&2
     exit 1
 }
 

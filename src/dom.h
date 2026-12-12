@@ -1,12 +1,14 @@
 /* Nordstjernen — DOM data structure API.
  * Copyright 2026 Andreas Røsdal
- * SPDX-License-Identifier: LicenseRef-NSL-1.0
+ * SPDX-License-Identifier: LicenseRef-NSL-1.0 OR GPL-3.0-or-later
  */
 
 #ifndef NS_DOM_H
 #define NS_DOM_H
 
 #include <glib.h>
+
+#include "tag_names.h"
 
 G_BEGIN_DECLS
 
@@ -24,10 +26,13 @@ typedef enum ns_node_kind {
 
 #define NS_SHADOW_ATTR     "data-nd-shadow-root"
 #define NS_HOST_SCOPE_ATTR "data-nd-host"
+#define NS_ADOPTED_CSS_ATTR "data-nd-adopted-css"
 #define NS_CUSTOM_VALIDITY_ATTR "data-nd-custom-validity"
 #define NS_MEDIA_SRC_ATTR "data-nd-media-src"
 #define NS_MEDIA_POSTER_ATTR "data-nd-media-poster"
 #define NS_MEDIA_STREAM_ATTR "data-nd-media-stream"
+#define NS_MEDIA_SIZE_ATTR "data-nd-media-size"
+#define NS_SPELLCHECK_ARMED_ATTR "data-nd-spellchecked"
 #define NS_DOM_MAX_DEPTH 512
 
 typedef struct ns_attr {
@@ -65,49 +70,109 @@ typedef void (*ns_node_invalidator)(ns_node *self);
 #define NS_NODE_INPUT_INDETERMINATE (1u << 18)
 #define NS_NODE_HAS_LISTENERS  (1u << 19)
 #define NS_NODE_SHEET_DISABLED (1u << 20)
+#define NS_NODE_STYLE_USES_ATTR (1u << 21)
+#define NS_NODE_UA_OVERLAY (1u << 25)
+#define NS_NODE_SANDBOX_OPAQUE (1u << 26)
+#define NS_NODE_STYLE_ATTR_TRUSTED (1u << 27)
+#define NS_NODE_ATTR_MAYBE_ID  (1u << 22)
+#define NS_NODE_ATTR_MAYBE_SHADOW (1u << 23)
+#define NS_NODE_JS_ARMED       (1u << 28)
+#define NS_NODE_MATHML_NS      (1u << 16)
+
+#define NS_SVG_NAMESPACE    "http://www.w3.org/2000/svg"
+#define NS_MATHML_NAMESPACE "http://www.w3.org/1998/Math/MathML"
+
+typedef struct ns_node_extra {
+    void  *backing;
+    void (*backing_free)(void *);
+    GHashTable *id_index;
+    GHashTable *class_index;
+    GHashTable *tag_index;
+    struct ns_node *tpl_content;
+    int src_line;
+    int src_col;
+} ns_node_extra;
 
 struct ns_node {
-    ns_node_kind kind;
-
-    char *name;
-
-    char *text;
-    guint32 text_len;
-
-    ns_attr *attrs;
-
     struct ns_node *parent;
     struct ns_node *first_child;
     struct ns_node *last_child;
     struct ns_node *prev_sibling;
     struct ns_node *next_sibling;
 
-    void               *js_wrapper;
-    ns_node_invalidator js_invalidate;
-
-    void  *backing;
-    void (*backing_free)(void *);
-
-    GHashTable *id_index;
-    GHashTable *class_index;
-    GHashTable *tag_index;
-
+    char *name;
+    char *text;
+    ns_attr *attrs;
     void *class_set;
+    void *js_wrapper;
+    ns_node_extra *extra;
 
-    guint64 attr_bloom;
+    union {
+        guint64 attr_bloom;
+        guint64 text_hash;
+    };
 
+    guint32 text_len;
     guint32 attr_gen;
-
     guint32 flags;
-
-    /* 1-based source line/column of this element's content in the parsed
-       document (0 = unknown). Used so inline <script> stack traces report
-       document-relative positions like a real browser. */
-    int src_line;
-    int src_col;
-
-    struct ns_node *tpl_content;
+    ns_node_kind kind : 8;
+    guint16 tag;
 };
+
+static inline gboolean
+ns_node_is_tag(const ns_node *n, ns_tag tag)
+{
+    return n && n->kind == NS_NODE_ELEMENT && n->tag == tag;
+}
+
+static inline gboolean
+ns_node_is_html_tag(const ns_node *n, ns_tag tag)
+{
+    return ns_node_is_tag(n, tag) &&
+           !(n->flags & (NS_NODE_SVG_NS | NS_NODE_FOREIGN_NS));
+}
+
+static inline ns_node *
+ns_node_tpl_content(const ns_node *n)
+{
+    return n->extra ? n->extra->tpl_content : NULL;
+}
+
+static inline GHashTable *
+ns_node_id_index(const ns_node *n)
+{
+    return n->extra ? n->extra->id_index : NULL;
+}
+
+static inline GHashTable *
+ns_node_class_index(const ns_node *n)
+{
+    return n->extra ? n->extra->class_index : NULL;
+}
+
+static inline GHashTable *
+ns_node_tag_index(const ns_node *n)
+{
+    return n->extra ? n->extra->tag_index : NULL;
+}
+
+static inline int
+ns_node_src_line(const ns_node *n)
+{
+    return n->extra ? n->extra->src_line : 0;
+}
+
+static inline int
+ns_node_src_col(const ns_node *n)
+{
+    return n->extra ? n->extra->src_col : 0;
+}
+
+ns_node_extra *ns_node_extra_get(ns_node *n);
+void ns_node_set_tpl_content(ns_node *n, ns_node *content);
+void ns_node_set_source_position(ns_node *n, int line, int col);
+void ns_node_arm_invalidator(ns_node *n, ns_node_invalidator invalidate);
+void ns_node_disarm_invalidator(ns_node *n);
 
 ns_node *ns_node_new_document(void);
 ns_node *ns_node_new_element(char *name);
@@ -118,19 +183,29 @@ ns_node *ns_node_new_comment_len(char *text, guint32 len);
 
 void ns_node_set_name_borrow(ns_node *n, const char *name);
 void ns_node_set_name_owned(ns_node *n, char *name);
+void ns_node_set_name_borrow_tag(ns_node *n, const char *name, ns_tag tag);
+ns_tag ns_tag_lookup(const char *name);
+const char *ns_tag_name(ns_tag tag);
+const char *ns_element_namespace_uri(const ns_node *n);
 void ns_node_set_text_borrow(ns_node *n, const char *text);
+guint64 ns_node_text_hash(ns_node *n);
 void ns_node_replace_text_owned(ns_node *n, char *text);
 void ns_node_replace_text_len_owned(ns_node *n, char *text, guint32 len);
 char *ns_node_collect_all_text_len(const ns_node *root, size_t *out_len);
 gboolean ns_node_is_embedded_doc(const ns_node *n);
 void ns_node_own_strings_deep(ns_node *n);
-void ns_element_append_attr_borrow(ns_node *el, const char *name, const char *value);
+void ns_node_take_strings(ns_node *root);
+ns_attr *ns_element_append_attr_borrow(ns_node *el, ns_attr *tail_hint,
+                                       const char *name, const char *value);
 void ns_node_attach_backing(ns_node *root, void *backing, void (*destroy)(void *));
 
 void ns_node_free(ns_node *node);
 
 void ns_node_append_child(ns_node *parent, ns_node *child);
 void ns_node_remove(ns_node *child);
+void ns_dom_tree_changed(void);
+ns_node *ns_node_next_in_subtree(const ns_node *node, const ns_node *root,
+                                 gboolean descend);
 
 void        ns_element_set_attr(ns_node *el, const char *name, const char *value);
 void        ns_element_set_attr_len(ns_node *el, const char *name,
@@ -143,13 +218,17 @@ void        ns_element_remove_attr(ns_node *el, const char *name);
 void        ns_element_remove_attr_ns(ns_node *el, const char *namespace_uri,
                                       const char *local_name);
 gboolean    ns_attr_name_is_internal(const char *name);
+gboolean    ns_node_is_pdf_embed(const ns_node *n);
 
 ns_node    *ns_node_clone(const ns_node *src, gboolean deep);
 ns_node    *ns_template_content_get(ns_node *tpl);
 const char *ns_element_get_attr(const ns_node *el, const char *name);
+const char *ns_element_id_attr(const ns_node *el);
+gboolean    ns_element_has_shadow_marker(const ns_node *el);
 const char *ns_element_get_attr_len(const ns_node *el, const char *name,
                                     gsize *out_len);
 const ns_attr *ns_element_find_attr(const ns_node *el, const char *name);
+gboolean ns_node_in_html_document(const ns_node *n);
 const ns_attr *ns_element_find_attr_ns(const ns_node *el,
                                        const char *namespace_uri,
                                        const char *local_name);
@@ -158,9 +237,11 @@ guint64     ns_attr_name_bloom_bit(const char *name);
 guint64     ns_node_attr_bloom(const ns_node *el);
 gboolean    ns_node_has_class(const ns_node *el, const char *name, gsize len);
 gboolean    ns_node_is_element_named(const ns_node *n, const char *tag);
+int         ns_node_document_order_cmp(const ns_node *a, const ns_node *b);
 gboolean    ns_input_is_one_line_text(const ns_node *n);
 
 const ns_node *ns_node_root(const ns_node *n);
+const ns_node *ns_node_document_or_root(const ns_node *n);
 ns_node    *ns_node_find_first_element(const ns_node *root, const char *tag);
 ns_node    *ns_node_find_by_id(const ns_node *root, const char *id);
 ns_node    *ns_node_find_fragment_target(const ns_node *root, const char *frag);
@@ -185,8 +266,13 @@ void        ns_doc_tag_index_build(ns_node *doc);
 void        ns_doc_tag_index_subtree_added(ns_node *doc, ns_node *root);
 void        ns_doc_tag_index_subtree_removed(ns_node *doc, ns_node *root);
 GPtrArray  *ns_doc_tag_index_lookup(const ns_node *doc, const char *tag);
+ns_node       *ns_select_next_option(const ns_node *select, const ns_node *prev);
 const ns_node *ns_select_first_selected_option(const ns_node *select);
 const ns_node *ns_select_chosen_option(const ns_node *select);
+ns_node       *ns_option_select(const ns_node *option);
+gboolean       ns_select_picks_first_option(const ns_node *select);
+gboolean       ns_option_selectable(const ns_node *option);
+gboolean       ns_option_in_dropdown(const ns_node *option);
 char       *ns_option_value_dup(const ns_node *option);
 char       *ns_option_text_dup(const ns_node *option);
 char       *ns_option_label_dup(const ns_node *option);
@@ -199,7 +285,7 @@ gboolean    ns_element_effectively_inert(const ns_node *el);
 void        ns_dom_set_active_modal(const ns_node *modal);
 const ns_node *ns_dom_active_modal(void);
 char       *ns_node_collect_text(const ns_node *root);
-char       *ns_node_collect_all_text(const ns_node *root);
+char *ns_node_collect_own_text(const ns_node *root);
 
 char       *ns_node_inner_html(const ns_node *root);
 char       *ns_node_outer_html(const ns_node *node);
@@ -252,8 +338,13 @@ gboolean    ns_node_is_contenteditable_host(const ns_node *n);
 gboolean    ns_node_is_editable(const ns_node *n);
 gboolean    ns_node_spellcheck_used(const ns_node *n);
 const ns_node *ns_node_spellcheck_host(const ns_node *n);
+void        ns_node_arm_spellcheck(ns_node *n);
+gboolean    ns_node_spellcheck_armed(const ns_node *n);
 const char *ns_node_editable_value(const ns_node *n);
+ns_node    *ns_node_editable_text_node(const ns_node *host);
+ns_node    *ns_node_editable_text_container(ns_node *host);
 const char *ns_input_used_value(const ns_node *n);
+const char *ns_media_select_source(const ns_node *media);
 char       *ns_textarea_default_value_dup(const ns_node *n);
 char       *ns_textarea_value_dup(const ns_node *n);
 gboolean    ns_input_is_checked(const ns_node *n);

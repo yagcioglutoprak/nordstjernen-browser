@@ -1,6 +1,6 @@
 /* Nordstjernen — WebSocket client over libcurl's native WebSocket API.
  * Copyright 2026 Andreas Røsdal
- * SPDX-License-Identifier: LicenseRef-NSL-1.0
+ * SPDX-License-Identifier: LicenseRef-NSL-1.0 OR GPL-3.0-or-later
  */
 
 #include "ws.h"
@@ -10,6 +10,7 @@
 
 #include <string.h>
 
+#include "ext.h"
 #include "net.h"
 
 #define NS_WS_RECV_BUF       8192
@@ -35,7 +36,9 @@ struct ns_ws {
 
     char             *url;
     char             *origin;
+    char             *top_url;
     GPtrArray        *protocols;
+    char             *protocol;
 
     ns_ws_callbacks   cbs;
     gpointer          user_data;
@@ -68,7 +71,9 @@ ns_ws_destroy(ns_ws *ws)
     if (!ws) return;
     g_free(ws->url);
     g_free(ws->origin);
+    g_free(ws->top_url);
     if (ws->protocols) g_ptr_array_free(ws->protocols, TRUE);
+    g_free(ws->protocol);
     while (!g_queue_is_empty(&ws->out_queue)) {
         ns_ws_out_msg *m = g_queue_pop_head(&ws->out_queue);
         g_free(m->data);
@@ -424,10 +429,54 @@ ns_ws_handshake_progress(void *clientp, curl_off_t dltotal, curl_off_t dlnow,
     return g_atomic_int_get(&ws->exit_requested) ? 1 : 0;
 }
 
+static size_t
+ns_ws_response_header(char *line, size_t size, size_t nitems, void *userdata)
+{
+    static const char name[] = "sec-websocket-protocol:";
+    ns_ws *ws = userdata;
+    size_t len = size * nitems;
+    if (len >= sizeof name - 1 &&
+        g_ascii_strncasecmp(line, name, sizeof name - 1) == 0) {
+        g_free(ws->protocol);
+        ws->protocol = g_strstrip(g_strndup(line + sizeof name - 1,
+                                            len - (sizeof name - 1)));
+    }
+    return len;
+}
+
+static gboolean
+ns_ws_protocol_requested(const ns_ws *ws)
+{
+    for (guint i = 0; ws->protocols && i < ws->protocols->len; i++)
+        if (strcmp(g_ptr_array_index(ws->protocols, i), ws->protocol) == 0)
+            return TRUE;
+    return FALSE;
+}
+
 static gpointer
 ns_ws_worker_curl(gpointer data)
 {
     ns_ws *ws = data;
+    if (!ns_net_policy_allows(ws->url)) {
+        ns_ws_dispatch_error(ws, ns_net_policy_message());
+        ns_ws_dispatch_close(ws, 1006, ns_net_policy_message(), FALSE);
+        ns_ws_unref(ws);
+        return NULL;
+    }
+    if (!ns_net_connection_allowlist_allows(ws->origin, ws->url)) {
+        ns_ws_dispatch_error(ws, "blocked by Connection-Allowlist");
+        ns_ws_dispatch_close(ws, 1006, "blocked by Connection-Allowlist",
+                             FALSE);
+        ns_ws_unref(ws);
+        return NULL;
+    }
+    if (ns_ext_blocks(ws->url, ws->top_url ? ws->top_url : ws->origin,
+                      "websocket")) {
+        ns_ws_dispatch_error(ws, "blocked by extension");
+        ns_ws_dispatch_close(ws, 1006, "blocked by extension", FALSE);
+        ns_ws_unref(ws);
+        return NULL;
+    }
     CURL *curl = curl_easy_init();
     if (!curl) {
         ns_ws_dispatch_error(ws, "curl init failed");
@@ -438,12 +487,21 @@ ns_ws_worker_curl(gpointer data)
 
     curl_easy_setopt(curl, CURLOPT_URL, ws->url);
     curl_easy_setopt(curl, CURLOPT_CONNECT_ONLY, 2L);
+    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, ns_ws_response_header);
+    curl_easy_setopt(curl, CURLOPT_HEADERDATA, ws);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION,
                      (long)CURL_HTTP_VERSION_1_1);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, NS_USER_AGENT);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     ns_net_apply_curl_tls(curl);
     ns_net_apply_curl_proxy(curl, ws->url);
+    ns_net_address_guard address_guard;
+    ns_net_address_guard_init(&address_guard,
+        ws->origin && strcmp(ws->origin, "null") != 0 ? ws->origin
+                                                      : ws->top_url,
+        ws->url);
+    ns_net_apply_curl_address_guard(curl, &address_guard);
+    ns_net_curl_apply_cookies(curl, ws->url, ws->origin, ws->top_url);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 0L);
     curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
@@ -474,7 +532,9 @@ ns_ws_worker_curl(gpointer data)
     CURLcode rc = curl_easy_perform(curl);
 
     if (rc != CURLE_OK || g_atomic_int_get(&ws->exit_requested)) {
-        const char *msg = rc != CURLE_OK
+        const char *msg = address_guard.blocked
+            ? ns_net_address_guard_message(&address_guard)
+            : rc != CURLE_OK
             ? (errbuf[0] ? errbuf : curl_easy_strerror(rc))
             : "aborted";
         if (rc != CURLE_OK) ns_ws_dispatch_error(ws, msg);
@@ -488,9 +548,13 @@ ns_ws_worker_curl(gpointer data)
     {
         long code = 0;
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
-        if (code != 0 && code != 101) {
-            char *msg = g_strdup_printf(
+        char *msg = NULL;
+        if (code != 101)
+            msg = g_strdup_printf(
                 "WebSocket handshake failed (HTTP %ld)", code);
+        else if (ws->protocol && !ns_ws_protocol_requested(ws))
+            msg = g_strdup("WebSocket handshake failed (unrequested subprotocol)");
+        if (msg) {
             ns_ws_dispatch_error(ws, msg);
             ns_ws_dispatch_close(ws, 1006, msg, FALSE);
             g_free(msg);
@@ -607,6 +671,7 @@ ns_ws_available(void)
 ns_ws *
 ns_ws_new(const char        *url,
           const char        *origin,
+          const char        *top_url,
           const char *const *protocols,
           const ns_ws_callbacks *cbs,
           gpointer           user_data)
@@ -618,6 +683,7 @@ ns_ws_new(const char        *url,
     ws->refcount = 1;
     ws->url    = g_strdup(url);
     ws->origin = origin ? g_strdup(origin) : NULL;
+    ws->top_url = top_url ? g_strdup(top_url) : NULL;
     if (protocols && protocols[0]) {
         ws->protocols = g_ptr_array_new_with_free_func(g_free);
         for (int i = 0; protocols[i]; i++)
@@ -682,6 +748,14 @@ ns_ws_close(ns_ws *ws, int code, const char *reason)
     gsize rlen = reason ? strlen(reason) : 0;
     ns_ws_enqueue(ws, NS_WS_OUT_CLOSE, (const guint8 *)reason, rlen, code);
     g_atomic_int_set(&ws->state, NS_WS_STATE_CLOSING);
+}
+
+const char *
+ns_ws_protocol(ns_ws *ws)
+{
+    return ws && ws->protocol &&
+           g_atomic_int_get(&ws->state) != NS_WS_STATE_CONNECTING
+        ? ws->protocol : "";
 }
 
 int

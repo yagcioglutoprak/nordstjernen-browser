@@ -1,6 +1,6 @@
 /* Nordstjernen — text selection on the rendered page.
  * Copyright 2026 Andreas Røsdal
- * SPDX-License-Identifier: LicenseRef-NSL-1.0
+ * SPDX-License-Identifier: LicenseRef-NSL-1.0 OR GPL-3.0-or-later
  */
 
 #include "selection.h"
@@ -18,6 +18,99 @@ ns_selection_clear(ns_selection *sel)
     sel->anchor_byte = 0;
     sel->focus_byte  = 0;
     sel->active = FALSE;
+}
+
+typedef struct mark_ctx {
+    const ns_node *owner;
+    const ns_box  *box;
+    int            nth;
+    int            seen;
+    gboolean       done;
+} mark_ctx;
+
+static void
+mark_find_owner(const ns_box *b, const ns_node *owner, mark_ctx *ctx)
+{
+    if (b->dom) owner = b->dom;
+    if (b == ctx->box) {
+        ctx->owner = owner;
+        ctx->done = TRUE;
+        return;
+    }
+    for (const ns_box *c = b->first_child; c && !ctx->done; c = c->next_sibling)
+        mark_find_owner(c, owner, ctx);
+}
+
+static void
+mark_count(const ns_box *b, const ns_node *owner, mark_ctx *ctx)
+{
+    if (b->dom) owner = b->dom;
+    if (b->text && owner == ctx->owner) {
+        if (ctx->box ? b == ctx->box : ctx->seen == ctx->nth) {
+            ctx->box = b;
+            ctx->nth = ctx->seen;
+            ctx->done = TRUE;
+            return;
+        }
+        ctx->seen++;
+    }
+    for (const ns_box *c = b->first_child; c && !ctx->done; c = c->next_sibling)
+        mark_count(c, owner, ctx);
+}
+
+static ns_selection_end_mark
+selection_mark_end(const ns_box *root, const ns_box *box, gsize byte)
+{
+    ns_selection_end_mark m = { NULL, 0, 0 };
+    if (!box || !box->text) return m;
+    mark_ctx find = { NULL, box, 0, 0, FALSE };
+    mark_find_owner(root, NULL, &find);
+    if (!find.done || !find.owner) return m;
+    mark_ctx count = { find.owner, box, 0, 0, FALSE };
+    mark_count(root, NULL, &count);
+    if (count.done) {
+        m.dom = find.owner;
+        m.nth = count.nth;
+        m.byte = byte;
+    }
+    return m;
+}
+
+static const ns_box *
+selection_resolve_end(const ns_box *root, const ns_selection_end_mark *m)
+{
+    if (!m->dom) return NULL;
+    mark_ctx ctx = { m->dom, NULL, m->nth, 0, FALSE };
+    mark_count(root, NULL, &ctx);
+    if (!ctx.done || strlen(ctx.box->text) < m->byte) return NULL;
+    return ctx.box;
+}
+
+void
+ns_selection_save(const ns_box *root, const ns_selection *sel,
+                  ns_selection_mark *out)
+{
+    memset(out, 0, sizeof *out);
+    if (!root || !ns_selection_has_range(sel)) return;
+    out->anchor = selection_mark_end(root, sel->anchor_box, sel->anchor_byte);
+    out->focus = selection_mark_end(root, sel->focus_box, sel->focus_byte);
+    out->active = out->anchor.dom && out->focus.dom;
+}
+
+void
+ns_selection_restore(const ns_box *root, const ns_selection_mark *mark,
+                     ns_selection *sel)
+{
+    ns_selection_clear(sel);
+    if (!root || !mark->active) return;
+    const ns_box *anchor = selection_resolve_end(root, &mark->anchor);
+    const ns_box *focus = selection_resolve_end(root, &mark->focus);
+    if (!anchor || !focus) return;
+    sel->anchor_box = anchor;
+    sel->anchor_byte = mark->anchor.byte;
+    sel->focus_box = focus;
+    sel->focus_byte = mark->focus.byte;
+    sel->active = TRUE;
 }
 
 gboolean
@@ -48,6 +141,18 @@ containing_block(const ns_box *b)
     const ns_box *p = b ? b->parent : NULL;
     while (p && p->kind == NS_BOX_INLINE) p = p->parent;
     return p;
+}
+
+static const ns_box *
+box_frame_host(const ns_box *b)
+{
+    for (const ns_box *p = b; p; p = p->parent)
+        if (ns_node_is_tag(p->dom, NS_TAG_IFRAME) ||
+            ns_node_is_tag(p->dom, NS_TAG_FRAME) ||
+            ns_node_is_tag(p->dom, NS_TAG_OBJECT) ||
+            ns_node_is_pdf_embed(p->dom))
+            return p;
+    return NULL;
 }
 
 static gboolean
@@ -225,6 +330,7 @@ edge_walk_cb(const ns_box *b, gpointer ud)
     if (b->kind != NS_BOX_INLINE) return;
     if (!b->text || !*b->text) return;
     if (!box_user_selectable(b)) return;
+    if (box_frame_host(b)) return;
     if (!ctx->first) ctx->first = b;
     ctx->last = b;
 }
@@ -408,7 +514,7 @@ ns_selection_bounds(const ns_box *root, const ns_selection *sel,
                          run->end == strlen(b->text);
         if (!whole) {
             if (!ns_paint_inline_range_extents(b, run->start,
-                                               run->end - run->start,
+                                               run->end - run->start, NULL,
                                                &rx, &ry, &rw, &rh))
                 continue;
             rx += b->x;
@@ -441,6 +547,7 @@ typedef struct collect_ctx {
     gsize          last_byte;
     int            state;
     const ns_box  *prev_block;
+    const ns_box  *host;
 } collect_ctx;
 
 static void
@@ -485,6 +592,10 @@ collect_walk_cb(const ns_box *b, gpointer ud)
         }
         return;
     }
+    if (box_frame_host(b) != ctx->host) {
+        if (ctx->state == 1 && b == ctx->last_box) ctx->state = 2;
+        return;
+    }
     gsize tlen = strlen(b->text);
     if (ctx->first_box == ctx->last_box) {
         if (b == ctx->first_box) {
@@ -524,7 +635,7 @@ ns_selection_collect_text(const ns_box *root, const ns_selection *sel)
     order_endpoints(root, *sel, &first_box, &first_byte, &last_box, &last_byte);
     GString *out = g_string_new(NULL);
     collect_ctx ctx = { out, first_box, last_box, first_byte, last_byte, 0,
-                        NULL };
+                        NULL, box_frame_host(first_box) };
     walk_inline_pre(root, collect_walk_cb, &ctx);
     return g_string_free(out, FALSE);
 }

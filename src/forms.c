@@ -1,6 +1,6 @@
 /* Nordstjernen — HTML form validation, serialization, and submission helpers.
  * Copyright 2026 Andreas Røsdal
- * SPDX-License-Identifier: LicenseRef-NSL-1.0
+ * SPDX-License-Identifier: LicenseRef-NSL-1.0 OR GPL-3.0-or-later
  */
 
 #include <glib.h>
@@ -18,16 +18,53 @@ gboolean
 ns_form_is_submit_trigger(const ns_node *n)
 {
     if (!n || n->kind != NS_NODE_ELEMENT || !n->name) return FALSE;
-    if (strcmp(n->name, "button") == 0) {
+    if (ns_node_is_tag(n, NS_TAG_BUTTON)) {
         const char *type = ns_element_get_attr(n, "type");
         return !type || g_ascii_strcasecmp(type, "submit") == 0;
     }
-    if (strcmp(n->name, "input") == 0) {
+    if (ns_node_is_tag(n, NS_TAG_INPUT)) {
         const char *type = ns_element_get_attr(n, "type");
         return type && (g_ascii_strcasecmp(type, "submit") == 0 ||
                         g_ascii_strcasecmp(type, "image") == 0);
     }
     return FALSE;
+}
+
+static const ns_node *
+ns_form_scan_root(const ns_node *form, const ns_node *n)
+{
+    if (!form) return n;
+    const ns_node *root = form;
+    int depth = 0;
+    while (root->parent && root->kind != NS_NODE_DOCUMENT &&
+           depth++ < NS_FORM_MAX_DEPTH)
+        root = root->parent;
+    return root->kind == NS_NODE_DOCUMENT ? root : n;
+}
+
+static const ns_node *
+ns_form_default_button_in(const ns_node *scan, const ns_node *form,
+                          const ns_node *doc, int depth)
+{
+    if (!scan || depth >= NS_FORM_MAX_DEPTH) return NULL;
+    if (scan->kind == NS_NODE_DOCUMENT && scan->parent) return NULL;
+    if (scan->kind == NS_NODE_ELEMENT && ns_form_is_submit_trigger(scan) &&
+        ns_form_owner(scan, doc) == form)
+        return scan;
+    if (ns_node_is_html_tag(scan, NS_TAG_TEMPLATE)) return NULL;
+    for (const ns_node *c = scan->first_child; c; c = c->next_sibling) {
+        const ns_node *hit = ns_form_default_button_in(c, form, doc, depth + 1);
+        if (hit) return hit;
+    }
+    return NULL;
+}
+
+const ns_node *
+ns_form_default_button(const ns_node *form, const ns_node *doc)
+{
+    if (!form) return NULL;
+    return ns_form_default_button_in(ns_form_scan_root(form, doc ? doc : form),
+                                     form, doc, 0);
 }
 
 gboolean
@@ -36,8 +73,8 @@ ns_form_is_reset_trigger(const ns_node *n)
     if (!n || n->kind != NS_NODE_ELEMENT || !n->name) return FALSE;
     const char *type = ns_element_get_attr(n, "type");
     if (!type || g_ascii_strcasecmp(type, "reset") != 0) return FALSE;
-    return strcmp(n->name, "button") == 0 ||
-           strcmp(n->name, "input") == 0;
+    return ns_node_is_tag(n, NS_TAG_BUTTON) ||
+           ns_node_is_tag(n, NS_TAG_INPUT);
 }
 
 static gboolean
@@ -53,8 +90,8 @@ form_option_disabled(const ns_node *option)
     if (ns_element_effectively_disabled(option)) return TRUE;
     int depth = 0;
     for (const ns_node *p = option ? option->parent : NULL; p && depth++ < NS_FORM_MAX_DEPTH; p = p->parent) {
-        if (ns_node_is_element_named(p, "select")) return FALSE;
-        if (ns_node_is_element_named(p, "optgroup") &&
+        if (ns_node_is_tag(p, NS_TAG_SELECT)) return FALSE;
+        if (ns_node_is_tag(p, NS_TAG_OPTGROUP) &&
             ns_element_get_attr(p, "disabled"))
             return TRUE;
     }
@@ -73,17 +110,17 @@ form_selected_options(const ns_node *select)
         return out;
     }
     for (const ns_node *c = select->first_child; c; c = c->next_sibling) {
-        if (ns_node_is_element_named(c, "optgroup")) {
+        if (ns_node_is_tag(c, NS_TAG_OPTGROUP)) {
             if (ns_element_effectively_disabled(c) ||
                 ns_element_get_attr(c, "disabled"))
                 continue;
             for (const ns_node *cc = c->first_child; cc; cc = cc->next_sibling) {
-                if (ns_node_is_element_named(cc, "option") &&
+                if (ns_node_is_tag(cc, NS_TAG_OPTION) &&
                     ns_element_get_attr(cc, "selected") &&
                     !form_option_disabled(cc))
                     g_ptr_array_add(out, (gpointer)cc);
             }
-        } else if (ns_node_is_element_named(c, "option") &&
+        } else if (ns_node_is_tag(c, NS_TAG_OPTION) &&
                    ns_element_get_attr(c, "selected") &&
                    !form_option_disabled(c)) {
             g_ptr_array_add(out, (gpointer)c);
@@ -99,10 +136,10 @@ ns_form_collect_inputs_depth(const ns_node *form, const ns_node *n,
 {
     if (!n || depth >= NS_FORM_MAX_DEPTH) return;
     if (n->kind == NS_NODE_ELEMENT && n->name) {
-        gboolean is_input    = strcmp(n->name, "input") == 0;
-        gboolean is_textarea = strcmp(n->name, "textarea") == 0;
-        gboolean is_select   = strcmp(n->name, "select") == 0;
-        gboolean is_button   = strcmp(n->name, "button") == 0;
+        gboolean is_input    = ns_node_is_tag(n, NS_TAG_INPUT);
+        gboolean is_textarea = ns_node_is_tag(n, NS_TAG_TEXTAREA);
+        gboolean is_select   = ns_node_is_tag(n, NS_TAG_SELECT);
+        gboolean is_button   = ns_node_is_tag(n, NS_TAG_BUTTON);
         if (is_input || is_textarea || is_select || is_button) {
             if (!form_control_belongs_to(form, n, doc)) goto recurse;
             const char *name = ns_element_get_attr(n, "name");
@@ -167,16 +204,19 @@ ns_form_collect_inputs_depth(const ns_node *form, const ns_node *n,
         }
     }
 recurse:
-    for (const ns_node *c = n->first_child; c; c = c->next_sibling)
+    for (const ns_node *c = n->first_child; c; c = c->next_sibling) {
+        if (ns_node_is_embedded_doc(c)) continue;
         ns_form_collect_inputs_depth(form, c, doc, query, first, submitter,
                                      depth + 1);
+    }
 }
 
 void
 ns_form_collect_inputs(const ns_node *form, const ns_node *n, const ns_node *doc,
                     GString *query, gboolean *first, const ns_node *submitter)
 {
-    ns_form_collect_inputs_depth(form, n, doc, query, first, submitter, 0);
+    ns_form_collect_inputs_depth(form, ns_form_scan_root(form, n), doc, query,
+                                 first, submitter, 0);
 }
 
 static gboolean
@@ -230,9 +270,9 @@ ns_form_first_invalid_depth(const ns_node *form, const ns_node *n,
 {
     if (!n || depth >= NS_FORM_MAX_DEPTH) return NULL;
     if (n->kind == NS_NODE_ELEMENT && n->name) {
-        gboolean is_input    = strcmp(n->name, "input") == 0;
-        gboolean is_textarea = strcmp(n->name, "textarea") == 0;
-        gboolean is_select   = strcmp(n->name, "select") == 0;
+        gboolean is_input    = ns_node_is_tag(n, NS_TAG_INPUT);
+        gboolean is_textarea = ns_node_is_tag(n, NS_TAG_TEXTAREA);
+        gboolean is_select   = ns_node_is_tag(n, NS_TAG_SELECT);
         if (is_input || is_textarea || is_select) {
             if (form_control_belongs_to(form, n, doc) &&
                 !ns_element_effectively_disabled(n) &&
@@ -307,6 +347,7 @@ ns_form_first_invalid_depth(const ns_node *form, const ns_node *n,
         }
     }
     for (const ns_node *c = n->first_child; c; c = c->next_sibling) {
+        if (ns_node_is_embedded_doc(c)) continue;
         const ns_node *m = ns_form_first_invalid_depth(form, c, doc, depth + 1);
         if (m) return m;
     }
@@ -316,5 +357,5 @@ ns_form_first_invalid_depth(const ns_node *form, const ns_node *n,
 const ns_node *
 ns_form_first_invalid(const ns_node *form, const ns_node *n, const ns_node *doc)
 {
-    return ns_form_first_invalid_depth(form, n, doc, 0);
+    return ns_form_first_invalid_depth(form, ns_form_scan_root(form, n), doc, 0);
 }

@@ -4,11 +4,15 @@
 
 #include <string.h>
 
-#include "config.h"
 #include "image.h"
 #include "js.h"
 #include "net.h"
+#include "security.h"
 
+static ns_camera *ns_camera_open(const char *device);
+static void ns_camera_close(ns_camera *cam);
+
+static GMutex      g_camera_lock;
 static GHashTable *g_camera_decisions;
 static char *g_camera_pending;
 
@@ -34,60 +38,91 @@ ns_camera_record_decision(const char *origin, gboolean allow)
 char *
 ns_camera_take_pending_origin(void)
 {
+    g_mutex_lock(&g_camera_lock);
     char *origin = g_camera_pending;
     g_camera_pending = NULL;
+    g_mutex_unlock(&g_camera_lock);
     return origin;
 }
 
 void
 ns_camera_set_decision(const char *origin, int allow)
 {
-    if (!origin || !*origin) return;
-    ns_camera_record_decision(origin, allow ? TRUE : FALSE);
-    if (allow) {
-        ns_config *cfg = ns_config_mut();
-        if (cfg && !cfg->camera_enabled) {
-            cfg->camera_enabled = TRUE;
-            ns_config_save(NULL);
-        }
-    }
-    if (g_camera_pending && g_strcmp0(g_camera_pending, origin) == 0)
-        g_clear_pointer(&g_camera_pending, g_free);
+    ns_camera_set_state(origin, allow ? NS_CAMERA_ALLOW : NS_CAMERA_DENY);
 }
 
 int
-ns_camera_permission(ns_js *js)
+ns_camera_set_state(const char *origin, int state)
 {
-    const char *url = ns_js_current_url(js);
+    if (!origin || !*origin) return 0;
+    g_mutex_lock(&g_camera_lock);
+    gpointer prev = NULL;
+    gboolean was_pending = FALSE;
+    if (g_camera_decisions &&
+        g_hash_table_lookup_extended(g_camera_decisions, origin, NULL, &prev))
+        was_pending = GPOINTER_TO_INT(prev) == 3;
+    if (state == NS_CAMERA_ALLOW && !ns_security_capture_devices_allowed())
+        state = NS_CAMERA_ASK;
+    if (state == NS_CAMERA_ALLOW || state == NS_CAMERA_DENY)
+        ns_camera_record_decision(origin, state == NS_CAMERA_ALLOW);
+    else if (g_camera_decisions && !was_pending)
+        g_hash_table_remove(g_camera_decisions, origin);
+    if (state != NS_CAMERA_ASK && g_camera_pending &&
+        g_strcmp0(g_camera_pending, origin) == 0)
+        g_clear_pointer(&g_camera_pending, g_free);
+    g_mutex_unlock(&g_camera_lock);
+    return was_pending && state != NS_CAMERA_ASK;
+}
+
+static gboolean
+camera_decision_settled(gpointer key, gpointer value, gpointer user_data)
+{
+    (void)key; (void)user_data;
+    return GPOINTER_TO_INT(value) != 3;
+}
+
+void
+ns_camera_clear_decisions(void)
+{
+    g_mutex_lock(&g_camera_lock);
+    if (g_camera_decisions)
+        g_hash_table_foreach_remove(g_camera_decisions,
+                                    camera_decision_settled, NULL);
+    g_mutex_unlock(&g_camera_lock);
+}
+
+int
+ns_camera_permission(ns_js *js, const char *realm_url)
+{
+    const char *url = realm_url && *realm_url ? realm_url : ns_js_current_url(js);
     char *origin = ns_url_origin_from(url);
-    if (!origin || !*origin) {
+    gboolean opaque = !origin || !*origin || strcmp(origin, "null") == 0;
+    if (opaque) {
         g_free(origin);
         origin = g_strdup(url && *url ? url : "this page");
     }
 
+    g_mutex_lock(&g_camera_lock);
     if (!g_camera_decisions)
         g_camera_decisions = g_hash_table_new_full(g_str_hash, g_str_equal,
                                                    g_free, NULL);
     gpointer prev = NULL;
     if (g_hash_table_lookup_extended(g_camera_decisions, origin, NULL, &prev)) {
         int v = GPOINTER_TO_INT(prev);
+        if (opaque && v != 3)
+            g_hash_table_remove(g_camera_decisions, origin);
+        g_mutex_unlock(&g_camera_lock);
         g_free(origin);
         if (v == 1) return 1;
         if (v == 2) return 0;
         return -1;
     }
 
-    const char *allow_env = g_getenv("NS_CAMERA_ALLOW");
-    if (allow_env && allow_env[0] == '1') {
-        ns_camera_record_decision(origin, TRUE);
-        g_free(origin);
-        return 1;
-    }
-
     g_hash_table_insert(g_camera_decisions, g_strdup(origin),
                         GINT_TO_POINTER(3));
     g_free(g_camera_pending);
     g_camera_pending = g_strdup(origin);
+    g_mutex_unlock(&g_camera_lock);
     g_free(origin);
     return -1;
 }
@@ -130,6 +165,7 @@ ns_camera_active(void)
 #include <linux/videodev2.h>
 
 #define NS_CAMERA_BUFFERS 4
+#define NS_CAMERA_MAX_SIDE 8192
 
 typedef struct ns_camera_buf {
     void  *start;
@@ -142,6 +178,7 @@ struct ns_camera {
     int            width;
     int            height;
     guint32        pixfmt;
+    guint32        stride;
     ns_camera_buf  bufs[NS_CAMERA_BUFFERS];
     guint          n_bufs;
     gboolean       streaming;
@@ -192,7 +229,7 @@ ns_camera_unmap(ns_camera *cam)
     cam->n_bufs = 0;
 }
 
-ns_camera *
+static ns_camera *
 ns_camera_open(const char *device)
 {
     if (!device || !*device) device = "/dev/video0";
@@ -237,7 +274,13 @@ ns_camera_open(const char *device)
     req.count = NS_CAMERA_BUFFERS;
     req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     req.memory = V4L2_MEMORY_MMAP;
-    if (xioctl(fd, VIDIOC_REQBUFS, &req) != 0 || req.count < 2) {
+    gboolean geometry_ok =
+        fmt.fmt.pix.width > 0 && fmt.fmt.pix.width <= NS_CAMERA_MAX_SIDE &&
+        fmt.fmt.pix.height > 0 && fmt.fmt.pix.height <= NS_CAMERA_MAX_SIDE &&
+        (fmt.fmt.pix.pixelformat != V4L2_PIX_FMT_YUYV ||
+         fmt.fmt.pix.width % 2 == 0);
+    if (!geometry_ok || xioctl(fd, VIDIOC_REQBUFS, &req) != 0 ||
+        req.count < 2) {
         close(fd);
         return NULL;
     }
@@ -248,6 +291,8 @@ ns_camera_open(const char *device)
     cam->width = (int)fmt.fmt.pix.width;
     cam->height = (int)fmt.fmt.pix.height;
     cam->pixfmt = fmt.fmt.pix.pixelformat;
+    cam->stride = fmt.fmt.pix.bytesperline >= fmt.fmt.pix.width * 2
+        ? fmt.fmt.pix.bytesperline : fmt.fmt.pix.width * 2;
 
     for (guint i = 0; i < req.count && i < NS_CAMERA_BUFFERS; i++) {
         struct v4l2_buffer buf;
@@ -304,7 +349,7 @@ ns_camera_next_frame(ns_camera *cam)
     if (buf.index >= cam->n_bufs) return NULL;
 
     const guint8 *data = cam->bufs[buf.index].start;
-    gsize used = buf.bytesused;
+    gsize used = MIN((gsize)buf.bytesused, cam->bufs[buf.index].length);
     ns_texture *tex = NULL;
 
     if (cam->pixfmt == V4L2_PIX_FMT_MJPEG) {
@@ -314,12 +359,13 @@ ns_camera_next_frame(ns_camera *cam)
             cam->width = w;
             cam->height = h;
         }
-    } else if (cam->pixfmt == V4L2_PIX_FMT_YUYV) {
+    } else if (cam->pixfmt == V4L2_PIX_FMT_YUYV &&
+               (gsize)cam->stride * (gsize)cam->height <= used) {
         gsize stride = (gsize)cam->width * 4;
         gsize buf_len = stride * (gsize)cam->height;
-        guint8 *bgra = g_malloc(buf_len);
+        guint8 *bgra = g_malloc0(buf_len);
         yuyv_to_bgra(data, cam->width, cam->height,
-                     (gsize)cam->width * 2, bgra, stride);
+                     (gsize)cam->stride, bgra, stride);
         GBytes *bytes = g_bytes_new_take(bgra, buf_len);
         tex = ns_texture_new(cam->width, cam->height,
                              NS_TEXTURE_BGRA_PREMULTIPLIED, bytes, stride);
@@ -332,7 +378,7 @@ ns_camera_next_frame(ns_camera *cam)
 
 const char *ns_camera_device(const ns_camera *cam) { return cam ? cam->device : NULL; }
 
-void
+static void
 ns_camera_close(ns_camera *cam)
 {
     if (!cam) return;
@@ -380,14 +426,14 @@ ns_camera_enumerate(void)
     return out;
 }
 
-#else /* !__linux__ */
+#else
 
 struct ns_camera { int unused; };
 
-ns_camera  *ns_camera_open(const char *device) { (void)device; return NULL; }
+static ns_camera *ns_camera_open(const char *device) { (void)device; return NULL; }
 ns_texture *ns_camera_next_frame(ns_camera *cam) { (void)cam; return NULL; }
 const char *ns_camera_device(const ns_camera *cam) { (void)cam; return NULL; }
-void        ns_camera_close(ns_camera *cam) { (void)cam; }
+static void ns_camera_close(ns_camera *cam) { (void)cam; }
 GPtrArray  *ns_camera_enumerate(void) { return g_ptr_array_new(); }
 
 #endif

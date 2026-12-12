@@ -18,7 +18,8 @@ Snaps give Nordstjernen a single, distro-agnostic binary that runs on
 any Ubuntu release (and most other Linux distributions) with automatic
 updates from the store and no dependency hunting. The snap ships its own
 copies of the non-platform libraries (libcurl, OpenSSL, uchardet, libpsl,
-SQLite, libseccomp, libwebp, SDL2, Enchant) and pulls GTK 4, Pango, Cairo, and
+SQLite, libseccomp, libwebp, SDL3, Enchant, glslang, FFmpeg's `libav*`,
+GStreamer) and pulls GTK 4, Pango, Cairo, and
 GTK's stack from the shared **GNOME platform snap** via the `gnome`
 extension, so the package stays small.
 
@@ -44,7 +45,11 @@ From a clean checkout:
 
 This reads `snap/snapcraft.yaml`, spins up a `core24` (Ubuntu 24.04)
 build container, compiles the engine with meson/ninja, stages the
-runtime libraries, and emits a single artefact:
+runtime libraries, and emits a single artefact. Ubuntu 24.04's own
+packages do not meet the build's floors (its libcurl is 8.5 with no
+WebSocket support, the floor is 8.11, and it has no SDL3 package; see
+`Linux.md`), so on that base the recipe has to build libcurl and SDL3 as
+parts of their own, or use a newer base:
 
     nordstjernen_<version>_amd64.snap
 
@@ -92,7 +97,6 @@ browser ships —
   * `nordstjernen`          — the GTK 4 shell
   * `nordstjernen-renderer` — the sandboxed per-tab engine process
   * `nordstjernen-audio`    — the audio helper (MP2/MP3, Opus/Vorbis)
-  * `nordstjernen-video`    — the MSE video helper (built with libav)
 
 — into `usr/bin` alongside the data, icons, `.desktop` file, and
 AppStream metainfo. The shell locates the helper binaries relative
@@ -101,7 +105,9 @@ inside the snap's `$SNAP/usr/bin` with no path patching. (The
 `NS_RENDERER` environment variable can still override the renderer path
 if needed.)
 
-`build-packages` are the `-dev` packages from `Linux.md`;
+`build-packages` are the `-dev` packages from `Linux.md`, plus `rustc`
+1.100 or newer for the HTML and URL parsers (newer than Ubuntu 24.04's
+package; `scripts/ensure-rust.sh` installs one with rustup);
 `stage-packages` are the matching runtime shared libraries that the
 GNOME platform snap does **not** provide, so they get bundled into the
 snap.
@@ -128,7 +134,7 @@ into:
 | `browser-support` (`allow-sandbox: true`) | **The important one.** Each tab's engine runs in its own process locked down with Landlock + a seccomp allow-list (`src/security.c`). Under strict confinement the snap's own seccomp/AppArmor profile sits on top; `browser-support` with `allow-sandbox: true` permits the `seccomp`, `landlock_*`, and process-spawning syscalls the per-tab sandbox needs. Without it the browser still runs, but the in-tree sandbox degrades (it logs a warning and continues unconfined) — so this plug is what keeps Nordstjernen's defence-in-depth intact inside the snap. |
 | `network`, `network-bind` | libcurl networking and local IPC sockets between the shell and renderer processes. |
 | `opengl` | WebGL (enabled by default) and GTK's GL-accelerated rendering. |
-| `audio-playback` | the `nordstjernen-audio` helper (MP2 over PulseAudio/PipeWire). |
+| `audio-playback` | the `nordstjernen-audio` helper, which plays MP2/MP3/Opus/Vorbis through SDL3 (PulseAudio/PipeWire). |
 | `home`, `removable-media` | open/save files (downloads, local `file://` pages) the user explicitly chooses. |
 | `password-manager-service` | optional integration with the desktop secret store. |
 | `mount-observe` | lets the engine resolve mounted paths cleanly. |

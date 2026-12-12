@@ -1,15 +1,17 @@
-/* Nordstjernen — HTML helper utilities shared across the lexbor frontend.
+/* Nordstjernen — HTML helper utilities shared across the HTML frontend.
  * Copyright 2026 Andreas Røsdal
- * SPDX-License-Identifier: LicenseRef-NSL-1.0
+ * SPDX-License-Identifier: LicenseRef-NSL-1.0 OR GPL-3.0-or-later
  */
 
 #include "html.h"
+#include "net.h"
+#include "pdf.h"
 
 #include <math.h>
+#include <errno.h>
 #include <string.h>
 #include <uchardet.h>
 
-#include <lexbor/core/base.h>
 
 static void
 ns_html_append_digits(GString *num, const char **p)
@@ -693,6 +695,43 @@ ns_encoding_label_to_name(const char *label)
     return NULL;
 }
 
+const char *
+ns_html_encoding_for_label(const char *label)
+{
+    return ns_encoding_label_to_name(label);
+}
+
+const char *
+ns_html_encoding_for_label_utf16(const char *label)
+{
+    static const struct { const char *label; const char *name; } utf16[] = {
+        { "unicodefffe", "UTF-16BE" },
+        { "utf-16be", "UTF-16BE" },
+        { "csunicode", "UTF-16LE" },
+        { "iso-10646-ucs-2", "UTF-16LE" },
+        { "ucs-2", "UTF-16LE" },
+        { "unicode", "UTF-16LE" },
+        { "unicodefeff", "UTF-16LE" },
+        { "utf-16", "UTF-16LE" },
+        { "utf-16le", "UTF-16LE" },
+    };
+    if (!label) return NULL;
+    g_autofree char *trimmed = g_strstrip(g_strdup(label));
+    for (gsize i = 0; i < G_N_ELEMENTS(utf16); i++)
+        if (g_ascii_strcasecmp(trimmed, utf16[i].label) == 0)
+            return utf16[i].name;
+    return ns_encoding_label_to_name(trimmed);
+}
+
+const char *
+ns_html_content_type_encoding(const char *content_type)
+{
+    if (!content_type) return NULL;
+    g_autofree char *label = charset_value_in(content_type,
+                                              strlen(content_type));
+    return ns_html_encoding_for_label_utf16(label);
+}
+
 char *
 ns_html_declared_charset(const char *body, gsize len, const char *content_type)
 {
@@ -729,20 +768,125 @@ charset_is_dangerous(const char *cs)
     return bad;
 }
 
-char *
-ns_html_decode_body_full(const char *body, gsize len,
-                         const char *content_type, char **charset_out)
+static gsize
+utf8_valid_span(const char *text, gsize len)
 {
+    gsize at = 0;
+    while (at < len) {
+        const char *stop = NULL;
+        if (g_utf8_validate(text + at, (gssize)(len - at), &stop))
+            return len;
+        at = (gsize)(stop - text);
+        if (at >= len || text[at] != '\0') return at;
+        at++;
+    }
+    return len;
+}
+
+static char *
+utf8_make_valid_keeping_nul(const char *text, gsize len, gsize *len_out)
+{
+    GString *out = g_string_sized_new(len + 1);
+    gsize at = 0;
+    while (at < len) {
+        gsize valid = utf8_valid_span(text + at, len - at);
+        g_string_append_len(out, text + at, (gssize)valid);
+        at += valid;
+        if (at < len) {
+            g_string_append(out, "\xef\xbf\xbd");
+            at++;
+        }
+    }
+    *len_out = out->len;
+    return g_string_free(out, FALSE);
+}
+
+static GIConv
+charset_open_decoder(const char *declared)
+{
+    static const struct { const char *name; const char *codecs[4]; } map[] = {
+        { "EUC-JP",      { "EUC-JP-MS", "EUC-JP", NULL } },
+        { "EUC-KR",      { "CP949", "UHC", "EUC-KR", NULL } },
+        { "Big5",        { "BIG5-HKSCS", "BIG5", NULL } },
+        { "GBK",         { "GB18030", "GBK", NULL } },
+        { "gb18030",     { "GB18030", NULL } },
+        { "ISO-2022-JP", { "CP50221", "ISO-2022-JP-MS", "ISO-2022-JP", NULL } },
+        { "Shift_JIS",   { "CP932", "SHIFT_JIS", NULL } },
+    };
+    const char *name = ns_encoding_label_to_name(declared);
+    for (gsize i = 0; name && i < G_N_ELEMENTS(map); i++) {
+        if (g_ascii_strcasecmp(name, map[i].name) != 0) continue;
+        for (gsize k = 0; map[i].codecs[k]; k++) {
+            GIConv cd = g_iconv_open("UTF-8", map[i].codecs[k]);
+            if (cd != (GIConv)-1) return cd;
+        }
+    }
+    g_autofree char *fallback = charset_normalize(name ? name : declared);
+    return g_iconv_open("UTF-8", fallback);
+}
+
+static gboolean
+charset_is_seven_bit(const char *declared)
+{
+    const char *name = ns_encoding_label_to_name(declared);
+    return name && g_ascii_strcasecmp(name, "ISO-2022-JP") == 0;
+}
+
+static char *
+charset_decode_with(GIConv cd, const char *body, gsize len, gsize *len_out)
+{
+    if (cd == (GIConv)-1) return NULL;
+    GString *out = g_string_sized_new(len + len / 2 + 16);
+    char *in = (char *)body;
+    gsize in_left = len;
+    char chunk[4096];
+    while (in_left > 0) {
+        char *to = chunk;
+        gsize to_left = sizeof chunk;
+        gsize converted = g_iconv(cd, &in, &in_left, &to, &to_left);
+        int reason = errno;
+        g_string_append_len(out, chunk, to - chunk);
+        if (converted != (gsize)-1 || reason == E2BIG) continue;
+        g_string_append(out, "\xef\xbf\xbd");
+        if (reason != EILSEQ) break;
+        in++;
+        in_left--;
+    }
+    char *to = chunk;
+    gsize to_left = sizeof chunk;
+    if (g_iconv(cd, NULL, NULL, &to, &to_left) != (gsize)-1)
+        g_string_append_len(out, chunk, to - chunk);
+    g_iconv_close(cd);
+    *len_out = out->len;
+    return g_string_free(out, FALSE);
+}
+
+static char *
+charset_decode_declared(const char *body, gsize len, const char *declared,
+                        gsize *len_out)
+{
+    return charset_decode_with(charset_open_decoder(declared), body, len,
+                               len_out);
+}
+
+char *
+ns_html_decode_body_len(const char *body, gsize len,
+                        const char *content_type, char **charset_out,
+                        gsize *len_out)
+{
+    gsize unused_len;
+    if (!len_out) len_out = &unused_len;
+    *len_out = 0;
     if (charset_out) *charset_out = NULL;
     if (!body || len == 0) return g_strdup("");
 
     if (len >= 3 && memcmp(body, "\xef\xbb\xbf", 3) == 0) {
         charset_report(charset_out, "UTF-8");
-        return g_utf8_make_valid(body + 3, (gssize)(len - 3));
+        return utf8_make_valid_keeping_nul(body + 3, len - 3, len_out);
     }
     if (len >= 2 && memcmp(body, "\xff\xfe", 2) == 0) {
         char *out = g_convert(body + 2, (gssize)(len - 2), "UTF-8", "UTF-16LE",
-                              NULL, NULL, NULL);
+                              NULL, len_out, NULL);
         if (out) {
             charset_report(charset_out, "UTF-16LE");
             return out;
@@ -750,7 +894,7 @@ ns_html_decode_body_full(const char *body, gsize len,
     }
     if (len >= 2 && memcmp(body, "\xfe\xff", 2) == 0) {
         char *out = g_convert(body + 2, (gssize)(len - 2), "UTF-8", "UTF-16BE",
-                              NULL, NULL, NULL);
+                              NULL, len_out, NULL);
         if (out) {
             charset_report(charset_out, "UTF-16BE");
             return out;
@@ -764,29 +908,37 @@ ns_html_decode_body_full(const char *body, gsize len,
     gboolean declared_utf8 = FALSE;
     if (declared) {
         char *cs = charset_normalize(declared);
-        g_free(declared);
         if (g_ascii_strcasecmp(cs, "UTF-8") == 0) {
             declared_utf8 = TRUE;
         } else if (!charset_is_dangerous(cs)) {
             char *out = g_convert(body, (gssize)len, "UTF-8", cs,
-                                  NULL, NULL, NULL);
+                                  NULL, len_out, NULL);
+            if (!out && (utf8_valid_span(body, len) != len ||
+                         charset_is_seven_bit(declared)))
+                out = charset_decode_declared(body, len, declared, len_out);
             if (out) {
                 charset_report(charset_out, cs);
                 g_free(cs);
+                g_free(declared);
                 return out;
             }
         }
         g_free(cs);
+        g_free(declared);
     }
 
-    if (g_utf8_validate(body, (gssize)len, NULL)) {
+    if (utf8_valid_span(body, len) == len) {
         charset_report(charset_out, "UTF-8");
-        return g_strndup(body, len);
+        char *copy = g_malloc(len + 1);
+        memcpy(copy, body, len);
+        copy[len] = '\0';
+        *len_out = len;
+        return copy;
     }
 
     if (declared_utf8) {
         charset_report(charset_out, "UTF-8");
-        return g_utf8_make_valid(body, (gssize)len);
+        return utf8_make_valid_keeping_nul(body, len, len_out);
     }
 
     char *charset = NULL;
@@ -807,7 +959,7 @@ ns_html_decode_body_full(const char *body, gsize len,
     if (charset) {
         if (!charset_is_dangerous(charset)) {
             char *out = g_convert(body, (gssize)len, "UTF-8", charset,
-                                  NULL, NULL, NULL);
+                                  NULL, len_out, NULL);
             if (out) {
                 charset_report(charset_out, charset);
                 g_free(charset);
@@ -818,12 +970,337 @@ ns_html_decode_body_full(const char *body, gsize len,
     }
 
     char *latin1 = g_convert(body, (gssize)len, "UTF-8", "WINDOWS-1252",
-                             NULL, NULL, NULL);
+                             NULL, len_out, NULL);
     if (latin1) {
         charset_report(charset_out, "WINDOWS-1252");
         return latin1;
     }
 
     charset_report(charset_out, "UTF-8");
-    return g_utf8_make_valid(body, (gssize)len);
+    return utf8_make_valid_keeping_nul(body, len, len_out);
+}
+
+char *
+ns_html_decode_body_full(const char *body, gsize len,
+                         const char *content_type, char **charset_out)
+{
+    return ns_html_decode_body_len(body, len, content_type, charset_out, NULL);
+}
+
+char *
+ns_html_decode_with_encoding(const char *body, gsize len,
+                             const char *encoding, gsize *len_out)
+{
+    if (g_ascii_strcasecmp(encoding, "replacement") == 0)
+        return utf8_make_valid_keeping_nul("\xef\xbf\xbd", len ? 3 : 0,
+                                           len_out);
+    char *out = NULL;
+    if (g_ascii_strncasecmp(encoding, "UTF-16", 6) == 0)
+        out = charset_decode_with(g_iconv_open("UTF-8", encoding), body, len,
+                                  len_out);
+    else if (g_ascii_strcasecmp(encoding, "UTF-8") != 0 &&
+             !charset_is_dangerous(encoding))
+        out = charset_decode_declared(body, len, encoding, len_out);
+    return out ? out : utf8_make_valid_keeping_nul(body, len, len_out);
+}
+
+static gboolean
+html_content_type_starts(const char *content_type, const char *prefix)
+{
+    return content_type && prefix &&
+        g_ascii_strncasecmp(content_type, prefix, strlen(prefix)) == 0;
+}
+
+static gboolean
+html_content_type_is_plain_html(const char *content_type)
+{
+    if (!html_content_type_starts(content_type, "text/html")) return FALSE;
+    char next = content_type[9];
+    return next == '\0' || next == ';' || g_ascii_isspace(next);
+}
+
+#define NS_HTML_LOAD_PRESCAN 1024
+
+typedef enum {
+    NS_HTML_LOAD_UNDECIDED,
+    NS_HTML_LOAD_STREAMING,
+    NS_HTML_LOAD_OFF,
+} ns_html_load_state;
+
+struct ns_html_load {
+    ns_html_load_state state;
+    gboolean        scripting;
+    char           *url;
+    char           *content_type;
+    GByteArray     *prescan;
+    ns_html_stream *stream;
+    guint8          carry[4];
+    gsize           carry_len;
+    gsize           seen;
+};
+
+static gboolean
+html_load_enabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0)
+        enabled = g_strcmp0(g_getenv("NS_HTML_STREAM_LOAD"), "0") != 0;
+    return enabled;
+}
+
+ns_html_load *
+ns_html_load_new(gboolean scripting)
+{
+    if (!html_load_enabled()) return NULL;
+    ns_html_load *load = g_new0(ns_html_load, 1);
+    load->scripting = scripting;
+    return load;
+}
+
+static void
+html_load_stop(ns_html_load *load)
+{
+    load->state = NS_HTML_LOAD_OFF;
+    load->carry_len = 0;
+    g_clear_pointer(&load->stream, ns_html_stream_cancel);
+    g_clear_pointer(&load->prescan, g_byte_array_unref);
+}
+
+static void
+html_load_restart(ns_html_load *load, const char *url, const char *raw_headers)
+{
+    html_load_stop(load);
+    g_free(load->url);
+    g_free(load->content_type);
+    load->url = g_strdup(url ? url : "");
+    load->content_type = ns_net_raw_header_values(raw_headers, "Content-Type");
+    load->seen = 0;
+    load->state = html_content_type_is_plain_html(load->content_type)
+        ? NS_HTML_LOAD_UNDECIDED : NS_HTML_LOAD_OFF;
+    if (load->state == NS_HTML_LOAD_UNDECIDED)
+        load->prescan = g_byte_array_new();
+}
+
+static void
+html_load_feed(ns_html_load *load, const guint8 *data, gsize len)
+{
+    g_autofree guint8 *joined = NULL;
+    if (load->carry_len > 0) {
+        joined = g_malloc(load->carry_len + len);
+        memcpy(joined, load->carry, load->carry_len);
+        memcpy(joined + load->carry_len, data, len);
+        data = joined;
+        len += load->carry_len;
+        load->carry_len = 0;
+    }
+    gsize valid = utf8_valid_span((const char *)data, len);
+    gsize rest = len - valid;
+    if (rest > 0) {
+        gboolean incomplete = rest < sizeof load->carry &&
+            g_utf8_get_char_validated((const char *)data + valid,
+                                      (gssize)rest) == (gunichar)-2;
+        if (!incomplete) {
+            html_load_stop(load);
+            return;
+        }
+        memcpy(load->carry, data + valid, rest);
+        load->carry_len = rest;
+    }
+    ns_html_stream_feed(load->stream, (const char *)data, valid);
+}
+
+static gboolean
+html_load_declares_other_charset(const ns_html_load *load)
+{
+    char *label = charset_value_in(load->content_type,
+                                   strlen(load->content_type));
+    if (!label)
+        label = charset_value_in((const char *)load->prescan->data,
+                                 MIN(load->prescan->len, NS_HTML_LOAD_PRESCAN));
+    if (!label) return FALSE;
+    char *name = charset_normalize(label);
+    gboolean other = g_ascii_strcasecmp(name, "UTF-8") != 0;
+    g_free(label);
+    g_free(name);
+    return other;
+}
+
+static void
+html_load_decide(ns_html_load *load)
+{
+    GByteArray *head = g_steal_pointer(&load->prescan);
+    const guint8 *data = head->data;
+    gsize len = head->len;
+    gboolean utf8_bom = len >= 3 && memcmp(data, "\xef\xbb\xbf", 3) == 0;
+    gboolean utf16_bom = len >= 2 && (memcmp(data, "\xff\xfe", 2) == 0 ||
+                                      memcmp(data, "\xfe\xff", 2) == 0);
+    load->prescan = head;
+    gboolean other = utf16_bom ||
+                     (!utf8_bom && html_load_declares_other_charset(load));
+    load->prescan = NULL;
+    if (other) {
+        html_load_stop(load);
+    } else {
+        load->state = NS_HTML_LOAD_STREAMING;
+        load->stream = ns_html_stream_new(load->scripting);
+        gsize skip = utf8_bom ? 3 : 0;
+        html_load_feed(load, data + skip, len - skip);
+    }
+    g_byte_array_unref(head);
+}
+
+void
+ns_html_load_chunk(ns_html_load *load, const char *url,
+                   const char *raw_headers, const guint8 *data, gsize len)
+{
+    if (!load) return;
+    if (!load->url || g_strcmp0(load->url, url ? url : "") != 0)
+        html_load_restart(load, url, raw_headers);
+    load->seen += len;
+    if (load->state == NS_HTML_LOAD_UNDECIDED) {
+        g_byte_array_append(load->prescan, data, (guint)len);
+        if (load->prescan->len >= NS_HTML_LOAD_PRESCAN)
+            html_load_decide(load);
+    } else if (load->state == NS_HTML_LOAD_STREAMING) {
+        html_load_feed(load, data, len);
+    }
+}
+
+void
+ns_html_load_finish(ns_html_load *load, ns_response *resp)
+{
+    if (!load) return;
+    gboolean whole = resp && !resp->error && resp->body &&
+                     resp->status >= 200 && resp->status < 300 &&
+                     load->seen == resp->body->len &&
+                     html_content_type_is_plain_html(resp->content_type) &&
+                     g_strcmp0(load->content_type, resp->content_type) == 0;
+    if (whole && load->state == NS_HTML_LOAD_UNDECIDED)
+        html_load_decide(load);
+    if (whole && load->state == NS_HTML_LOAD_STREAMING &&
+        load->carry_len == 0) {
+        resp->document = ns_html_stream_finish(g_steal_pointer(&load->stream));
+        resp->document_bytes = resp->body->len;
+        resp->document_free = (GDestroyNotify)ns_node_free;
+    }
+    html_load_stop(load);
+    g_free(load->url);
+    g_free(load->content_type);
+    g_free(load);
+}
+
+ns_node *
+ns_html_take_loaded_document(ns_response *resp, gboolean scripting)
+{
+    if (!resp || !resp->document) return NULL;
+    ns_node *doc = g_steal_pointer(&resp->document);
+    gboolean parsed_with_scripting =
+        !(doc->flags & NS_NODE_SCRIPTING_DISABLED);
+    if (resp->body && resp->body->len == resp->document_bytes &&
+        html_content_type_is_plain_html(resp->content_type) &&
+        parsed_with_scripting == !!scripting)
+        return doc;
+    ns_node_free(doc);
+    return NULL;
+}
+
+static gboolean
+html_content_type_is_html(const char *content_type)
+{
+    return html_content_type_starts(content_type, "text/html") ||
+           html_content_type_starts(content_type, "application/xhtml");
+}
+
+static gboolean
+html_content_type_is_json(const char *content_type)
+{
+    return html_content_type_starts(content_type, "application/json") ||
+           html_content_type_starts(content_type, "text/json") ||
+           (content_type && strstr(content_type, "+json") != NULL);
+}
+
+static gboolean
+html_content_type_is_xml(const char *content_type)
+{
+    if (!content_type) return FALSE;
+    if (strstr(content_type, "xhtml") || strstr(content_type, "svg"))
+        return FALSE;
+    return html_content_type_starts(content_type, "text/xml") ||
+           html_content_type_starts(content_type, "application/xml") ||
+           strstr(content_type, "+xml") != NULL;
+}
+
+static gboolean
+html_content_type_is_pdf(const char *content_type)
+{
+    return html_content_type_starts(content_type, "application/pdf") ||
+           html_content_type_starts(content_type, "application/x-pdf");
+}
+
+static char *
+html_text_document(const char *url, const char *text)
+{
+    char *esc_url = ns_html_escape_text(url && *url ? url : "text file");
+    char *esc_text = ns_html_escape_text(text ? text : "");
+    char *html = g_strconcat(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>",
+        esc_url,
+        "</title><style>"
+        "body{margin:0;background:#fff;color:#111}"
+        "pre{margin:0;padding:12px;font:13px/1.45 ui-monospace,"
+        "\"SF Mono\",Menlo,Consolas,monospace;white-space:pre-wrap;"
+        "overflow-wrap:anywhere}"
+        "</style></head><body><pre>",
+        esc_text,
+        "</pre></body></html>",
+        NULL);
+    g_free(esc_url);
+    g_free(esc_text);
+    return html;
+}
+
+void
+ns_html_prepare_document_response(ns_response *resp)
+{
+    if (!resp || !resp->body || !resp->content_type)
+        return;
+    const char *final_url = resp->final_url ? resp->final_url : "";
+    char *html = NULL;
+    if (html_content_type_starts(resp->content_type, "image/")) {
+        html = ns_html_image_document(final_url);
+    } else if (html_content_type_is_pdf(resp->content_type)) {
+        g_free(resp->csp_header);
+        html = ns_pdf_document_html(resp->body->data, resp->body->len,
+                                    final_url, &resp->csp_header);
+    } else if (html_content_type_is_json(resp->content_type)) {
+        char *decoded = ns_html_decode_body_full((const char *)resp->body->data,
+                                                 resp->body->len,
+                                                 resp->content_type, NULL);
+        html = ns_html_json_document(final_url, decoded,
+                                     decoded ? strlen(decoded) : 0);
+        if (!html) html = html_text_document(final_url, decoded);
+        g_free(decoded);
+    } else if (html_content_type_is_xml(resp->content_type)) {
+        char *decoded = ns_html_decode_body_full((const char *)resp->body->data,
+                                                 resp->body->len,
+                                                 resp->content_type, NULL);
+        html = ns_html_xml_document(final_url, decoded,
+                                    decoded ? strlen(decoded) : 0);
+        if (!html) html = html_text_document(final_url, decoded);
+        g_free(decoded);
+    } else if (html_content_type_starts(resp->content_type, "text/") &&
+               !html_content_type_is_html(resp->content_type)) {
+        char *decoded = ns_html_decode_body_full((const char *)resp->body->data,
+                                                 resp->body->len,
+                                                 resp->content_type, NULL);
+        html = html_text_document(final_url, decoded);
+        g_free(decoded);
+    }
+    if (!html)
+        return;
+    g_byte_array_set_size(resp->body, 0);
+    g_byte_array_append(resp->body, (const guint8 *)html, strlen(html));
+    g_free(html);
+    g_free(resp->content_type);
+    resp->content_type = g_strdup("text/html; charset=utf-8");
 }

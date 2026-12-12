@@ -1,6 +1,6 @@
 /* Nordstjernen — on-disk HTTP cache API.
  * Copyright 2026 Andreas Røsdal
- * SPDX-License-Identifier: LicenseRef-NSL-1.0
+ * SPDX-License-Identifier: LicenseRef-NSL-1.0 OR GPL-3.0-or-later
  */
 
 #ifndef NS_CACHE_H
@@ -15,9 +15,11 @@ typedef struct ns_cache_entry {
     long        status;
     char       *content_type;
     char       *cors_allow_origin;
+    char       *policy_headers;
     char       *etag;
     char       *last_modified;
     gint64      expires_at;
+    gint64      stale_until;
     gint64      fetched_at;
     GByteArray *body;
 } ns_cache_entry;
@@ -29,6 +31,7 @@ void   ns_cache_clear(void);
 ns_cache_entry *ns_cache_get(const char *url, const char *partition,
                              const char *const *request_headers);
 gboolean        ns_cache_is_fresh(const ns_cache_entry *e);
+gboolean        ns_cache_may_serve_stale(const ns_cache_entry *e);
 void   ns_cache_entry_free(ns_cache_entry *e);
 
 void   ns_cache_put(const char *url,
@@ -37,10 +40,13 @@ void   ns_cache_put(const char *url,
                     long status,
                     const char *content_type,
                     const char *cors_allow_origin,
+                    const char *policy_headers,
                     const char *etag,
                     const char *last_modified,
                     const char *cache_control,
                     const char *expires_header,
+                    const char *date_header,
+                    const char *age_header,
                     const char *vary,
                     const char *const *request_headers,
                     const void *body, gsize body_len);
@@ -49,7 +55,10 @@ void   ns_cache_promote_304(const char *url,
                             const char *partition,
                             const char *const *request_headers,
                             const char *cache_control,
-                            const char *expires_header);
+                            const char *expires_header,
+                            const char *date_header,
+                            const char *age_header,
+                            const char *last_modified);
 
 
 G_END_DECLS

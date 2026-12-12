@@ -16,10 +16,16 @@ This document focuses on the HTML spec proper and summarises adjacent
 CSS, DOM, networking, media, and security surfaces where the spec
 references them.
 
-Snapshot: **1.0.16**, 2026-07-08 (rev 35).
+Snapshot: **1.0.16**, 2026-07-08 (rev 35). Function names and the
+WebGPU, audio, JavaScript-engine, CSS-animation, `color-mix()`,
+`@property` and `--act` notes were re-checked against the 1.0.31-dev
+source. The renderer-architecture section and the `iframe`, `video`,
+`audio`, `embed`/`object`, module-script, canvas, `OffscreenCanvas`,
+origin, worker and IndexedDB rows were updated for 1.0.51-dev; the other
+rows carry forward.
 
-§1–§16 row tally (counted across the section tables below): **140 ✅
-implemented · 31 🟡 partial · 0 ❌ absent · 7 🚫 absent by design**.
+§1–§16 row tally (counted across the section tables below): **143 ✅
+implemented · 29 🟡 partial · 0 ❌ absent · 7 🚫 absent by design**.
 
 **Legend:** ✅ implemented · 🟡 partial / stubbed · ❌ absent ·
 🚫 absent by design (a project non-goal — see
@@ -29,15 +35,15 @@ implemented · 31 🟡 partial · 0 ❌ absent · 7 🚫 absent by design**.
 
 | Concern | Source |
 |---------|--------|
-| HTML tokenizer + tree construction | in-tree lexbor, `src/html_lexbor.c` |
+| HTML tokenizer + tree construction | in-tree Rust HTML5 parser `src/html5_rs/`, sink in `src/html_parser.c` |
 | Parse dispatch, charset decode | `src/html.c` |
 | DOM tree + node APIs | `src/dom.c`, exposed in `src/js.c` |
-| WHATWG URL | lexbor URL module via `src/net.c` (`ns_url_*`) |
+| WHATWG URL | in-tree Rust URL parser `src/url_rs/` via `src/net.c` (`ns_url_*`) |
 | CSS cascade / selectors | `src/css.c`, `src/css.h` |
 | Layout (block/inline/flex/grid/table) | `src/layout.c`, `src/layout.h` |
 | Paint (Cairo) / text (Pango) | `src/paint.c`, `src/render.c`, `src/font.c` |
-| JavaScript (QuickJS-ng, interpreter) | `src/js.c`, `src/js.h` |
-| Networking | `src/net.c`, cookies/cache in `src/cache.c` |
+| JavaScript (QuickJS, interpreter) | `src/js.c`, `src/js.h` |
+| Networking | `src/net.c`, cookies in `src/cookies.c`, cache in `src/cache.c` |
 | Images / media | `src/image*.c`, `src/video.c`, `src/video_decode.c`, `src/webaudio.c`, `src/audio/` |
 | Security (CSP/SOP/sandbox) | `src/csp.c`, `src/security.c` |
 
@@ -48,35 +54,37 @@ implemented · 31 🟡 partial · 0 ❌ absent · 7 🚫 absent by design**.
 Nordstjernen has a single renderer architecture. The GTK app
 is a thin shell (`src/gtk/procview.c`) that spawns
 one sandboxed `nordstjernen-renderer` process per tab
-(`src/renderer_http.c`, `src/renderer_serve.c`) and drive it over a control channel +
+(`src/renderer_http.c`, `src/renderer_serve.c`) and drives it over a control channel +
 shared-memory framebuffer (`src/rproc_http.c`). The engine
 (`src/css.c`, `src/layout.c`, `src/js.c`, `src/dom.c`, `src/paint.c`,
 `src/net.c`, images) runs entirely inside the sandboxed child (Linux
 Landlock + seccomp); the UI process only blits frames and forwards
 input. `./nordstjernen` (the entry point in `src/gtk/appmain.c`) launches
-this shell; `--headless`/`--dump`/`--eval`/`--inspect`/`--act` run the
-same engine in-process without a display. The earlier in-process GTK
-renderer (`src/legacy/`) has been removed.
+this shell; `--headless`/`--dump`/`--export`/`--eval`/`--inspect`/`--act`
+run the same engine without a shell or a display, inside the renderer
+executable (`nordstjernen-renderer --headless-host`,
+`src/headless_main.c`). Requests named below (`/key`, `/find`, …) are the
+paths of the [engine protocol](engine-protocol.md).
 
 Every §1–§16 row below describes that one engine. The browser-chrome
 features layered on top by the GTK shell are tracked here:
 
 | Browser-chrome feature | GTK | Notes |
 |------------------------|:--:|------|
-| Page render · scroll · resize reflow | ✅ | whole shared-memory frames (`RENDER`/`RENDER_RECT`/`VIEWPORT`) |
+| Page render · scroll · resize reflow | ✅ | the renderer paints the page as tiles into shared memory and the shell composites and scrolls them (`/render`, `/viewport`; see [Rendering.md](Rendering.md)) |
 | Per-tab process isolation / sandbox | ✅ | each tab's engine runs in a Landlock+seccomp child |
 | Click activation (`pointerdown`→`mousedown`→`pointerup`→`mouseup`→`click`) | ✅ | full sequence in `ns_browser_click` (`src/libnordstjernen.c`) |
 | `:hover` CSS restyle + pointer move/over/out JS events | ✅ | `ns_browser_hover` tracks the hovered element and restyles (`ns_css_set_hover_node`) |
-| Keyboard input → JS + form/`contenteditable` editing | ✅ | `KEY` messages drive the shared text-entry machinery |
-| Form submit (GET query + POST body) + navigation | ✅ | stashes a pending POST and re-`OPEN`s |
-| Text selection (drag-select, select-all, copy) | ✅ | `SELECT` messages |
+| Keyboard input → JS + form/`contenteditable` editing | ✅ | `/key` requests drive the shared text-entry machinery |
+| Form submit (GET query + POST body) + navigation | ✅ | stashes a pending POST and opens the page again (`/open`) |
+| Text selection (drag-select, select-all, copy) | ✅ | `/select` requests |
 | Continuous CSS animation / `requestAnimationFrame` loop | ✅ | renderer frame loop while `ns_browser_animating()` is true |
 | Per-page zoom | ✅ | renderer-side `scale` |
-| Find-in-page | ✅ | Ctrl+F search bar (live match count, next/prev with wrap) over an IPC `FIND` message → `ns_browser_find`, reusing the engine's `ns_box_*_match*` primitives with all matches painted and the active one emphasized |
+| Find-in-page | ✅ | Ctrl+F search bar (live match count, next/prev with wrap) over a `/find` request → `ns_browser_find`, reusing the engine's `ns_box_*_match*` primitives with all matches painted and the active one emphasized |
 | Context menu (right-click) | ✅ | open/copy link, back/forward/reload, copy page address, select-all/copy selection, save as PDF/image |
-| DevTools / console | ✅ | F12 / Ctrl+Shift+J panel: streams `console.log`/`warn`/`error`/`info`/`debug` (`CONSOLE` poll) and evaluates JS in the live page (`EVAL` → `ns_browser_eval`). No DOM/network inspector |
-| Save / print / PDF export | ✅ | full-page PDF or PNG (context menu / Ctrl+P / Ctrl+S) via an `EXPORT` message → `ns_browser_render_image`; the sandboxed renderer writes to its runtime dir and the shell copies to the chosen path |
-| External audio/video player handoff | ✅ | clicking a `<video>`/`<audio>` in an undecodable format resolves the media URL (`MEDIA` → `ns_browser_media_at`) and reports it over the renderer protocol, for an embedder to hand to a player of its own; the GTK shell launches nothing |
+| DevTools / console | ✅ | F12 / Ctrl+Shift+J panel: streams `console.log`/`warn`/`error`/`info`/`debug` (`/console` poll) and evaluates JS in the live page (`/eval` → `ns_browser_eval`). No DOM/network inspector |
+| Save / print / PDF export | ✅ | full-page PDF or PNG (context menu / Ctrl+P / Ctrl+S) via an `/export` request → `ns_browser_render_image`; the sandboxed renderer writes to its runtime dir and the shell copies to the chosen path. Printing paginates for paper, and `--export=pdf:FILE` saves a paged PDF from the command line ([printing.md](printing.md)) |
+| External audio/video player handoff | ✅ | clicking a `<video>`/`<audio>` in an undecodable format resolves the media URL (`/media` → `ns_browser_media_at`) and reports it over the renderer protocol, for an embedder to hand to a player of its own; the GTK shell launches nothing |
 | App menu · About | ✅ | toolbar menu button with About, Settings, and bookmarks (it links the engine's config/bookmarks store: `ns_config_get`, `ns_bookmarks_load`/`_add`) |
 
 ---
@@ -91,10 +99,10 @@ standards mode (see [§13](#13-the-html-syntax)).
 
 | Topic | Status | Notes |
 |-------|:--:|------|
-| WHATWG URL parsing & serialisation | ✅ | lexbor URL module via `ns_url_resolve`, `ns_url_parts_new`, `ns_url_host_from`, `ns_url_origin_from` in `src/net.c` |
-| IDN / Punycode | ✅ | handled inside the lexbor URL module |
+| WHATWG URL parsing & serialisation | ✅ | in-tree Rust URL parser (`src/url_rs/`) via `ns_url_resolve`, `ns_url_parts_new`, `ns_url_host_from`, `ns_url_origin_from` in `src/net.c` |
+| IDN / Punycode | ✅ | handled inside the URL parser (UTS #46 IDNA, Punycode, NFC in `src/url_rs/`) |
 | Origin & same-origin/same-site | ✅ | `ns_url_same_origin`, `ns_url_is_same_site` (`src/net.c`) |
-| Character encodings → UTF-8 | ✅ | uchardet detection in `ns_html_decode_body` (`src/html.c`), `g_convert` to UTF-8, Latin-1 last-resort |
+| Character encodings → UTF-8 | ✅ | uchardet detection in `ns_html_decode_body_full` (`src/html.c`), `g_convert` to UTF-8, Latin-1 last-resort |
 | Content-type sniffing | 🟡 | charset sniffing delegated to uchardet; no full MIME sniffing standard |
 | Reflected content attributes / IDL | ✅ | typed reflection in `src/js.c`: string, URL (resolved to absolute), boolean (presence), `long`/`unsigned long` with defaults and spec clamping (e.g. `colSpan` → [1,1000], `rowSpan` → [0,65534]), numeric `progress`/`meter` range getters (`value`/`max`/`position`, `min`/`low`/`high`/`optimum`), and **enumerated** attributes canonicalised to known keywords with missing-/invalid-value defaults (`type`, `loading`, `decoding`, `method`, `crossOrigin`, `referrerPolicy`, `draggable` true/false/auto) |
 | Microsyntaxes (numbers, dates/times, colours, tokens) | 🟡 | integer/non-negative-integer parsing drives reflection; date/month/week/time/local-date-time parsing & serialisation back the form `valueAsNumber`/`valueAsDate` APIs (`src/js.c`); the legacy-colour-value algorithm drives presentational hints (`bgcolor`/`text`/`<font color>`, `parse_legacy_color` in `src/css.c`); space/comma-separated tokens handled |
@@ -105,7 +113,7 @@ standards mode (see [§13](#13-the-html-syntax)).
 
 | Topic | Status | Notes |
 |-------|:--:|------|
-| DOM tree construction | ✅ | lexbor (`src/html_lexbor.c`); spec-faithful even for malformed input |
+| DOM tree construction | ✅ | in-tree Rust HTML5 parser (`src/html5_rs/`, sink in `src/html_parser.c`); spec-faithful even for malformed input |
 | `Document`, `documentElement`, `body`, `head` | ✅ | exposed in `src/js.c` |
 | `document.title` | ✅ | reflects `<title>` |
 | `HTMLElement.innerText` / `outerText` | ✅ | layout-aware getter (not a `textContent` alias): the rendered-text walk in `src/js.c` skips `display:none` subtrees and non-rendered elements (`script`/`style`/`head`/…), collapses runs of ASCII whitespace under normal `white-space` while preserving them under the `pre` family, turns `<br>` and block-box boundaries into newlines, and keeps `visibility:hidden` text per spec; when the element itself is not rendered the getter falls back to `textContent`. The setter splits on `\n` into text nodes and `<br>` elements |
@@ -113,9 +121,9 @@ standards mode (see [§13](#13-the-html-syntax)).
 | DOM tree accessors (`getElementsBy{Id,TagName,TagNameNS,ClassName,Name}`, `forms`/`images`/`links`/`scripts`) | ✅ | `getElementsByTagNameNS` applies the spec namespace filter against each element's **actual** namespace (`ns_collect_by_tag_ns` in `src/js.c`): empty string normalised to `null` (matches only null-namespace elements, of which there are none in an HTML document), `*` matches any namespace, and a concrete URI (`…/xhtml`, `…/svg`, `…/Math/MathML`) matches the elements in that namespace by local name — so a parsed inline `<svg>` is found by the SVG namespace and not by the XHTML one; exposed on both `Document` and `Element` |
 | `HTMLCollection` / `NodeList` exotic objects | ✅ | the live collections returned by `children`, `childNodes`, `getElementsByTagName`/`ClassName`/`Name`, `links`, `forms`/`images`, and `form.elements` are **WebIDL legacy platform objects** (`ns_live_*` in `src/js.c`), not decorated `Array`s: `Object.prototype.toString` reports `[object HTMLCollection]` / `[object NodeList]`, `length` is a non-own prototype getter (so `getOwnPropertyNames` lists only the indices, plus the supported named properties for an `HTMLCollection`), indexed and named entries are read-only and configurable, and the legacy `[[DefineOwnProperty]]`/`[[Delete]]` rules hold (assigning over or deleting an index / supported name fails — strict mode throws). An `HTMLCollection` is iterable via `Symbol.iterator` but, per spec, carries no `values`/`entries`/`keys`/`forEach`; a `NodeList` carries the full iterable surface. Array-index-shaped names beyond `2^32−2` resolve as named properties, not indices |
 | `document.currentScript` | ✅ | the running classic `<script>` element during execution; `null` for module scripts (`src/js.c`) |
-| `document.compatMode` | ✅ | reflects the parser's quirks state (`BackCompat` in quirks mode, else `CSS1Compat`); plumbed from lexbor's `compat_mode` via the document node flags |
+| `document.compatMode` | ✅ | reflects the parser's quirks state (`BackCompat` in quirks mode, else `CSS1Compat`); plumbed from the parser's quirks result via the document node flags |
 | Void / raw-text / escapable element classes | ✅ | void set in `src/html.c` (`area base br col embed hr img input link meta param source track wbr`) |
-| Quirks / limited-quirks / no-quirks | 🟡 | DOCTYPE consumed; `document.compatMode` now reflects the mode, but quirks-specific layout deltas are still not applied |
+| Quirks / limited-quirks / no-quirks | 🟡 | DOCTYPE consumed; `document.compatMode` and `document.scrollingElement` reflect the mode. Applied in quirks mode: the table font reset and the other quirks UA rules, the `nowrap` cell quirk, the line-height quirks, `html` and `body` filling the viewport, percentage heights resolving through auto-height ancestors, unitless lengths (`width: 120`) and hashless colours (`color: ff0000`) on the properties the Quirks standard lists. Limited-quirks mode applies the line-height quirks. Not applied: case-insensitive class and id matching, the quirky-margin rules and the table-cell height quirks |
 | `dir` global attribute (`Element.dir`, `document.dir`) | ✅ | reflected as an enumerated IDL attribute (canonicalised to `ltr`/`rtl`/`auto`/`""`); drives Pango base direction and the start/end resolution of `text-align` (an unset `text-align` in an RTL context resolves to right). The CSS `direction` (inherited) and `unicode-bidi` properties are parsed and honoured, so author `direction: rtl` reaches base-direction parity with the `dir` attribute and `unicode-bidi: bidi-override`/`isolate`/`isolate-override`/`plaintext` use real Unicode bidi controls (see §4.5). `dir=auto` (and the `bdi` default) computes its directionality from the first strong character of the element's content — feeding both the laid-out base direction (a `dir=auto` block of Hebrew/Arabic lays out RTL) and the `:dir()` selector (`ns_css_node_dir` in `src/css.c`), ignoring digits/punctuation and descendant subtrees that carry their own `dir` |
 | `lang`, `translate`, `accessKey` global attributes | ✅ | reflected (`translate` resolves the inherited yes/no translation mode); the nearest-ancestor `lang` (falling back to `xml:lang`) feeds Pango text shaping and hyphenation |
 
@@ -124,13 +132,13 @@ standards mode (see [§13](#13-the-html-syntax)).
 | Element | Status | Notes |
 |---------|:--:|------|
 | `title` | ✅ | window/tab title; `title.text` IDL attribute returns/sets the child text content per spec |
-| `base` (`href`, `target`) | ✅ | `href` feeds URL resolution via `ns_url_resolve` |
+| `base` (`href`, `target`) | ✅ | the first `href` (subject to CSP `base-uri`) is the document base URL for scripts, stylesheets, images, the speculative preloader, link and form navigation, media and the favicon (`ns_js_base_url_for_document`); referrer, CSP `'self'` and mixed-content checks keep the document URL |
 | `link rel="stylesheet"` | ✅ | fetched and cascaded (`src/css.c`) |
 | `link rel="icon"` | ✅ | favicon fetched as image |
 | `link rel="preload"`/`prefetch` | ✅ | fetched early into the disk cache by the speculative-preload scanner (`src/engine.c`); no `as=`-based prioritization |
 | `link rel="preconnect"`/`dns-prefetch` | ✅ | warm the origin's DNS + TLS connection early via libcurl (`ns_net_preconnect_async`) |
 | `meta charset` | ✅ | feeds charset decode |
-| `meta name="viewport"` | 🟡 | parsed; viewport width/height come from `ns_css_set_viewport` (`src/css.c`); not all directives enforced |
+| `meta name="viewport"` | 🟡 | ignored on desktop, as in desktop browsers; Android widens the layout viewport to a fixed `width=` larger than the screen (`src/render.c`); other directives are not enforced |
 | `meta http-equiv` (CSP, refresh, etc.) | ✅ | CSP/Referrer-Policy honoured where reflected; **declarative refresh is applied**: the `refresh` directive and the HTTP `Refresh` response header are parsed per the WHATWG shared-declarative-refresh steps (digit time, `;`/`,` separators, optional `url`/`=` keyword, quoted/whitespace-trimmed URL — `ns_net_parse_refresh` in `src/net.c`), armed on document open (`browser_arm_declarative_refresh` in `src/libnordstjernen.c`, header first then the first `<meta>` in tree order), and after the timeout the navigation is handed to the shell through the pending-nav channel (`ns_browser_take_pending_nav` → the renderer's `X-Nav` header); an armed refresh keeps `ns_browser_animating` true so the shell's frame loop stays alive to deliver it |
 | `meta name="referrer"` | ✅ | Referrer-Policy applied in `src/net.c` |
 | `style` (inline sheet) | ✅ | parsed and cascaded by `src/css.c` |
@@ -177,15 +185,15 @@ elements (`head title meta link style script noscript template`) to
 | Element | Status | Notes |
 |---------|:--:|------|
 | `img` | ✅ | layout + decode pipeline |
-| `img srcset` / `sizes` | ✅ | descriptor parsing (`first_url_from_srcset_sized`) + `sizes` evaluation (`ns_css_sizes_resolve`); width & density descriptors selected by viewport/density. `HTMLImageElement.currentSrc` reflects the actually-selected source (resolved to an absolute URL via the shared `ns_img_chosen_url` so it always matches the image the engine renders, including `<picture>` selection) |
+| `img srcset` / `sizes` | ✅ | descriptor parsing and selection (`srcset_parse` / `srcset_select` in `src/layout.c`) + `sizes` evaluation (`ns_css_sizes_resolve`); width & density descriptors selected by viewport/density. `HTMLImageElement.currentSrc` reflects the actually-selected source (resolved to an absolute URL via the shared `ns_img_chosen_url` so it always matches the image the engine renders, including `<picture>` selection) |
 | `picture` / `source` | ✅ | `pick_picture_source_url` matches `media`/`type` via `ns_css_media_query_matches` |
 | `img loading="lazy"` | ✅ | fetch/decode deferred until the image scrolls near the viewport (`src/engine.c`) |
 | Decode pipeline | ✅/🟡 | ICO (`src/image_ico.c`) → Wuffs (PNG/APNG, GIF, BMP, JPEG) → WebP via libwebp (lossy VP8 + lossless VP8L + animated via `WebPAnimDecoder`, `src/image_webp.c`) → AVIF via libavif (`src/image_avif.c`, if built). SVG renders in-engine (`src/svg.c`). Nothing follows: an unsupported format fails to decode |
-| `iframe` | 🟡 | `src`/`srcdoc` load; a **srcless or `about:blank`** frame, when connected, runs the load algorithm — a real same-origin `about:blank` content document is created and a `load` event fires (`ns_js_load_iframe_now`), so script that waits on `iframe.onload` proceeds; `sandbox` parsed **and enforced** — scripts, forms, popups, modals, and same-origin (cookie/storage) gated per the token list, restrictions inherited by nested frames (`ns_iframe_effective_sandbox` in `src/js.c`) |
-| `iframe srcdoc` | 🟡 | attribute and DOM reflection; embedded rendering still limited |
-| `embed` / `object` | 🚫 | no NPAPI/PPAPI plugin dispatch |
-| `video` | 🟡 | plays **inline** for MPEG-1 (`.mpg`/`.mpeg`/`.m1v`, always) and VP9/VP8 WebM (`.webm`, with FFmpeg libav), honouring `autoplay`/`loop`/`muted`/`poster`, play/pause, seeking, volume, `played` and timed events. `MediaSource`/`SourceBuffer` streams use the same standards path: YouTube- and Vimeo-style WebM segments are accumulated in the renderer, video is decoded in `nordstjernen-video`, audio in `nordstjernen-audio`, and old prefix segments are evicted when the page calls `SourceBuffer.remove()`. `SourceBuffer.buffered` exposes the retained demux timestamp range after eviction. Unsupported codecs retain the poster + play overlay. See [media.md](media.md) |
-| `audio` | 🟡 | MP3 (always) and, when FFmpeg libav is built in, Opus/Vorbis (`.opus`/`.webm`/`.ogg`) play via the unsandboxed `nordstjernen-audio` helper; other codecs hand the source URL to the system media player. See [media.md](media.md) |
+| `iframe` | 🟡 | `src`/`srcdoc` load; a **srcless or `about:blank`** frame, when connected, runs the load algorithm — a real same-origin `about:blank` content document is created and a `load` event fires (`ns_js_load_iframe_now`), so script that waits on `iframe.onload` proceeds; `sandbox` parsed **and enforced** — scripts, forms, popups, modals, and same-origin (cookie/storage) gated per the token list, restrictions inherited by nested frames (`ns_iframe_effective_sandbox` in `src/js.c`). A `loading="lazy"` frame keeps its box and loads once the page is scrolled within 1500 px of it, or at once when `loading` is removed or set to `eager`. Each frame is a realm of its own in the tab's JavaScript runtime, not a separate process |
+| `iframe srcdoc` | ✅ | the markup becomes the frame's document, rendered and scripted like any other frame; its URL is `about:srcdoc` and it inherits the embedder's origin and policies |
+| `embed` / `object` | 🚫 | no NPAPI/PPAPI plugin dispatch. A PDF in `<object>` or `<embed>` opens in the PDF viewer, and an `<object>` without a document shows its fallback content |
+| `video` | 🟡 | plays **inline** for MPEG-1 (`.mpg`/`.mpeg`/`.m1v`, always) and VP9/VP8 WebM (`.webm`, with FFmpeg libav) and H.264 MP4 through the operating system's decoder, honouring `autoplay`/`loop`/`muted`/`poster`, play/pause, seeking, volume, `played` and timed events. `MediaSource`/`SourceBuffer` streams use the same standards path: YouTube- and Vimeo-style WebM segments are accumulated in the renderer, video is decoded there from the contiguous range around the playhead, audio in `nordstjernen-audio`, and segments are evicted when the page calls `SourceBuffer.remove()`. `SourceBuffer.buffered` reports every disjoint buffered range, so a seek past the buffer makes the player fetch the target segment and playback resumes there. Unsupported codecs retain the poster + play overlay. See [media.md](media.md) |
+| `audio` | 🟡 | MP3 (always) and, when FFmpeg libav is built in, Opus/Vorbis (`.opus`/`.webm`/`.ogg`) and AAC through the operating system's decoder play via the `nordstjernen-audio` helper; for other codecs a click resolves the media URL and reports it over the renderer protocol for an embedder — the GTK shell launches no external player. See [media.md](media.md) |
 | `track` (captions) | 🟡 | parsed; `kind`/`src`/`srclang`/`label`/`default` reflected via the standard typed-reflection path. **Rendered**: a `<track default>` whose `kind` is `subtitles`/`captions` (the missing-value default) is fetched, its WebVTT parsed into timed cues (`ns_vtt_parse` in `src/video.c` — `[HH:]MM:SS.mmm` timings, cue-setting/identifier/`NOTE` skipping, `<…>` tag and entity stripping), and the cue active at the video's current time is painted as centred captions over the bottom of the inline video (`paint_video_caption` in `src/paint.c`). Only the `default` track auto-shows (per the spec's initial mode); JS `TextTrack.mode` switching and cue positioning settings (`line`/`position`/`align`) are not wired |
 | `map` / `area` (client-side image maps) | ✅ | `<img usemap>` clicks are hit-tested against the referenced `<map>`'s `<area>` elements — `rect`/`circle`/`poly`/`default` shapes in image-local coordinates — and the first matching area's `href` is navigated (`ns_image_map_resolve` in `src/dom.c`, wired into the GUI and headless click paths) |
 | `img ismap` (server-side image maps) | ✅ | clicking an `<img ismap>` nested in an `<a href>` appends the click position relative to the image's top-left corner as a `?x,y` suffix to the link URL before navigating (GUI path in `src/libnordstjernen.c`, headless click path in `src/headless.c`); coordinates are clamped to non-negative |
@@ -224,7 +232,7 @@ validation.
 | `input type=number` | ✅ (Up/Down arrow keys step by `step`, default 1, clamped to `min`/`max`, firing input/change; non-numeric keystrokes filtered out; no rendered spin buttons) |
 | `maxlength` while editing | ✅ (user typing/paste cannot grow a text input or textarea past `maxlength`; programmatic `.value` unrestricted per spec) |
 | `input` file/color/range | ✅ (`<input type=file>.files` returns a live `FileList` of `File` objects after the user picks — each carries `name`, `size`, `type` from `g_content_type_guess`, and `Blob`-shaped bytes, so `await file.text()` / `await file.arrayBuffer()` work and `new FormData()` over the input serialises the bytes through the shared multipart path) |
-| `input` date/time/datetime-local/month/week | 🟡 (text-style entry; no native picker) |
+| `input` date/time/datetime-local/month/week | 🟡 (text-style entry showing the current value; `type=date` opens an in-page calendar when clicked — month arrows, a click on a day sets the value and fires `input` and `change`, `Escape` or a second click closes it; no picker for time, month, week or datetime-local, `showPicker()` does not open it, `min`/`max` are not greyed out, and the value is shown in ISO form) |
 | `textarea` | ✅ (multi-line: newlines preserved as line breaks, height from `rows`, border box grows to enclose content; caret and text selection rendered; an empty textarea shows its `placeholder` in the UA grey / author `::placeholder` colour, and the control's `color`/`font-size`/`font-family` apply to the value — shared with the `<input>` path via `emit_control_text_style` in `src/layout.c`) |
 | `select` / `option` / `optgroup` | 🟡 (rendered; DOM options/selectedOptions collections, add/remove, spec-compliant `option.text` — descendant text minus script subtrees, ASCII-whitespace-stripped + collapsed — `option.label` (label attr, falling back to `option.text`), `optgroup.label` reflected, `option.value` (value attr, falling back to `option.text`), single/multiple `value`; the select popup and form submission both consult `option.label` / `option.value` so legacy markup with extra whitespace or inline children now submits the same string a browser would. **Fully interactive** via an engine-rendered inline picker: a plain select opens on click to an inline option list and commits the clicked option; a `multiple`/`size>1` select renders as a listbox whose options are individually clickable (plain click selects, `Ctrl`-click toggles a `multiple` selection — `browser_dropdown_click` in `src/libnordstjernen.c`, per-option hit-test runs from `emit_listbox_option` in `src/layout.c`); and a focused select takes **keyboard** input (`browser_select_key`): Arrow Up/Down step the selection, Home/End jump to the first/last enabled option, printable keys do type-ahead, and Enter/Space/Escape open/close the dropdown (`ns_js_select_step`/`_edge`/`_typeahead`/`_toggle_option` in `src/js.c`), each firing `input`/`change`. Uses an inline picker, not a native OS popup. Explicit deselection is honoured per spec: `select.selectedIndex = -1`, or setting `select.value` to a string no option carries, deselects every option and reports `selectedIndex === -1` / `value === ""` instead of snapping back to the first option — the contract jQuery's `val()` setter relies on) |
 | `datalist` | 🟡 (autocomplete suggestions rendered: a focused `<input list=…>` shows the referenced `<datalist>`'s matching `<option>`s as an inline dropdown — substring-filtered against the current value, case-insensitive, capped at 8 (`emit_datalist_suggestions` in `src/layout.c`); clicking a suggestion fills the field and fires `input`/`change` while keeping focus (`browser_datalist_click` in `src/libnordstjernen.c`), typing re-filters, and `Escape` dismisses. No keyboard highlight navigation through the suggestions) |
@@ -244,7 +252,7 @@ validation.
 
 | Element | Status | Notes |
 |---------|:--:|------|
-| `details` / `summary` | ✅ | UA-styled disclosure widget with a marker; the `<summary>`'s **activation behavior** toggles its parent `<details>` across every click path — scripted `summary.click()` (the activation behavior in `ns_element_click_default_action`), the renderer/GUI pointer-click path (`ns_js_activate_summary` in `ns_browser_release_click`, honouring `preventDefault()`), and the `open` IDL/attribute setters. Each toggle dispatches the spec's `ToggleEvent` pair — a `beforetoggle` then a `toggle`, carrying `oldState`/`newState` ∈ `"open"`/`"closed"` (`ns_js_details_toggle_open`); opening one `<details name="X">` closes the rest of the group per the exclusive-accordion rule; fragment/hash navigation into skipped details content sets `open` before scrolling. CSS open/close *animation* (`::details-content`/`interpolate-size`) is not supported — a rendering nicety, not part of the element's behaviour |
+| `details` / `summary` | ✅ | UA-styled disclosure widget with a marker; the `<summary>`'s **activation behavior** toggles its parent `<details>` across every click path — scripted `summary.click()` (the activation behavior in `ns_element_activation_behavior`), the renderer/GUI pointer-click path (`ns_js_activate_summary` in `ns_browser_release_click`, honouring `preventDefault()`), and the `open` IDL/attribute setters. Each toggle dispatches the spec's `ToggleEvent` pair — a `beforetoggle` then a `toggle`, carrying `oldState`/`newState` ∈ `"open"`/`"closed"` (`ns_js_details_toggle_open`); opening one `<details name="X">` closes the rest of the group per the exclusive-accordion rule; fragment/hash navigation into skipped details content sets `open` before scrolling. CSS open/close *animation* (`::details-content`/`interpolate-size`) is not supported — a rendering nicety, not part of the element's behaviour |
 | `dialog` | ✅ | `open`/`show()`/`showModal()`/`close(result)` and `returnValue` implemented (`src/js.c`); `method="dialog"` forms close the dialog with the submitter's value; `requestClose(returnValue?)` (and an Escape press on the topmost open modal) fires a cancelable `cancel` event and, if not prevented, closes the dialog and fires `close` — matching the spec's close-watcher semantics. `showModal()` now puts the dialog in the top layer (painted on top of an author `::backdrop` fill, `src/paint.c`), moves focus to its `autofocus`/first focusable descendant, traps focus by making the rest of the document inert, and restores focus to the opener on close |
 | `popover` attribute | 🟡 | open/closed state, `showPopover`/`hidePopover`/`togglePopover`, `popovertarget` activation, and target/action reflection; open/close transitions dispatch the spec `ToggleEvent` pair — a `beforetoggle` (cancelable on open, so `preventDefault()` keeps the popover closed) then a `toggle`, each with `oldState`/`newState`; limited top-layer behaviour |
 
@@ -254,15 +262,15 @@ validation.
 |-------|:--:|------|
 | `script` inline / external | ✅ | `ns_js_run_scripts_in_doc` (`src/js.c`); `script.text` returns/sets the child text content per spec |
 | `async` / `defer` | ✅ | `defer` delays to end of parse |
-| `type="module"` / `nomodule` | 🟡 | modules detected and run; full module graph/`import` resolution limited |
-| Engine | ✅ | QuickJS-ng (in-tree, **interpreter only, no JIT** — W^X holds); ≈ES2020+; per-call eval budget plus a 60 s absolute execution monitor that halts a runaway page (armed on the outermost JS entry, enforced in the interrupt callback — `src/js.c`) |
+| `type="module"` / `nomodule` | ✅ | module graphs load with static and dynamic `import`, import maps (scoped to the document that declares them) and `import.meta.resolve()`; JSON modules and CSS module scripts (`import sheet from "./x.css" with { type: "css" }`, a constructable `CSSStyleSheet`) are supported. A module must be served with a JavaScript MIME type; an HTTP error status or a dependency that cannot be fetched fires `error` at the element and rejects `import()` |
+| Engine | ✅ | QuickJS, a fork of Bellard's engine (in-tree, **interpreter only, no JIT** — W^X holds); ES2023+ (see [quickjs.md](quickjs.md)); per-call eval budget plus a 60 s absolute execution monitor that halts a runaway page (armed on the outermost JS entry, enforced in the interrupt callback — `src/js.c`) |
 | `noscript` | ✅ | `display:none` when JS enabled |
 | `template` (`.content`) | ✅ | `template.content` is a `DocumentFragment` (snapshot clone of the parsed children); descendants of a `<template>` are hidden from the document's tree-walk: `document.querySelectorAll`, `getElementsByTagName`/`ClassName`/`Name`, `getElementById`, the CSS selector engine, and the id/class/tag indexes all stop at a `<template>` and don't descend into its children. The child accessors on the template element — `firstChild`, `lastChild`, `firstElementChild`, `lastElementChild`, `children`, `childNodes`, `childElementCount`, `hasChildNodes()` — all report empty/null, matching the spec model where template content lives in the content fragment rather than as children of the template element. Only `template.content`-rooted queries see the parsed nodes |
 | `slot` / shadow projection | 🟡 | `attachShadow` + slot assignment (bounded) |
-| `canvas` 2D context | ✅ | full Cairo-backed `CanvasRenderingContext2D` (paths, text, `drawImage`, gradients/patterns, `get/putImageData`, compositing, shadows) |
+| `canvas` 2D context | ✅ | full Cairo-backed `CanvasRenderingContext2D` (paths, text, `drawImage`, gradients/patterns, `get/putImageData`, compositing, shadows, `roundRect()` with elliptical corner radii, and layers through `beginLayer()` / `endLayer()`) |
 | `canvas` WebGL / WebGL2 context | 🟡 | `getContext("webgl"/"webgl2")` maps a pragmatic WebGL 1 / 2 core directly onto OpenGL ES via the toolkit-independent GL context + libepoxy (`src/webgl.c`). Enabled by default, globally switchable in Settings, and announced in the status bar when used. The supported extension set is deliberately small; data-transfer entry points are bounds-checked and zero-initialised. See [`docs/webgl.md`](webgl.md) |
-| `canvas` WebGPU context | 🟡 | experimental, off at runtime by default. Built whenever wgpu-native is present (the `webgpu` feature is `auto`) and enabled at runtime with `--enable-webgpu` (or `NS_WEBGPU_ALLOW=1`); `navigator.gpu` + `getContext("webgpu")` cover most of the **render and compute** path: WGSL shaders (naga), bind groups / uniforms / samplers / textures (incl. `copyExternalImageToTexture`), render & depth pipelines, MSAA, **compute pipelines** + storage buffers, and texture-to-canvas output — enough that **three.js's `WebGPURenderer` renders on it**, including GPU-compute examples (`webgpu_compute_birds`). Real timestamp queries, storage textures, and some PBR feature paths remain. See [`docs/webgpu.md`](webgpu.md) |
-| `OffscreenCanvas` | 🟡 | constructs; no worker thread |
+| `canvas` WebGPU context | 🟡 | experimental, on at runtime by default (switchable in Settings; `--enable-webgpu` / `NS_WEBGPU_ALLOW=1` force it on). Built over wgpu-native — required on glibc Linux, macOS and Windows, optional elsewhere; `navigator.gpu` + `getContext("webgpu")` cover most of the **render and compute** path: WGSL shaders (naga), bind groups / uniforms / samplers / textures (incl. `copyExternalImageToTexture`), render & depth pipelines, MSAA, **compute pipelines** + storage buffers, and texture-to-canvas output — enough that **three.js's `WebGPURenderer` renders on it**, including GPU-compute examples (`webgpu_compute_birds`). Real timestamp queries, storage textures, and some PBR feature paths remain. See [`docs/webgpu.md`](webgpu.md) |
+| `OffscreenCanvas` | 🟡 | an `EventTarget` with a 2D context (`OffscreenCanvasRenderingContext2D`, layers included), `convertToBlob()` and `transferToImageBitmap()`; available in workers, where it draws. WebGL 1/2 contexts work on an `OffscreenCanvas` in a dedicated worker as well as on the page. `canvas.transferControlToOffscreen()` links a canvas element to an `OffscreenCanvas`, which is transferable through `postMessage`; frames drawn on it (2D or WebGL, on the page or in a worker) are shown in the element after each task that drew. `structuredClone` does not transfer it, and WebGPU stays page-only |
 
 ## §4.13 Custom elements
 
@@ -323,7 +331,7 @@ surface).
 |-------|:--:|------|
 | Browsing context / `Window` | ✅ | single top-level context per tab; each tab's engine runs in its own sandboxed renderer process |
 | `WindowProxy` / named access | 🟡 | basic |
-| Origins & same-origin policy | ✅ | enforced for fetch/XHR/storage/cookies |
+| Origins & same-origin policy | ✅ | enforced for fetch/XHR/storage/cookies. The `Origin` interface (`new Origin()`, `Origin.from()`, `opaque`, `isSameOrigin()`, `isSameSite()`) is implemented. `Cross-Origin-Resource-Policy` is enforced, and a document served with COOP `same-origin` and COEP `require-corp` or `credentialless` is cross-origin isolated (`crossOriginIsolated`), which is what exposes `SharedArrayBuffer` — see [security-model.md](security-model.md) |
 | `iframe` sandboxing | ✅ | token list enforced: `allow-scripts`, `allow-forms`, `allow-same-origin`, `allow-popups`, `allow-modals`, `allow-top-navigation*`, `allow-downloads`, etc. parsed; scripts/forms/popups/modals and opaque-origin (cookie/storage) restrictions applied and inherited by nested frames |
 | Cross-origin (`postMessage`) | ✅ | `window.postMessage(message, targetOrigin, transfer)` — see §9 for the full behaviour. `targetOrigin` is enforced: `"*"`/`"/"` always match, a specific origin delivers only when it equals the document's origin, otherwise the message is silently dropped |
 | Session history & navigation | ✅ | back/forward |
@@ -349,7 +357,7 @@ surface).
 | `crypto.subtle` (Web Cryptography) | ✅ | full SubtleCrypto over OpenSSL libcrypto (`src/webcrypto.c`): `digest`, `generateKey`, `importKey`, `exportKey`, `sign`, `verify`, `encrypt`, `decrypt`, `deriveBits`, `deriveKey`. Algorithms: HMAC; AES-GCM/CBC/CTR; RSASSA-PKCS1-v1_5, RSA-PSS, RSA-OAEP; ECDSA and ECDH on P-256/384/521; PBKDF2; HKDF. Key formats `raw`/`jwk`/`spki`/`pkcs8`; ECDSA uses the raw r‖s signature encoding. Verified against NIST AES-GCM, RFC 6070 PBKDF2 and RFC 5869 HKDF vectors |
 | `structuredClone` (§2.7) | ✅ | true serialize/deserialize in `src/js.c`: cycles & shared references, `Map`/`Set`/`Date`/`RegExp`, `ArrayBuffer`/typed arrays/`DataView`, `Blob`/`File`, `Error` subtypes (name/message/stack), `undefined`; `DataCloneError` for functions/symbols. `structuredClone` itself does not honour a transfer list, but `Worker.postMessage(value, [buffers])` **does** transfer `ArrayBuffer`s — the bytes are serialized to the receiver and the source buffers are detached (a non-transferable entry throws `DataCloneError`). |
 | `document.implementation.createHTMLDocument(title?)` | ✅ | builds a real inert HTML document (`<html><head><title></head><body>`) via the HTML parser and exposes the document factory methods (`createElement`/`createElementNS`/`createTextNode`/`createComment`/`createDocumentFragment`/`importNode`/`adoptNode`) plus `documentElement`/`head`/`body`/`title` (`ns_impl_create_html_document` in `src/js.c`). Nodes it creates are real and adoptable into the main document, which is what jQuery's `$.parseHTML` / `buildFragment` use to parse markup off-document |
-| `DOMParser` / `XMLSerializer` | ✅ | The returned `Document` carries the live spec accessors — `documentElement`, `body`, `head`, `title`, `nodeType` (`= 9`) — populated by `ns_attach_document_view` (`src/js.c`); `text/html` parses through the full HTML document parser (auto-wraps `<html><head><body>`); MIME types with `xml` or `svg` parse through the fragment parser so the supplied root (e.g. `<svg>`) becomes `documentElement` rather than being wrapped; malformed XML input yields a document whose root is a `<parsererror>` element (the contract `jQuery.parseXML` relies on to throw) |
+| `DOMParser` / `XMLSerializer` | ✅ | The returned `Document` carries the live spec accessors — `documentElement`, `body`, `head`, `title`, `nodeType` (`= 9`) — populated in `src/js.c` (`ns_dom_parser_parseFromString`); `text/html` parses through the full HTML document parser (auto-wraps `<html><head><body>`); MIME types with `xml` or `svg` parse through the fragment parser so the supplied root (e.g. `<svg>`) becomes `documentElement` rather than being wrapped; malformed XML input yields a document whose root is a `<parsererror>` element (the contract `jQuery.parseXML` relies on to throw) |
 | `fetch` / `Response` body | ✅ | binary-safe: response bytes are attached as an `ArrayBuffer` on `_bodyBuffer` and the body consumers (`text` / `json` / `blob` / `arrayBuffer` / `bytes` / `formData`) read from it through `TextDecoder` / `Uint8Array`, so non-UTF-8 bytes survive round-tripping (PNG, MP4, etc.) instead of being mangled by JS-string conversion |
 | `Response.body` / `Request.body` (`ReadableStream`) | ✅ | `body` is a readable stream: `getReader()` yields the bytes as a single `Uint8Array` chunk then closes, and `body.pipeThrough(new DecompressionStream(...))` works. A `Request`/`Response` can also be **constructed from** a `ReadableStream` body — the consumers (`text`/`arrayBuffer`/…) drain it. Bodyless requests report `body === null`. The stream is single-chunk (not incremental network delivery) and not a real `tee`, so `clone()` of a stream-backed body shares the underlying stream |
 | `Request`/`Response` body extraction + `Content-Type` | ✅ | the `Request`/`Response` constructors serialize every body type and infer the default `Content-Type` (unless one is given): string → `text/plain;charset=UTF-8`; `URLSearchParams` → `application/x-www-form-urlencoded;charset=UTF-8`; `Blob` → its `type`; `FormData` → `multipart/form-data` with a CSPRNG boundary (with per-part `Content-Disposition`/filenames); `ArrayBuffer`/typed array → raw bytes, no type. The serialized bytes are what `text()`/`arrayBuffer()` read and what `fetch()` sends, so both `fetch(url, {body})` **and** `fetch(new Request(url, {body}))` upload attachments and form posts correctly |
@@ -357,7 +365,7 @@ surface).
 | `AbortSignal` + `fetch(url, {signal})` | ✅ | `AbortSignal.abort(reason)` and `AbortController().abort(reason)` cancel an in-flight `fetch` — the in-progress curl transfer is interrupted via `GCancellable` (xferinfo callback), the promise is rejected with the signal's `reason` (or a synthetic `AbortError`), and the abort listener is cleaned up when the state is freed. A pre-aborted signal rejects synchronously without touching the network. `AbortSignal.timeout(ms)` schedules a real `g_timeout_add` that flips the signal and fires `abort` with a `TimeoutError`. `AbortSignal.any([s1, s2, …])` returns a composite signal that aborts as soon as any input does, copying the firing signal's `reason` (and is immediately aborted if any input is already aborted) |
 | `navigator.sendBeacon(url, body?)` | ✅ | fire-and-forget HTTP POST through the regular fetch pipeline (`ns_navigator_sendBeacon` in `src/js.c`); body type is inferred and the Content-Type chosen accordingly — string → `text/plain;charset=UTF-8`, `Blob`/`File` → `blob.type`, `URLSearchParams` → urlencoded, `FormData` → multipart with CSPRNG boundary, `ArrayBuffer`/typed array → raw bytes. Same-origin policy and the rest of the fetch security pipeline apply. Returns `false` on non-string URL or non-`http(s)` scheme; otherwise `true` |
 | `navigator.clipboard.writeText(text)` | 🟡 | in a windowed context, writes through the GTK clipboard (`gdk_clipboard_set_text`) and resolves; in headless / no-clipboard contexts rejects with `NotAllowedError`. Other clipboard methods (`readText`/`read`/`write`) still reject — read access is intentionally not exposed |
-| Cookie Store API | 🟡 | `cookieStore` exposes promise-based `get`/`getAll`/`set`/`delete` over the document cookie jar and chains to the non-constructible `CookieStore.prototype`; change events and service-worker exposure are not implemented |
+| Cookie Store API | 🟡 | `cookieStore` exposes promise-based `get`/`getAll`/`set`/`delete` over the cookie store (`src/cookies.c`) with each cookie's real `domain`, `path`, `expires`, `secure` and `sameSite`; `set`/`delete` apply the API defaults (path `/`, `SameSite=Strict`, `Secure` in a secure context) and fire `change` events with `changed`/`deleted` lists; changes made by HTTP responses or `document.cookie` do not fire events and the service-worker exposure is not implemented |
 | `navigator.*` device APIs (geolocation, sensors, …) | 🚫 | by design |
 
 ## §9 Communication
@@ -365,7 +373,7 @@ surface).
 | API | Status | Notes |
 |-----|:--:|------|
 | `MessageEvent` | ✅ | |
-| `WebSocket` (`ws://`/`wss://`) | ✅ | libcurl's native WebSocket API (`curl_ws_send`/`curl_ws_recv`: text/binary, fragmentation, ping/pong, close, subprotocol negotiation). Needs a libcurl built with the `ws`/`wss` protocols — stock distro builds ship them from curl ≈ 8.11 (Ubuntu 25.04+, Debian 13), and the CI/nightly build platforms all satisfy that; on an older runtime libcurl the `WebSocket` constructor throws instead of failing silently |
+| `WebSocket` (`ws://`/`wss://`) | ✅ | libcurl's native WebSocket API (`curl_ws_send`/`curl_ws_recv`: text/binary, fragmentation, ping/pong, close, subprotocol negotiation). `meson setup` requires libcurl ≥ 8.11 built with the `ws`/`wss` protocols (Ubuntu 25.04+, Debian 13); should the runtime libcurl still lack them, the `WebSocket` constructor throws instead of failing silently |
 | Cross-document `postMessage` | ✅ | `window.postMessage` `structuredClone`s the payload and delivers it asynchronously (task) as a fully-formed `MessageEvent` — `data` (the clone), `origin` (sender origin), `source` (sender `WindowProxy`), `lastEventId` `""`, empty `ports` — to both `onmessage` and `addEventListener('message')`. `targetOrigin` is honoured (`"*"`/`"/"`/exact-origin match, else dropped). The `MessageEvent` constructor itself now reflects every dictionary member (`data`/`origin`/`lastEventId`/`source`/`ports`) with spec defaults (`ns_message_event_ctor` in `src/js.c`). Delivery between *separate* browsing contexts is bounded by the shared single-runtime model (one window object per tab), so messaging is realised within a browsing context rather than isolated per child frame |
 | `MessageChannel` / `MessagePort` | ✅ | `new MessageChannel()` entangles `port1`/`port2` (both chain to the real `MessageChannel`/`MessagePort` prototypes, so `instanceof` works). `postMessage` `structuredClone`s the payload and delivers it asynchronously (microtask) to the entangled port as a `MessageEvent`; the port message queue starts disabled, so messages are buffered until the receiving port is enabled — assigning `onmessage` enables it (and flushes the backlog) and `start()` enables it explicitly, matching the spec rule that `addEventListener('message')` without `start()` receives nothing. `close()` detaches the port. Cross-agent port *transfer* is out of scope under the shared single-runtime model |
 | Server-sent events (`EventSource`) | ✅ | libcurl-backed streaming client (`src/eventsource.c`): `onopen`/`onmessage`/`onerror`, named events via `addEventListener`, multi-line `data`, `id` → `lastEventId`, `retry`, automatic reconnection with `Last-Event-ID`, and `close()`; HTTPS pages refuse `http:` streams and `connect-src` CSP is enforced |
@@ -393,8 +401,12 @@ SubtleCrypto surface — verified by computing `SHA-256` inside a worker).
 Worker script creation is guarded by mixed-content checks and CSP
 `worker-src` with the expected fallback through `child-src`,
 `script-src`, and `default-src`. Message payloads cross runtimes through
-QuickJS object serialization without bytecode or SharedArrayBuffer
-flags; functions and SharedArrayBuffer are rejected. A `postMessage`
+QuickJS object serialization without bytecode; functions are rejected.
+A `SharedArrayBuffer` is shared, not copied, between a cross-origin
+isolated page and its workers (`Atomics.wait` blocks in workers and
+`Atomics.notify` wakes waiters on other threads); in any other page the
+constructor is hidden. Workers fire `unhandledrejection` and
+`rejectionhandled` on their global. A `postMessage`
 transfer list transfers its `ArrayBuffer`s — they are serialized to the
 receiver and then detached in the sender (`JS_DetachArrayBuffer`), and a
 non-transferable entry throws `DataCloneError`.
@@ -437,8 +449,15 @@ named stores. The cache lives for the session and is per-runtime — the
 Service Worker thread has its own, which it can populate and serve from in
 its `FetchEvent` handler (`event.respondWith(caches.match(event.request))`).
 
-🚫 `SharedWorker`, worklets, transferable `MessagePort`s, and nested
-workers are not implemented yet.
+✅ **`SharedWorker`** is implemented (classic and module): every
+`new SharedWorker()` with the same script URL and name from the same
+origin, in the page or one of its same-origin frames, connects to one
+worker, and each connection gets its own `MessagePort`, delivered to the
+worker as a `connect` event. `MessagePort`s can be transferred. A page
+may run at most 64 workers at once (dedicated, shared and service workers
+together).
+
+🚫 Worklets and nested workers are not implemented.
 
 ## §12 Web storage
 
@@ -447,14 +466,14 @@ workers are not implemented yet.
 | `localStorage` | ✅ | persistent, origin-partitioned, **no quota enforced** |
 | `sessionStorage` | ✅ | per-session |
 | `storage` event | ✅ | the `StorageEvent` interface is complete — the constructor reflects every dictionary member (`key`/`oldValue`/`newValue`/`url`/`storageArea`) with spec defaults (`key`/`oldValue`/`newValue` `null`, `url` `""`, `storageArea` `null`), the legacy `initStorageEvent(type, bubbles, cancelable, key, oldValue, newValue, url, storageArea)` is provided (`ns_storage_event_ctor` in `src/js.c`), and `onstorage`/`addEventListener('storage')` deliver dispatched events with intact fields. A storage area mutation does **not** fire a `storage` event on the window that made the change (per spec), and with one browsing context per tab there is no other same-origin context to notify — so same-tab mutations correctly fire nothing |
-| IndexedDB | 🟡 | SQLite-backed, origin-partitioned; supports databases, version upgrades, object stores, indexes, key ranges, cursors, requests/events, and structured-clone persistence through QuickJS serialization. Transaction rollback/blocking semantics and cross-context versionchange coordination are simplified |
+| IndexedDB | 🟡 | SQLite-backed, origin-partitioned; supports databases, version upgrades, object stores, indexes, key ranges, cursors, requests/events, and structured-clone persistence through QuickJS serialization. Transaction rollback/blocking semantics and cross-context versionchange coordination are simplified. Available in workers. A database may grow to the origin's storage limit (1 GiB), which `navigator.storage.estimate()` reports as the quota |
 
 ## §13 The HTML syntax
 
 The heart of spec conformance. Tokenisation and tree construction —
-the bulk of §13.2 — are delegated to in-tree **lexbor**, a
-from-scratch WHATWG-conformant C implementation
-(`src/html_lexbor.c`). Because the parser is a conformant engine, the
+the bulk of §13.2 — are done by the project's own **HTML5 parser**, a
+WHATWG tokenizer and tree builder in safe Rust
+(`src/html5_rs/`, building `ns_node`s through the sink in `src/html_parser.c`). Because the parser is a conformant engine, the
 DOM tree Nordstjernen builds for a given byte stream is spec-faithful
 **even for malformed input**; the compatibility gaps elsewhere in this
 document are in *rendering and behaviour*, not parsing.
@@ -463,7 +482,7 @@ document are in *rendering and behaviour*, not parsing.
 |-------|:--:|
 | Tokenizer state machine (§13.2.5) | ✅ |
 | Tree construction / insertion modes (§13.2.6) | ✅ |
-| Foreign content (SVG/MathML namespaces) | ✅ (SVG parsed to DOM; MathML parsed to DOM **and laid out** — see §4.8; per-element namespace now propagated from lexbor at parse time — `lxb_node_convert` in `src/html_lexbor.c` flags SVG elements `NS_NODE_SVG_NS` and MathML elements `NS_NODE_FOREIGN_NS` with the MathML URI, so a parsed inline `<svg>`/`<math>` reports the correct `namespaceURI`/`localName`/`tagName`, satisfies `instanceof SVGElement`-style namespace checks, and is matched by `getElementsByTagNameNS`; `<foreignObject>` content correctly reverts to the XHTML namespace) |
+| Foreign content (SVG/MathML namespaces) | ✅ (SVG parsed to DOM; MathML parsed to DOM **and laid out** — see §4.8; per-element namespace now propagated from the parser at parse time — `ns_h5_set_namespace` in `src/html_parser.c` flags SVG elements `NS_NODE_SVG_NS` and MathML elements `NS_NODE_FOREIGN_NS` with the MathML URI, so a parsed inline `<svg>`/`<math>` reports the correct `namespaceURI`/`localName`/`tagName`, satisfies `instanceof SVGElement`-style namespace checks, and is matched by `getElementsByTagNameNS`; `<foreignObject>` content correctly reverts to the XHTML namespace) |
 | Adoption agency / error recovery | ✅ |
 | Named & numeric character references | ✅ |
 | Fragment parsing (`innerHTML`) | ✅ |
@@ -533,11 +552,11 @@ CSS support (abridged):
   and `Q`.
 - ✅ Typography, CSS Color 4 `rgb()`/`hsl()`/`hwb()` space/slash syntax
   plus `lab()`/`lch()`/`oklab()`/`oklch()` conversion to sRGB, and
-  CSS Color 5 `color-mix(in srgb, ...)`,
+  CSS Color 5 `color-mix()` (`srgb` and `oklab`/`oklch` interpolation),
   backgrounds (incl. linear/radial/conic gradients and external
   stylesheet-relative `url(...)` resources),
-  transforms (2D/3D), transitions/animations (`opacity`/`transform`/
-  `color`/`background-color`), inline font/style/stretch ranges measured
+  transforms (2D/3D), transitions/animations (any property whose values
+  interpolate), inline font/style/stretch ranges measured
   for wrapping and line height, `object-fit`, `mask-image`,
   `accent-color`, `caret-color`, `tab-size`, `pointer-events`, custom properties + `calc()` and
   the Values 4 length math subset (`round()`/`mod()`/`rem()`/`abs()`).
@@ -606,7 +625,8 @@ CSS support (abridged):
   (registers custom-property `initial-value` and the `inherits`
   descriptor — registered properties resolve to their initial value
   when unset, and `inherits: false` properties do not inherit from the
-  parent; `syntax` is parsed but not yet type-validated).
+  parent; `syntax` is enforced — see
+  [CSS-compatibility.md](CSS-compatibility.md)).
 - ✅ Logical sizing/spacing aliases and shorthands including
   `margin-inline/block`, `padding-inline/block`, `inset-inline/block`,
   `border-inline/block`, logical border width/style/color pairs, and
@@ -661,9 +681,8 @@ CSS support (abridged):
   formatting controls around the element's content (override LRO/RLO…PDF
   for `bidi-override`; isolates LRI/RLI/FSI…PDI for `isolate`/`plaintext`,
   combined for `isolate-override`; UA rules give `bdo` override and `bdi`
-  isolate) so fribidi performs real UAX#9 isolation/override. The residual
-  gap is exposing the computed *used* direction of `dir=auto` elements to
-  `:dir()`.
+  isolate) so fribidi performs real UAX#9 isolation/override. `dir=auto`
+  directionality also feeds `:dir()` (`ns_css_node_dir` in `src/css.c`).
 - 🟡 Writing modes: `writing-mode` and `text-orientation` are parsed and inherited
   (`ns_css_writing_mode` / `ns_css_text_orientation` in `src/css.c`); a
   block/inline-block container in `vertical-rl` / `vertical-lr` (and the
@@ -691,6 +710,7 @@ path in `src/layout.h`.
 | `frame` / `frameset` | 🚫 | `display:none`; not rendered |
 | `applet` | 🚫 | no Java; `display:none` |
 | `marquee` | 🚫 | `display:none`; not rendered |
+| `blink` | 🟡 | an `HTMLUnknownElement` laid out inline; its contents do not blink (the built-in animation was removed in 1.0.47) |
 | `basefont` `noembed` `isindex` | 🚫 | `display:none` / inert |
 | Presentational attributes (`align`, `bgcolor`, `<font>`) | 🟡 | a subset mapped to CSS where common (`presentational_hints_css` in `src/css.c`): `bgcolor`/`text`/`<font color/face/size>`, `width`/`height`, `hspace`/`vspace`, `<hr align/color/size/noshade>` (`color` drives the rule's `background-color`, `noshade` renders a solid grey bar), `<img align>` (left/right float plus top/middle/bottom `vertical-align`), `<textarea wrap=off>`→`white-space: pre`, `<table frame/rules>` (see §4.9), and the table family — `cellspacing`→`border-spacing`, `cellpadding`→cell `padding`, `<td/th align/valign/nowrap>`, `<table align=left/right>`→`float` and `align=center`→auto side margins (centred by `layout_table`), and **`<table border=N>`** maps the legacy grid: an outer table border plus a `1px solid` border on every `td`/`th` (the classic `border="1"` grid), while `border="0"` stays gridless. The legacy **list attributes** are honoured in `src/paint.c`: `<ol start>`/`<ol reversed>`/`<li value>` drive ordinal numbering (`list_item_ordinal` — start seeds the first number, reversed counts down, a `value` resets the running count), and `<ol type>`/`<ul type>`/`<li type>` map to `list-style-type` as a presentational hint (`presentational_hints_css` in `src/css.c`, applied at `NS_CSS_ORIGIN_PRESENTATIONAL` so it overrides the UA default but loses to author CSS): ol/li `1`/`a`/`A`/`i`/`I` → decimal / lower- and upper-alpha / lower- and upper-roman (case-sensitive), ul/li `disc`/`circle`/`square` (case-insensitive) |
 
@@ -702,19 +722,20 @@ These are project non-goals (see `CLAUDE.md` / `README.md`), not
 defects, and will not be added:
 
 - AI-style web APIs. (WebGL is supported and enabled by default; see §4.12 and
-  [`docs/webgl.md`](webgl.md). **WebGPU** is experimental: built over
-  wgpu-native whenever that library is present and enabled at runtime with
-  `--enable-webgpu`; `navigator.gpu` plus a working `getContext("webgpu")`
+  [`docs/webgl.md`](webgl.md). **WebGPU** is experimental, over
+  wgpu-native, and also on at runtime by default (Settings switch,
+  `--enable-webgpu`); `navigator.gpu` plus a working `getContext("webgpu")`
   render/compute path — see [`docs/webgpu.md`](webgpu.md).)
-- Shared Workers and Worklets. (Service Worker `FetchEvent` interception
+- Worklets. (Service Worker `FetchEvent` interception
   of page `fetch()` **is** supported — see §10/§11; what remains is routing
   the C engine's navigations/subresources through the worker.)
 - **WebRTC** and **EME** (DRM media). MSE itself is implemented for inline
   segmented playback.
 - Plugin content (`embed`/`object` via NPAPI/PPAPI).
 - A broad vendored codec collection. MPEG-1/MP2 and MP3 are in-tree; WebM
-  playback uses optional system-provided FFmpeg components and the dedicated
-  audio/video helper processes described in [`media.md`](media.md).
+  playback uses system-provided FFmpeg components, H.264 and AAC the
+  operating system's decoders, and sound the dedicated audio helper
+  process described in [`media.md`](media.md).
 - **JIT** (interpreter-only, to preserve W^X process-wide).
 - Telemetry, crash reporters, update pingers, "studies".
 - gettext / `.po` localisation tooling. (UI strings *are* translated to
@@ -728,7 +749,7 @@ Ordered by how often they block ordinary browsing:
 1. Remaining row-axis `subgrid` sizing edge cases — concrete parent
    rows are adopted; fully auto-sized parent rows still use the regular
    auto-row path.
-2. Remaining `table-layout` edge cases (advanced auto-layout sizing and shared-edge border collapsing; inter-cell `border-spacing`/`border-collapse` spacing is now honoured).
+2. Remaining `table-layout` edge cases (advanced auto-layout sizing; inter-cell `border-spacing` and collapsed shared-edge borders are now honoured).
 
 (`subgrid`, `multipart/form-data` for `fetch`/`XHR`
 bodies, the Microdata DOM API, table captions with `caption-side`,
@@ -754,11 +775,14 @@ the feature and observing the result. Treat this file as a living map
 and update it whenever behaviour changes.
 
 Interaction can be scripted in headless mode with `--act`, a
-`;`-separated list of `click X,Y`, `drag X,Y X,Y`, `type TEXT`,
-`key NAME`, and `wait N`
-(`Enter`/`Backspace`/`Delete`/`Left`/`Right`/`Up`/`Down`/`Home`/`End`)
-steps run after the page settles, before the dump. `wait` settles the main
-loop for `N` milliseconds. The clicks drive the
+`;`-separated list of steps run after the page settles, before the dump:
+`click X,Y`, `rightclick X,Y`, `hold X,Y MS` (`:active` for `MS`
+milliseconds), `drag X,Y X,Y` (HTML drag-and-drop), `mousedrag X,Y X,Y`,
+`type TEXT`, `key NAME` (`Enter`/`Return`/`Backspace`/`Delete`/`Tab`/
+`Escape`/`Left`/`Right`/`Up`/`Down`/`Home`/`End`), `scroll X,Y`,
+`eval JS`, `evalfile PATH` (results printed as `act-eval:` lines), and
+`wait N`, which settles the main loop for `N` milliseconds. The clicks
+drive the
 real hit-test, focus, checkbox/radio toggling, `<label>`→control
 activation, `<summary>` disclosure of `<details>`, link navigation,
 native HTML drag-and-drop dispatch, and JS `click`/`input`/`change`

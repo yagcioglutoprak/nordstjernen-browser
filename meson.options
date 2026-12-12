@@ -1,0 +1,36 @@
+option('build_date', type: 'string', value: '',
+       description: 'Build date stamp shown in the About dialog (defaults to the configure-time date).')
+option('profile', type: 'combo', choices: ['default', 'claude'], value: 'default',
+       description: 'Build profile. "default" enforces the release dependency floors. "claude" is for development builds in Claude cloud containers (Ubuntu 24.04): it accepts libcurl 8.5 instead of 8.11 and a libcurl without the ws/wss protocols, in which case the WebSocket constructor throws. Never ship a claude-profile build.')
+option('lto', type: 'boolean', value: true,
+       description: 'Link-time optimisation of the C code through fat LTO objects, which still link (without LTO) on a toolchain whose ar or linker has no LTO plugin. Turn it off for a faster edit-compile loop; scripts/dev.sh does.')
+option('pgo', type: 'combo', choices: ['off', 'generate', 'use'], value: 'off',
+       description: 'Profile-guided optimisation of the C code. "generate" builds instrumented binaries that record a profile into the build directory as they run; "use" rebuilds from that profile in the same build directory. scripts/pgo-build.sh runs both steps with the training run in between. Meson\'s own b_pgo cannot be used because it rejects the Rust parser targets.')
+option('gtk', type: 'feature', value: 'auto',
+       description: 'Build the GTK 4 desktop shell (on by default when GTK 4 is present). Disable for a renderer-only build that needs no GTK 4 toolkit at all.')
+option('wasm', type: 'feature', value: 'auto',
+       description: 'Build the WebAssembly JS API over the vendored WAMR interpreter (on by default; disable on platforms WAMR does not support, e.g. NetBSD).')
+option('wasm_simd', type: 'feature', value: 'auto',
+       description: 'WebAssembly SIMD (v128) in the WAMR fast interpreter through the header-only SIMDe library: the system simde package when installed, else the pinned release fetched by subprojects/simde.wrap.')
+option('avif', type: 'feature', value: 'auto',
+       description: 'Decode AVIF images through libavif (on by default when libavif is present; never on the mobile builds). AVIF is a rare format on the web and libavif pulls in a full AV1 decoder; disable to drop it.')
+option('jxl', type: 'feature', value: 'auto',
+       description: 'Decode JPEG XL images (stills and animations) through libjxl (on by default when libjxl is present; never on the mobile builds).')
+option('gstreamer', type: 'feature', value: 'auto',
+       description: 'Decode H.264 video and AAC audio through the system GStreamer (which picks VA-API, V4L2 or an installed software decoder), and VP9/AV1/HEVC when it has a hardware decoder for them. Auto: required on Linux, optional on the BSDs; -Dgstreamer=disabled drops it. Windows, macOS and Android always use their own OS decoders instead.')
+option('glslang', type: 'feature', value: 'auto',
+       description: 'Validate every WebGL shader with the Khronos glslang front end before it reaches the GPU driver (glslang-dev / glslang-devel / glslang). Auto: required on desktop, where WebGL is built only with it; -Dglslang=disabled drops WebGL entirely rather than building it without the validator.')
+option('audio', type: 'feature', value: 'auto',
+       description: 'Build the nordstjernen-audio playback helper (SDL3 output + minimp3/pl_mpeg decode). Auto: SDL3 3.2 or newer is required on desktop, optional on Android and with -Dprofile=claude. Disable for engine-only or JNI builds without SDL.')
+option('libav', type: 'feature', value: 'auto',
+       description: 'Inline WebM (VP9/VP8 video, Opus/Vorbis audio) and MP4 demuxing over FFmpeg\'s libav* libraries. Auto: required on Linux and Windows, used on macOS when present. Disable for a headless or embedding runtime that renders pages and plays no video; such a build carries no FFmpeg dependency.')
+option('pdfjs', type: 'feature', value: 'auto',
+       description: 'Show PDF documents with PDF.js, run as sandboxed script inside the engine. The pinned pdfjs-dist release is fetched through subprojects/pdfjs-dist.wrap and embedded at build time, never committed. Auto: used when the wrap can be fetched or is already in subprojects/. Without it a PDF shows a notice with a link to the file.')
+option('enchant', type: 'feature', value: 'auto',
+       description: 'Spell-check editable text through Enchant. Auto: used when present. Disable to leave spell-checking out of the build.')
+option('webgpu', type: 'feature', value: 'auto',
+       description: 'Build the WebGPU API (navigator.gpu) over the external wgpu-native library. Auto: required on glibc Linux, macOS and Windows (x86_64/aarch64), where the pinned release is fetched by a meson wrap when neither pkg-config wgpu_native nor -Dwgpu_native_root provides it; optional elsewhere. -Dwebgpu=enabled hard-requires it everywhere, -Dwebgpu=disabled never builds it. When built, WebGPU is on at runtime by default; Settings can turn it off, and --enable-webgpu (or NS_WEBGPU_ALLOW=1) overrides that.')
+option('wgpu_native_root', type: 'string', value: '',
+       description: 'Root of an extracted wgpu-native release (expects include/webgpu/webgpu.h and lib/libwgpu_native.{so,a}). Used only when -Dwebgpu is enabled and pkg-config cannot find wgpu_native.')
+option('web-text-lib', type: 'feature', value: 'auto',
+       description: 'Shape text through web-text-lib, the in-tree Pango fork under src/web-text-lib/, which caches finished glyph strings across layouts. Auto: used on desktop, never on Android, where the fork has no fontconfig. Disabled links the system Pango instead, with src/ns_pango_names.h mapping the renamed API back -- the same path the Android build takes.')

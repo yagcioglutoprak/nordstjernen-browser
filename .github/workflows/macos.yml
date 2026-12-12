@@ -14,13 +14,26 @@ on:
       - 'docs/**'
       - 'LICENSE'
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: Git ref to build
+        type: string
+        required: true
+      release:
+        description: Require a Developer ID signed, notarised and stapled .dmg
+        type: boolean
+        default: false
 
 concurrency:
-  group: macos-${{ github.ref }}
+  group: macos-${{ inputs.ref || github.ref }}
   cancel-in-progress: true
 
 permissions:
   contents: read
+
+env:
+  NS_SAFE_BROWSING_API_KEY: ${{ secrets.NS_SAFE_BROWSING_API_KEY }}
 
 jobs:
   build:
@@ -46,12 +59,20 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.ref || '' }}
+
+      - name: Ensure the Rust toolchain meets the floor
+        run: |
+          sh scripts/ensure-rust.sh
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Install build dependencies (Homebrew)
         run: |
-          brew install meson ninja pkg-config cmake gtk4 libepoxy curl ccache \
-              uchardet libpsl sqlite webp libavif sdl2 dylibbundler nasm
+          brew install meson ninja pkg-config gtk4 libepoxy curl ccache \
+              uchardet libpsl sqlite webp libavif jpeg-xl sdl3 glslang dylibbundler nasm
           # Homebrew curl is keg-only, so a plain pkg-config resolves the macOS
           # SDK's system libcurl (LibreSSL) instead of this OpenSSL build. Put
           # the keg on PKG_CONFIG_PATH for every later step (build + packaging),
@@ -61,7 +82,7 @@ jobs:
 
       - name: Cache LGPL FFmpeg
         id: ffcache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/ffmpeg-lgpl
           key: ffmpeg-lgpl-macos-${{ matrix.macos }}-${{ hashFiles('scripts/build-ffmpeg-lgpl.sh') }}
@@ -81,7 +102,7 @@ jobs:
           echo "PKG_CONFIG_PATH=$HOME/ffmpeg-lgpl/lib/pkgconfig:${PKG_CONFIG_PATH:-}" >> "$GITHUB_ENV"
 
       - name: Restore ccache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/Library/Caches/ccache
           key: ccache-macos-${{ matrix.macos }}-${{ github.sha }}
@@ -102,9 +123,13 @@ jobs:
           pkg-config --modversion gtk4
           pkg-config --modversion libcurl
 
+      - name: Prefetch wgpu-native through the GitHub API
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/prefetch-wrap.sh wgpu-native-macos-aarch64
+
       - name: Build
         id: build
-        if: hashFiles('meson.build') != ''
         shell: bash
         run: |
           set -o pipefail
@@ -149,10 +174,14 @@ jobs:
           ./builddir/src/gtk/nordstjernen --headless --dump=text about:start > about.txt
           grep -q Nordstjernen about.txt
 
+      - name: Headless PDF smoke (PDF.js viewer, file://)
+        if: hashFiles('builddir/src/pdfjs/pdf.min.mjs') != ''
+        run: python3 scripts/pdf-smoke.py ./builddir/src/gtk/nordstjernen
+
       - name: Upload build log
         if: always() && hashFiles('build.log') != ''
         continue-on-error: true
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-log-macos-${{ matrix.macos }}
           path: build.log
@@ -161,23 +190,30 @@ jobs:
 
       - name: Upload nordstjernen binary
         if: hashFiles('builddir/src/gtk/nordstjernen') != ''
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nordstjernen-macos-${{ matrix.macos }}
           path: builddir/src/gtk/nordstjernen
           if-no-files-found: error
           retention-days: 14
 
-      # Optional Developer ID signing. With no MACOS_CERTIFICATE_* secrets the
-      # bundle is signed ad-hoc (still needs the xattr quarantine step on
-      # download); with them it is signed for real and notarised below.
+      # Developer ID signing. With no MACOS_CERTIFICATE_* secrets the bundle is
+      # signed ad-hoc (still needs the xattr quarantine step on download); with
+      # them it is signed for real and notarised below. A release build
+      # (release.yml) requires all of it and fails on any missing piece.
       - name: Import Developer ID signing identity
         if: hashFiles('builddir/src/gtk/nordstjernen') != ''
-        continue-on-error: true
+        continue-on-error: ${{ !inputs.release }}
         env:
           MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          NS_RELEASE: ${{ inputs.release && '1' || '' }}
         run: |
+          if [ -n "$NS_RELEASE" ] && { [ -z "${MACOS_CERTIFICATE_P12_BASE64}" ] || [ -z "${MACOS_SIGN_IDENTITY}" ]; }; then
+            echo "::error::A release needs the MACOS_CERTIFICATE_P12_BASE64, MACOS_CERTIFICATE_PASSWORD and MACOS_SIGN_IDENTITY secrets."
+            exit 1
+          fi
           if [ -z "${MACOS_CERTIFICATE_P12_BASE64}" ]; then
             echo "No MACOS_CERTIFICATE_P12_BASE64 secret; pack-macos.sh signs ad-hoc."
             exit 0
@@ -197,18 +233,23 @@ jobs:
           rm -f "$RUNNER_TEMP/cert.p12"
           echo "NS_SIGN_KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
           security find-identity -v -p codesigning "$KEYCHAIN"
+          if [ -n "${MACOS_SIGN_IDENTITY}" ] && \
+             ! security find-identity -v -p codesigning "$KEYCHAIN" | grep -qF "\"${MACOS_SIGN_IDENTITY}\""; then
+            echo "::error::MACOS_SIGN_IDENTITY does not name the identity in MACOS_CERTIFICATE_P12_BASE64."
+            exit 1
+          fi
 
       - name: Build .app bundle and .dmg
         id: pack
         if: hashFiles('builddir/src/gtk/nordstjernen') != ''
-        continue-on-error: true
+        continue-on-error: ${{ !inputs.release }}
         env:
           BUILDDIR: ${{ github.workspace }}/builddir
           NS_PACK_AI: disabled
           MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
         run: |
           set -o pipefail
-          bash -x ./scripts/pack-macos.sh 2>&1 | tee pack-macos.log
+          bash ./scripts/pack-macos.sh 2>&1 | tee pack-macos.log
 
       # Hard gate: launch the BUNDLED binary against a real HTTPS URL. The
       # build-tree smoke test above uses the local about:start page, so it
@@ -216,14 +257,74 @@ jobs:
       # the failures that have actually shipped: a duplicate-LC_RPATH bundle
       # that dyld refuses to launch, a missing relocated dylib, and TLS/curl
       # regressions that break every HTTPS fetch. If the bundle exists, it
-      # must work.
+      # must work. Only a failed DNS lookup is retried: the runner's resolver
+      # occasionally drops a query (the 1.0.43 release run failed on
+      # "Could not resolve host: example.com"), and that says nothing about
+      # the bundle. Any other failure ends the step at once.
       - name: Smoke test the bundled .app (launch + HTTPS fetch)
         if: hashFiles('dist/Nordstjernen.app/Contents/MacOS/Nordstjernen') != ''
         run: |
           set -o pipefail
           BIN="dist/Nordstjernen.app/Contents/MacOS/Nordstjernen"
-          "$BIN" --headless --dump=text https://example.com | tee bundle-smoke.txt
-          grep -qiE "Example Domain|documentation examples" bundle-smoke.txt
+          for attempt in 1 2 3; do
+            status=0
+            "$BIN" --headless --dump=text https://example.com | tee bundle-smoke.txt || status=$?
+            if [ "$status" -eq 0 ] && grep -qiE "Example Domain|documentation examples" bundle-smoke.txt; then
+              exit 0
+            fi
+            grep -q "Could not resolve host" bundle-smoke.txt || exit 1
+            echo "::warning::DNS lookup of example.com failed (attempt $attempt); retrying"
+            sleep $((attempt * 15))
+          done
+          exit 1
+
+      # --headless renders in-process, so nothing above runs shm_open, the
+      # fork/execv of nordstjernen-renderer, or the renderer's own dylibs and
+      # fontconfig. The WebDriver server spawns the bundled renderer the way
+      # the windowed browser does (shared-memory framebuffer, sandboxed
+      # child); drive it with Homebrew hidden. Headless itself cannot be the
+      # driver: it runs under the renderer sandbox, which denies exec.
+      - name: Smoke test the bundled renderer process without Homebrew
+        if: hashFiles('dist/Nordstjernen.app/Contents/MacOS/nordstjernen-renderer') != ''
+        run: |
+          set -o pipefail
+          APP="$PWD/dist/Nordstjernen.app/Contents/MacOS"
+          sudo mv /opt/homebrew /opt/homebrew.hidden
+          "$APP/Nordstjernen" --webdriver=0 >webdriver.out 2>smoke.err &
+          WD=$!
+          trap 'kill $WD 2>/dev/null; wait $WD 2>/dev/null; cat smoke.err; sudo mv /opt/homebrew.hidden /opt/homebrew' EXIT
+          for i in $(seq 100); do
+            grep -q "listening on" webdriver.out && break
+            kill -0 $WD 2>/dev/null || break
+            sleep 0.2
+          done
+          BASE=$(sed -n 's|.*listening on \(http://[^ ]*\).*|\1|p' webdriver.out)
+          [ -n "$BASE" ] || { echo "::error::the WebDriver server did not start"; cat webdriver.out; exit 1; }
+          wd() { curl -sS --noproxy '*' -H 'Content-Type: application/json' "$@"; }
+          SID=$(wd -X POST -d '{"capabilities":{}}' "$BASE/session" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+          [ -n "$SID" ] || { echo "::error::the WebDriver server could not start a renderer"; exit 1; }
+          smoke() {
+            for attempt in 1 2 3; do
+              wd -X POST -d "{\"url\":\"$1\"}" "$BASE/session/$SID/url" > smoke.txt || true
+              echo >> smoke.txt
+              wd -X POST -d '{"script":"return document.body ? document.body.innerText : \"\"","args":[]}' \
+                "$BASE/session/$SID/execute/sync" | tee -a smoke.txt
+              echo
+              if grep -qiE "Library not loaded|Fontconfig error|cannot execute|renderer framebuffer|protocol handshake" smoke.err; then
+                exit 1
+              fi
+              if grep -qiE "$2" smoke.txt; then
+                return 0
+              fi
+              grep -q "Could not resolve host" smoke.txt || exit 1
+              echo "::warning::DNS lookup for $1 failed (attempt $attempt); retrying"
+              sleep $((attempt * 15))
+            done
+            exit 1
+          }
+          smoke about:start Nordstjernen
+          smoke https://example.com "Example Domain|documentation examples"
+          wd -X DELETE "$BASE/session/$SID" > /dev/null
 
       - name: Publish pack-macos log on failure
         if: always() && hashFiles('pack-macos.log') != ''
@@ -239,7 +340,7 @@ jobs:
       - name: Upload pack-macos log
         if: always() && hashFiles('pack-macos.log') != ''
         continue-on-error: true
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pack-macos-log-${{ matrix.macos }}
           path: pack-macos.log
@@ -248,32 +349,77 @@ jobs:
 
       # Notarise + staple when the App Store Connect credentials are present;
       # otherwise the .dmg ships ad-hoc and users clear the quarantine flag
-      # once. Non-fatal so a notary outage never fails the build.
+      # once. Non-fatal on ordinary pushes so a notary outage never fails the
+      # build; fatal for a release, which must ship a notarised .dmg.
       - name: Notarize and staple the .dmg
+        id: notarize
         if: hashFiles('dist/nordstjernen-*-macos-*.dmg') != ''
-        continue-on-error: true
+        continue-on-error: ${{ !inputs.release }}
         env:
           MACOS_NOTARY_APPLE_ID: ${{ secrets.MACOS_NOTARY_APPLE_ID }}
           MACOS_NOTARY_TEAM_ID: ${{ secrets.MACOS_NOTARY_TEAM_ID }}
           MACOS_NOTARY_PASSWORD: ${{ secrets.MACOS_NOTARY_PASSWORD }}
+          NS_RELEASE: ${{ inputs.release && '1' || '' }}
         run: |
           if [ -z "${MACOS_NOTARY_PASSWORD}" ]; then
+            if [ -n "$NS_RELEASE" ]; then
+              echo "::error::A release needs the MACOS_NOTARY_APPLE_ID, MACOS_NOTARY_TEAM_ID and MACOS_NOTARY_PASSWORD secrets."
+              exit 1
+            fi
             echo "No MACOS_NOTARY_PASSWORD secret; skipping notarization."
             exit 0
           fi
           DMG=$(ls dist/nordstjernen-*-macos-*.dmg | head -1)
           echo "Notarizing $DMG"
-          xcrun notarytool submit "$DMG" \
-            --apple-id "${MACOS_NOTARY_APPLE_ID}" \
-            --team-id "${MACOS_NOTARY_TEAM_ID}" \
-            --password "${MACOS_NOTARY_PASSWORD}" \
-            --wait
+          creds=(--apple-id "${MACOS_NOTARY_APPLE_ID}" --team-id "${MACOS_NOTARY_TEAM_ID}" --password "${MACOS_NOTARY_PASSWORD}")
+          if ! xcrun notarytool submit "$DMG" "${creds[@]}" --wait \
+                 --output-format plist > notary.plist 2> notary.err; then
+            cat notary.err
+            if grep -qi "agreement" notary.err; then
+              echo "::error::Apple notary service: a required agreement is missing or has expired. The team's Account Holder must accept the current Apple Developer Program License Agreement at https://developer.apple.com/account."
+            else
+              echo "::error::notarytool submit failed: $(head -1 notary.err)"
+            fi
+            exit 1
+          fi
+          cat notary.plist
+          status=$(plutil -extract status raw -o - notary.plist)
+          if [ "$status" != "Accepted" ]; then
+            id=$(plutil -extract id raw -o - notary.plist)
+            xcrun notarytool log "$id" "${creds[@]}" || true
+            echo "::error::Notarisation status is '$status', not Accepted."
+            exit 1
+          fi
           xcrun stapler staple "$DMG"
           xcrun stapler validate "$DMG"
 
+      # What a user's Mac checks on first open: the .dmg's own Developer ID
+      # signature with its stapled ticket, then the .app inside it.
+      - name: Gatekeeper assessment of the notarised .dmg
+        if: steps.notarize.outcome == 'success' && hashFiles('dist/nordstjernen-*-macos-*.dmg') != ''
+        continue-on-error: ${{ !inputs.release }}
+        env:
+          NS_RELEASE: ${{ inputs.release && '1' || '' }}
+        run: |
+          DMG=$(ls dist/nordstjernen-*-macos-*.dmg | head -1)
+          if ! xcrun stapler validate "$DMG" >/dev/null 2>&1; then
+            if [ -n "$NS_RELEASE" ]; then
+              echo "::error::$DMG carries no notarisation ticket."
+              exit 1
+            fi
+            echo "$DMG was not notarised; skipping the Gatekeeper check."
+            exit 0
+          fi
+          spctl -a -vv -t open --context context:primary-signature "$DMG"
+          MNT=$(mktemp -d)
+          hdiutil attach -nobrowse -readonly -mountpoint "$MNT" "$DMG"
+          trap 'hdiutil detach "$MNT" -force' EXIT
+          codesign --verify --deep --strict --verbose=2 "$MNT/Nordstjernen.app"
+          spctl -a -vv -t exec "$MNT/Nordstjernen.app"
+
       - name: Upload .dmg
         if: hashFiles('dist/nordstjernen-*-macos-*.dmg') != ''
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nordstjernen-macos-${{ matrix.macos }}-dmg
           path: dist/nordstjernen-*-macos-*.dmg

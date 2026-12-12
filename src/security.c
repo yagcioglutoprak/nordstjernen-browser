@@ -1,9 +1,9 @@
 /* Nordstjernen — refuse privileged startup + Linux Landlock + seccomp sandbox.
  * Copyright 2026 Andreas Røsdal
- * SPDX-License-Identifier: LicenseRef-NSL-1.0
+ * SPDX-License-Identifier: LicenseRef-NSL-1.0 OR GPL-3.0-or-later
  */
 
-#define _GNU_SOURCE
+#define _GNU_SOURCE 1
 #include "security.h"
 
 #include <stddef.h>
@@ -24,17 +24,19 @@
 #include <linux/landlock.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #ifdef NS_HAVE_SECCOMP
 #include <seccomp.h>
+#include <sched.h>
+#include <sys/socket.h>
+#include <sys/ioctl.h>
+#include <sys/resource.h>
+#include <linux/netlink.h>
 #endif
 #endif
 
-#ifdef __APPLE__
-#include <TargetConditionals.h>
-#endif
-
-#if (defined(__APPLE__) && !TARGET_OS_IPHONE) || defined(__FreeBSD__) || \
+#if defined(__APPLE__) || defined(__FreeBSD__) || \
     defined(__NetBSD__) || defined(__DragonFly__)
 #include <sys/random.h>
 #endif
@@ -51,6 +53,77 @@
 #include <windows.h>
 #include <bcrypt.h>
 #endif
+
+#if defined(__linux__) || defined(__APPLE__)
+static gboolean ns_runtime_dir_writable = TRUE;
+static gboolean ns_config_dir_writable = TRUE;
+#endif
+#ifdef __linux__
+static gboolean ns_landlock_scope_abstract_sockets;
+#endif
+
+static ns_security_status ns_status = { .landlock_abi = -1 };
+#ifdef __APPLE__
+static gboolean ns_process_exec_denied;
+#endif
+
+void
+ns_security_deny_process_exec(void)
+{
+#ifdef __APPLE__
+    ns_process_exec_denied = TRUE;
+#endif
+}
+
+void
+ns_security_landlock_scope_abstract_sockets(void)
+{
+#ifdef __linux__
+    ns_landlock_scope_abstract_sockets = TRUE;
+#endif
+}
+
+static gboolean ns_capture_devices_allowed = TRUE;
+
+void
+ns_security_deny_capture_devices(void)
+{
+    ns_capture_devices_allowed = FALSE;
+}
+
+gboolean
+ns_security_capture_devices_allowed(void)
+{
+    return ns_capture_devices_allowed;
+}
+
+void
+ns_security_config_dir_read_only(void)
+{
+#if defined(__linux__) || defined(__APPLE__)
+    ns_config_dir_writable = FALSE;
+#endif
+}
+
+void
+ns_security_runtime_dir_read_only(void)
+{
+#if defined(__linux__) || defined(__APPLE__)
+    ns_runtime_dir_writable = FALSE;
+#endif
+}
+
+gboolean
+ns_security_env_flag(const char *name)
+{
+    const char *v = g_getenv(name);
+    if (!v) return FALSE;
+    while (*v == ' ' || *v == '\t') v++;
+    return *v && g_strcmp0(v, "0") != 0 &&
+           g_ascii_strcasecmp(v, "false") != 0 &&
+           g_ascii_strcasecmp(v, "no") != 0 &&
+           g_ascii_strcasecmp(v, "off") != 0;
+}
 
 gboolean
 ns_security_csprng_fill(void *buf, gsize len)
@@ -71,7 +144,7 @@ ns_security_csprng_fill(void *buf, gsize len)
         off += (gsize)n;
     }
     if (off == len) return TRUE;
-#elif (defined(__APPLE__) && !TARGET_OS_IPHONE) || defined(__FreeBSD__) || \
+#elif defined(__APPLE__) || defined(__FreeBSD__) || \
       defined(__NetBSD__) || defined(__DragonFly__)
     gsize off = 0;
     while (off < len) {
@@ -124,7 +197,7 @@ ns_security_sri_check(const char *integrity_attr,
                       const void *body, gsize body_len)
 {
     if (!integrity_attr || !*integrity_attr) return TRUE;
-    if (!body || body_len == 0) return FALSE;
+    if (!body && body_len) return FALSE;
 
     int strongest = 0;
     g_auto(GStrv) tokens = g_strsplit_set(integrity_attr, " \t\r\n", -1);
@@ -155,148 +228,66 @@ ns_security_sri_check(const char *integrity_attr,
     return FALSE;
 }
 
-#ifdef G_OS_WIN32
-static gboolean
-ns_win_is_elevated(void)
-{
-    SID_IDENTIFIER_AUTHORITY nt_auth = SECURITY_NT_AUTHORITY;
-    PSID admins_sid = NULL;
-    BOOL is_member = FALSE;
-    if (!AllocateAndInitializeSid(&nt_auth, 2,
-            SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS,
-            0, 0, 0, 0, 0, 0, &admins_sid))
-        return FALSE;
-    if (!CheckTokenMembership(NULL, admins_sid, &is_member))
-        is_member = FALSE;
-    FreeSid(admins_sid);
-    return is_member ? TRUE : FALSE;
-}
-
-static gboolean
-ns_win_relaunch_deelevated(void)
-{
-    HWND shell = GetShellWindow();
-    if (!shell) return FALSE;
-    DWORD shell_pid = 0;
-    GetWindowThreadProcessId(shell, &shell_pid);
-    if (!shell_pid) return FALSE;
-
-    HANDLE shell_proc = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, shell_pid);
-    if (!shell_proc) return FALSE;
-
-    HANDLE shell_tok = NULL;
-    gboolean relaunched = FALSE;
-    if (OpenProcessToken(shell_proc, TOKEN_DUPLICATE, &shell_tok)) {
-        HANDLE user_tok = NULL;
-        DWORD access = TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE |
-                       TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID;
-        if (DuplicateTokenEx(shell_tok, access, NULL, SecurityImpersonation,
-                             TokenPrimary, &user_tok)) {
-            TOKEN_ELEVATION elev;
-            DWORD got = 0;
-            gboolean shell_elevated =
-                GetTokenInformation(user_tok, TokenElevation, &elev,
-                                    sizeof elev, &got) && elev.TokenIsElevated;
-            if (!shell_elevated) {
-                wchar_t exe[4096];
-                DWORD n = GetModuleFileNameW(NULL, exe, G_N_ELEMENTS(exe));
-                LPWSTR app = (n > 0 && n < G_N_ELEMENTS(exe)) ? exe : NULL;
-                LPWSTR src = GetCommandLineW();
-                gsize bytes = ((gsize)lstrlenW(src) + 1) * sizeof(wchar_t);
-                LPWSTR cmd = g_malloc(bytes);
-                memcpy(cmd, src, bytes);
-                SetEnvironmentVariableW(L"NS_DEELEVATED", L"1");
-                STARTUPINFOW si;
-                memset(&si, 0, sizeof si);
-                si.cb = sizeof si;
-                PROCESS_INFORMATION pi;
-                memset(&pi, 0, sizeof pi);
-                if (CreateProcessWithTokenW(user_tok, 0, app, cmd, 0,
-                                            NULL, NULL, &si, &pi)) {
-                    CloseHandle(pi.hProcess);
-                    CloseHandle(pi.hThread);
-                    relaunched = TRUE;
-                }
-                g_free(cmd);
-            }
-            CloseHandle(user_tok);
-        }
-        CloseHandle(shell_tok);
-    }
-    CloseHandle(shell_proc);
-    return relaunched;
-}
+#ifdef NS_HAVE_SECCOMP
+#define NS_SECCOMP_FILTER_ARGS 1
+#endif
+#if defined(NS_HAVE_SECCOMP) && (defined(__x86_64__) || defined(__aarch64__) || \
+    (defined(__riscv) && __riscv_xlen == 64) || defined(__loongarch__))
+#define NS_SECCOMP_CLONE_FLAGS_ARG0 1
 #endif
 
-gboolean
-ns_security_refuse_root(void)
+#ifdef NS_SECCOMP_FILTER_ARGS
+static gboolean ns_seccomp_unix_sockets = TRUE;
+static gboolean ns_seccomp_sysv_ipc_denied;
+static gboolean ns_seccomp_exec_memory_denied;
+static gboolean ns_seccomp_memfd_denied;
+#endif
+
+void
+ns_security_seccomp_deny_exec_memory(void)
 {
-#if defined(__linux__) || defined(__APPLE__)
-    if (geteuid() != 0 && getuid() != 0) return TRUE;
-    if (g_getenv("NS_ALLOW_ROOT")) {
-        g_warning("nordstjernen: running as root because NS_ALLOW_ROOT is set");
-        return TRUE;
-    }
-    fprintf(stderr,
-        "nordstjernen: refusing to run as root.\n"
-        "  Web browsers process untrusted content; running as root exposes\n"
-        "  the whole system if the renderer is compromised.\n"
-        "  Re-run as an unprivileged user, or set NS_ALLOW_ROOT=1 to override.\n");
-    return FALSE;
-#elif defined(G_OS_WIN32)
-    if (!ns_win_is_elevated()) return TRUE;
-    if (g_getenv("NS_ALLOW_ROOT")) {
-        g_warning("nordstjernen: running as Administrator because "
-                  "NS_ALLOW_ROOT is set");
-        return TRUE;
-    }
-    if (!g_getenv("NS_DEELEVATED") && ns_win_relaunch_deelevated()) {
-        g_warning("nordstjernen: dropped Administrator rights by relaunching "
-                  "as the current desktop user");
-        return FALSE;
-    }
+#ifdef NS_SECCOMP_FILTER_ARGS
+    ns_seccomp_exec_memory_denied = TRUE;
+#endif
+}
 
-    const char *msg =
-        "Nordstjernen is running as administrator.\n"
-        "\n"
-        "Nordstjernen tried to restart itself without administrator rights but "
-        "could not. You do not need administrator rights to browse the web, and "
-        "it is much safer without them: if a web page exploited a flaw in the "
-        "browser while it has administrator rights, it could take over your "
-        "whole PC instead of being limited to your own user account.\n"
-        "\n"
-        "How to start Nordstjernen normally:\n"
-        "  -  Close this window, then open Nordstjernen with a normal click on "
-        "its Start-menu or desktop icon. Do not choose \"Run as "
-        "administrator\".\n"
-        "  -  If you started it from a Command Prompt or PowerShell, use an "
-        "ordinary window that is not marked \"Administrator\".\n"
-        "  -  If a shortcut keeps starting it elevated, right-click the "
-        "shortcut, choose Properties, then Advanced, and turn off \"Run as "
-        "administrator\".\n"
-        "\n"
-        "Do you want to run as administrator anyway?\n"
-        "  -  No (recommended): quit, then reopen Nordstjernen normally.\n"
-        "  -  Yes: run as administrator this once, at your own risk.";
-    fprintf(stderr, "nordstjernen: %s\n", msg);
+void
+ns_security_seccomp_deny_memfd(void)
+{
+#ifdef NS_SECCOMP_FILTER_ARGS
+    ns_seccomp_memfd_denied = TRUE;
+#endif
+}
 
-    int choice = MessageBoxA(NULL, msg,
-        "Nordstjernen - running as administrator",
-        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 |
-        MB_SETFOREGROUND | MB_TOPMOST);
-    if (choice == IDYES) {
-        g_warning("nordstjernen: running as Administrator at the user's "
-                  "request");
-        return TRUE;
-    }
-    return FALSE;
-#else
-    return TRUE;
+void
+ns_security_seccomp_deny_sysv_ipc(void)
+{
+#ifdef NS_SECCOMP_FILTER_ARGS
+    ns_seccomp_sysv_ipc_denied = TRUE;
+#endif
+}
+
+void
+ns_security_seccomp_deny_unix_sockets(void)
+{
+#ifdef NS_SECCOMP_FILTER_ARGS
+    ns_seccomp_unix_sockets = FALSE;
 #endif
 }
 
 static GPtrArray *ns_extra_writable_dirs = NULL;
 static GPtrArray *ns_extra_exec_dirs = NULL;
+#ifdef __linux__
+static gboolean ns_gpu_devices_allowed = FALSE;
+#endif
+
+void
+ns_security_allow_gpu_devices(void)
+{
+#ifdef __linux__
+    ns_gpu_devices_allowed = TRUE;
+#endif
+}
 
 void
 ns_security_add_writable_dir(const char *dir)
@@ -322,9 +313,43 @@ ns_security_add_exec_dir(const char *dir)
 #define LANDLOCK_ACCESS_FS_REFER (1ULL << 13)
 #endif
 
+#ifndef LANDLOCK_ACCESS_FS_TRUNCATE
+#define LANDLOCK_ACCESS_FS_TRUNCATE (1ULL << 14)
+#endif
+
+#ifndef LANDLOCK_RESTRICT_SELF_TSYNC
+#define LANDLOCK_RESTRICT_SELF_TSYNC (1U << 3)
+#endif
+
 static int
-landlock_create_ruleset_(const struct landlock_ruleset_attr *attr,
-                         size_t size, guint32 flags)
+ns_security_thread_count(void)
+{
+    GDir *d = g_dir_open("/proc/self/task", 0, NULL);
+    if (!d) return 0;
+    int n = 0;
+    while (g_dir_read_name(d)) n++;
+    g_dir_close(d);
+    return n;
+}
+
+#ifndef LANDLOCK_CREATE_RULESET_VERSION
+#define LANDLOCK_CREATE_RULESET_VERSION (1U << 0)
+#endif
+#ifndef LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET
+#define LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET (1ULL << 0)
+#endif
+#ifndef LANDLOCK_SCOPE_SIGNAL
+#define LANDLOCK_SCOPE_SIGNAL (1ULL << 1)
+#endif
+
+struct ns_landlock_ruleset_attr {
+    guint64 handled_access_fs;
+    guint64 handled_access_net;
+    guint64 scoped;
+};
+
+static int
+landlock_create_ruleset_(const void *attr, size_t size, guint32 flags)
 {
     return (int)syscall(SYS_landlock_create_ruleset, attr, size, flags);
 }
@@ -344,13 +369,8 @@ landlock_restrict_self_(int ruleset_fd, guint32 flags)
 }
 
 static void
-add_path_rw(int rfd, guint64 allowed, const char *path)
+add_path_fd(int rfd, guint64 allowed, int pfd)
 {
-    if (!path) return;
-    /* Open directly (no prior stat) to avoid a TOCTOU race; O_PATH fails for a
-     * nonexistent path, which is all the previous stat() checked for. */
-    int pfd = open(path, O_PATH | O_CLOEXEC);
-    if (pfd < 0) return;
     struct landlock_path_beneath_attr pb = {
         .allowed_access = allowed,
         .parent_fd      = pfd,
@@ -360,20 +380,204 @@ add_path_rw(int rfd, guint64 allowed, const char *path)
 }
 
 static void
+add_owned_dir(int rfd, guint64 allowed, const char *path)
+{
+    int pfd = open(path, O_PATH | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC);
+    if (pfd >= 0) add_path_fd(rfd, allowed, pfd);
+}
+
+static void
+add_path_rw(int rfd, guint64 allowed, const char *path)
+{
+    if (!path) return;
+    int pfd = open(path, O_PATH | O_CLOEXEC);
+    if (pfd >= 0) add_path_fd(rfd, allowed, pfd);
+}
+
+static void
+add_regular_file_read(int rfd, const char *path)
+{
+    int pfd = open(path, O_PATH | O_CLOEXEC);
+    if (pfd < 0) return;
+    struct stat st;
+    if (fstat(pfd, &st) == 0 && S_ISREG(st.st_mode)) {
+        struct landlock_path_beneath_attr pb = {
+            .allowed_access = LANDLOCK_ACCESS_FS_READ_FILE,
+            .parent_fd      = pfd,
+        };
+        (void)landlock_add_rule_(rfd, LANDLOCK_RULE_PATH_BENEATH, &pb, 0);
+    }
+    close(pfd);
+}
+
+static void
+add_gpu_devices(int rfd, guint64 fs_read)
+{
+    guint64 fs_dev = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE;
+    add_path_rw(rfd, fs_read | LANDLOCK_ACCESS_FS_WRITE_FILE, "/dev/dri");
+    GDir *dev = g_dir_open("/dev", 0, NULL);
+    if (!dev) return;
+    const char *name;
+    while ((name = g_dir_read_name(dev))) {
+        if (!g_str_has_prefix(name, "nvidia")) continue;
+        g_autofree char *path = g_build_filename("/dev", name, NULL);
+        gboolean is_dir = g_file_test(path, G_FILE_TEST_IS_DIR);
+        add_path_rw(rfd, is_dir ? fs_read | LANDLOCK_ACCESS_FS_WRITE_FILE : fs_dev,
+                    path);
+    }
+    g_dir_close(dev);
+}
+
+static int
+ns_security_landlock_abi(void)
+{
+    int abi = landlock_create_ruleset_(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
+    return abi > 0 ? abi : -1;
+}
+
+#ifndef __ANDROID__
+static void
+ns_landlock_missing_message(int err)
+{
+    if (err != ENOSYS && err != EOPNOTSUPP) {
+        g_printerr("nordstjernen: refusing to run: the Landlock filesystem "
+                   "sandbox could not be enforced: %s.\n", g_strerror(err));
+        return;
+    }
+    g_printerr(
+        "nordstjernen: refusing to run: the Landlock filesystem sandbox is %s.\n"
+        "  Nordstjernen confines every process that handles web content with\n"
+        "  Landlock (Linux 5.13 or newer).\n"
+        "  %s\n"
+        "  The active security modules are listed in /sys/kernel/security/lsm.\n",
+        err == EOPNOTSUPP ? "disabled in this kernel"
+                          : "not supported by this kernel",
+        err == EOPNOTSUPP
+            ? "Add \"landlock\" to the lsm= kernel boot parameter."
+            : "Use a kernel built with CONFIG_SECURITY_LANDLOCK=y and with\n"
+              "  \"landlock\" in its lsm= boot parameter.");
+}
+#endif
+
+gboolean
+ns_security_require_landlock(void)
+{
+#ifdef __ANDROID__
+    return TRUE;
+#else
+    if (ns_security_env_flag("NS_NO_SANDBOX")) {
+        g_warning("nordstjernen: NS_NO_SANDBOX is set; running without the "
+                  "Landlock filesystem sandbox");
+        return TRUE;
+    }
+    if (ns_security_landlock_abi() > 0) return TRUE;
+    ns_landlock_missing_message(errno);
+    return FALSE;
+#endif
+}
+
+static void
+add_user_subdirs(int rfd, guint64 access, const char *root,
+                 const char *const *subdirs)
+{
+    for (gsize i = 0; subdirs[i]; i++) {
+        g_autofree char *p = g_build_filename(root, subdirs[i], NULL);
+        if (g_file_test(p, G_FILE_TEST_EXISTS))
+            add_path_rw(rfd, access, p);
+    }
+}
+
+static void
+add_user_dirs(int rfd, guint64 fs_read)
+{
+    static const char *const home_subdirs[] = { ".fonts", NULL };
+    add_user_subdirs(rfd, fs_read, g_get_home_dir(), home_subdirs);
+    if (ns_config_dir_writable) {
+        add_path_rw(rfd, fs_read, g_get_user_config_dir());
+        add_path_rw(rfd, fs_read, g_get_user_data_dir());
+        add_path_rw(rfd, fs_read, g_get_user_cache_dir());
+        return;
+    }
+    static const char *const config_subdirs[] = {
+        "fontconfig", "vulkan", "enchant", "gstreamer-1.0", NULL,
+    };
+    static const char *const data_subdirs[] = {
+        "fonts", "vulkan", "gstreamer-1.0", "mime", "hunspell", "myspell",
+        "enchant", "nordstjernen-extensions", NULL,
+    };
+    static const char *const cache_subdirs[] = {
+        "fontconfig", "mesa_shader_cache", "mesa_shader_cache_db",
+        "gstreamer-1.0", "nvidia", "radv_builtin_shaders", NULL,
+    };
+    add_user_subdirs(rfd, fs_read, g_get_user_config_dir(), config_subdirs);
+    add_user_subdirs(rfd, fs_read, g_get_user_data_dir(), data_subdirs);
+    add_user_subdirs(rfd, fs_read, g_get_user_cache_dir(), cache_subdirs);
+}
+
+static void
+add_extension_roots(int rfd, guint64 fs_read)
+{
+    const char *env = g_getenv("NS_EXTENSIONS_DIR");
+    if (!env || !*env) return;
+    gchar **roots = g_strsplit(env, G_SEARCHPATH_SEPARATOR_S, -1);
+    for (gchar **r = roots; *r; r++) {
+        if (!**r) continue;
+        if (g_file_test(*r, G_FILE_TEST_IS_DIR))
+            add_path_rw(rfd, fs_read, *r);
+        else
+            add_regular_file_read(rfd, *r);
+    }
+    g_strfreev(roots);
+}
+
+static void
+ns_seccomp_filter_missing(const char *what)
+{
+#ifdef __ANDROID__
+    (void)what;
+#else
+    if (ns_security_env_flag("NS_ALLOW_NO_SECCOMP")) {
+        g_warning("seccomp: %s; continuing without a syscall filter because "
+                  "NS_ALLOW_NO_SECCOMP is set", what);
+        return;
+    }
+    g_printerr("nordstjernen: %s, so this process would run untrusted "
+               "content without a syscall filter. Refusing to continue; set "
+               "NS_ALLOW_NO_SECCOMP=1 to run without it.\n", what);
+    _exit(70);
+#endif
+}
+
+static void
 ns_sandbox_require_or_die(const char *what)
 {
-    const char *req = g_getenv("NS_REQUIRE_SANDBOX");
-    if (!req || !*req || g_strcmp0(req, "0") == 0)
+    if (!ns_security_env_flag("NS_REQUIRE_SANDBOX"))
         return;
     g_printerr("nordstjernen: %s, but NS_REQUIRE_SANDBOX is set — refusing to "
                "run untrusted content unconfined.\n", what);
     _exit(70);
 }
 
+static void
+ns_landlock_unavailable(const char *what, int err)
+{
+#ifndef __ANDROID__
+    (void)what;
+    ns_landlock_missing_message(err);
+    _exit(78);
+#else
+    (void)err;
+    ns_sandbox_require_or_die(what);
+#endif
+}
+
 void
 ns_security_sandbox_init(const char *self_exe)
 {
-    if (g_getenv("NS_NO_SANDBOX")) return;
+    if (ns_security_env_flag("NS_NO_SANDBOX")) {
+        ns_status.sandbox_disabled = TRUE;
+        return;
+    }
 
     guint64 fs_read =
         LANDLOCK_ACCESS_FS_READ_FILE |
@@ -384,88 +588,144 @@ ns_security_sandbox_init(const char *self_exe)
         LANDLOCK_ACCESS_FS_MAKE_DIR |
         LANDLOCK_ACCESS_FS_REMOVE_FILE |
         LANDLOCK_ACCESS_FS_REMOVE_DIR |
+        LANDLOCK_ACCESS_FS_MAKE_SYM |
+        LANDLOCK_ACCESS_FS_MAKE_FIFO |
+        LANDLOCK_ACCESS_FS_MAKE_SOCK |
+        LANDLOCK_ACCESS_FS_MAKE_CHAR |
+        LANDLOCK_ACCESS_FS_MAKE_BLOCK |
         LANDLOCK_ACCESS_FS_REFER;
+    int abi = landlock_create_ruleset_(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
+    ns_status.landlock_abi = abi > 0 ? abi : -1;
+    if (abi < 2)
+        fs_write &= ~LANDLOCK_ACCESS_FS_REFER;
+    if (abi >= 3)
+        fs_write |= LANDLOCK_ACCESS_FS_TRUNCATE;
     guint64 fs_exec = LANDLOCK_ACCESS_FS_EXECUTE;
     guint64 fs_rw   = fs_read | fs_write;
     guint64 fs_all  = fs_read | fs_write | fs_exec;
 
-    struct landlock_ruleset_attr attr = { .handled_access_fs = fs_all };
+    struct ns_landlock_ruleset_attr attr = { .handled_access_fs = fs_all };
+    if (abi >= 6) {
+        attr.scoped = LANDLOCK_SCOPE_SIGNAL;
+        if (ns_landlock_scope_abstract_sockets)
+            attr.scoped |= LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET;
+    }
     int rfd = landlock_create_ruleset_(&attr, sizeof(attr), 0);
     if (rfd < 0) {
-        if (errno != ENOSYS && errno != EOPNOTSUPP)
-            g_info("landlock: create_ruleset failed: %s", g_strerror(errno));
-        ns_sandbox_require_or_die("Landlock filesystem sandbox is unavailable");
+        int err = errno;
+        if (err != ENOSYS && err != EOPNOTSUPP)
+            g_info("landlock: create_ruleset failed: %s", g_strerror(err));
+        ns_landlock_unavailable("Landlock filesystem sandbox is unavailable",
+                                err);
         return;
     }
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
         g_info("landlock: PR_SET_NO_NEW_PRIVS failed: %s", g_strerror(errno));
     }
 
+    /* On NixOS and Guix every library, font and configuration file lives
+     * in the store, and /etc, /run/current-system and the user profile
+     * hold only symlinks into it.  Landlock grants what a path resolves
+     * to, so without the store fontconfig finds no fonts and GTK no
+     * modules.  The store is read-only and world-readable by design. */
     static const char *const system_exec_dirs[] = {
-        "/usr", "/usr/local", "/lib", "/lib64", NULL,
+        "/usr", "/usr/local", "/lib", "/lib64",
+        "/nix/store", "/gnu/store", NULL,
     };
     static const char *const system_read_dirs[] = {
         "/etc", "/var/lib/ca-certificates", "/var/cache/fontconfig",
-        "/proc", "/sys", "/run",
+        "/proc", "/sys",
         "/dev/shm", "/dev/dri",
         "/tmp/.X11-unix", "/tmp/.ICE-unix",
         NULL,
     };
     add_path_rw(rfd, LANDLOCK_ACCESS_FS_READ_FILE, "/dev/urandom");
     add_path_rw(rfd, LANDLOCK_ACCESS_FS_READ_FILE |
-                     LANDLOCK_ACCESS_FS_WRITE_FILE, "/dev/null");
+                     LANDLOCK_ACCESS_FS_WRITE_FILE |
+                     (fs_write & LANDLOCK_ACCESS_FS_TRUNCATE), "/dev/null");
     for (gsize i = 0; system_exec_dirs[i]; i++)
         add_path_rw(rfd, fs_read | fs_exec, system_exec_dirs[i]);
     for (gsize i = 0; system_read_dirs[i]; i++)
         add_path_rw(rfd, fs_read, system_read_dirs[i]);
+    static const char *const content_process_run_dirs[] = {
+        "/run/systemd/resolve", "/run/NetworkManager", "/run/resolvconf",
+        "/run/connman", "/run/udev", "/run/opengl-driver",
+        "/run/opengl-driver-32", "/run/current-system", "/run/host", NULL,
+    };
+    if (ns_config_dir_writable)
+        add_path_rw(rfd, fs_read, "/run");
+    else
+        for (gsize i = 0; content_process_run_dirs[i]; i++)
+            add_path_rw(rfd, fs_read, content_process_run_dirs[i]);
 
     guint64 fs_dev = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE;
-    for (int vi = 0; vi < 64; vi++) {
+    for (int vi = 0; ns_capture_devices_allowed && vi < 64; vi++) {
         char vdev[32];
         g_snprintf(vdev, sizeof vdev, "/dev/video%d", vi);
         if (g_file_test(vdev, G_FILE_TEST_EXISTS))
             add_path_rw(rfd, fs_dev, vdev);
     }
-    if (g_file_test("/dev/snd", G_FILE_TEST_IS_DIR))
+    if (ns_gpu_devices_allowed)
+        add_gpu_devices(rfd, fs_read);
+    if (ns_capture_devices_allowed &&
+        g_file_test("/dev/snd", G_FILE_TEST_IS_DIR))
         add_path_rw(rfd, fs_read | LANDLOCK_ACCESS_FS_WRITE_FILE, "/dev/snd");
 
     const char *xauth = g_getenv("XAUTHORITY");
-    if (xauth && *xauth) {
-        char *xauth_dir = g_path_get_dirname(xauth);
-        add_path_rw(rfd, fs_read, xauth_dir);
-        g_free(xauth_dir);
+    if (xauth && *xauth)
+        add_path_rw(rfd, LANDLOCK_ACCESS_FS_READ_FILE, xauth);
+
+    static const char *const ca_bundle_envs[] = {
+        "CURL_CA_BUNDLE", "SSL_CERT_FILE", NULL,
+    };
+    for (gsize i = 0; ca_bundle_envs[i]; i++) {
+        const char *bundle = g_getenv(ca_bundle_envs[i]);
+        if (bundle && *bundle && g_path_is_absolute(bundle))
+            add_regular_file_read(rfd, bundle);
     }
 
     const char *home = g_get_home_dir();
 
-    add_path_rw(rfd, fs_read, g_get_user_config_dir());
-    add_path_rw(rfd, fs_read, g_get_user_data_dir());
-    add_path_rw(rfd, fs_read, g_get_user_cache_dir());
-    add_path_rw(rfd, fs_rw,   g_get_user_runtime_dir());
+    add_user_dirs(rfd, fs_read);
+    add_extension_roots(rfd, fs_read);
+    add_path_rw(rfd, ns_runtime_dir_writable ? fs_rw : fs_read,
+                g_get_user_runtime_dir());
 
     char *ns_cfg_root =
         g_build_filename(g_get_user_config_dir(), "nordstjernen", NULL);
     g_mkdir_with_parents(ns_cfg_root, 0700);
-    add_path_rw(rfd, fs_rw, ns_cfg_root);
+    chmod(ns_cfg_root, 0700);
+    add_path_rw(rfd, ns_config_dir_writable ? fs_rw : fs_read, ns_cfg_root);
+    if (!ns_config_dir_writable) {
+        g_autofree char *cookies =
+            g_build_filename(ns_cfg_root, "cookies", NULL);
+        g_mkdir_with_parents(cookies, 0700);
+        add_owned_dir(rfd, fs_rw, cookies);
+    }
     g_free(ns_cfg_root);
 
     char *ns_data_root =
         g_build_filename(g_get_user_data_dir(), "nordstjernen", NULL);
     g_mkdir_with_parents(ns_data_root, 0700);
+    chmod(ns_data_root, 0700);
     add_path_rw(rfd, fs_rw, ns_data_root);
     g_free(ns_data_root);
+
+    if (ns_runtime_dir_writable) {
+        char *ns_state_root =
+            g_build_filename(g_get_user_state_dir(), "nordstjernen", NULL);
+        g_mkdir_with_parents(ns_state_root, 0700);
+        chmod(ns_state_root, 0700);
+        add_path_rw(rfd, fs_rw, ns_state_root);
+        g_free(ns_state_root);
+    }
 
     char *ns_cache_top =
         g_build_filename(g_get_user_cache_dir(), "nordstjernen", NULL);
     g_mkdir_with_parents(ns_cache_top, 0700);
+    chmod(ns_cache_top, 0700);
     add_path_rw(rfd, fs_rw, ns_cache_top);
     g_free(ns_cache_top);
-
-    char *ns_cache_root =
-        g_build_filename(g_get_user_cache_dir(), "nordstjernen", "cache", NULL);
-    g_mkdir_with_parents(ns_cache_root, 0700);
-    add_path_rw(rfd, fs_rw, ns_cache_root);
-    g_free(ns_cache_root);
 
     {
         const char *dl = g_get_user_special_dir(G_USER_DIRECTORY_DOWNLOAD);
@@ -474,7 +734,10 @@ ns_security_sandbox_init(const char *self_exe)
             dl_dir = g_strdup(dl);
         else if (home)
             dl_dir = g_build_filename(home, "Downloads", NULL);
-        if (dl_dir && home && g_str_has_prefix(dl_dir, home)) {
+        gsize home_len = home ? strlen(home) : 0;
+        if (dl_dir && ns_runtime_dir_writable && home_len > 1 &&
+            g_str_has_prefix(dl_dir, home) &&
+            dl_dir[home_len] == G_DIR_SEPARATOR && dl_dir[home_len + 1]) {
             g_mkdir_with_parents(dl_dir, 0700);
             if (g_file_test(dl_dir, G_FILE_TEST_IS_DIR))
                 add_path_rw(rfd, fs_rw, dl_dir);
@@ -546,17 +809,29 @@ ns_security_sandbox_init(const char *self_exe)
         }
     }
 
-    if (landlock_restrict_self_(rfd, 0) != 0) {
-        g_info("landlock: restrict_self failed: %s", g_strerror(errno));
-        ns_sandbox_require_or_die("Landlock enforcement (restrict_self) failed");
+    int restricted = landlock_restrict_self_(rfd, LANDLOCK_RESTRICT_SELF_TSYNC);
+    ns_status.landlock_all_threads = restricted == 0;
+    if (restricted != 0) {
+        restricted = landlock_restrict_self_(rfd, 0);
+        if (restricted == 0 && ns_security_thread_count() > 1)
+            g_info("landlock: kernel lacks TSYNC; %d threads that predate the "
+                   "sandbox are not filesystem-confined",
+                   ns_security_thread_count() - 1);
+        else if (restricted == 0)
+            ns_status.landlock_all_threads = TRUE;
+    }
+    ns_status.landlock_enforced = restricted == 0;
+    if (restricted != 0) {
+        int err = errno;
+        g_info("landlock: restrict_self failed: %s", g_strerror(err));
+        ns_landlock_unavailable("Landlock enforcement (restrict_self) failed",
+                                err);
     }
     close(rfd);
 }
 
 #ifdef NS_HAVE_SECCOMP
 static const char *const ns_seccomp_allowed_names[] = {
-    "accept",
-    "accept4",
     "access",
     "arch_prctl",
     "bind",
@@ -570,8 +845,6 @@ static const char *const ns_seccomp_allowed_names[] = {
     "clock_gettime64",
     "clock_nanosleep",
     "clock_nanosleep_time64",
-    "clone",
-    "clone3",
     "close",
     "close_range",
     "connect",
@@ -654,11 +927,9 @@ static const char *const ns_seccomp_allowed_names[] = {
     "inotify_init1",
     "inotify_rm_watch",
     "ioctl",
-    "kill",
     "lgetxattr",
     "link",
     "linkat",
-    "listen",
     "listxattr",
     "_llseek",
     "llistxattr",
@@ -691,7 +962,6 @@ static const char *const ns_seccomp_allowed_names[] = {
     "openat2",
     "pause",
     "pidfd_open",
-    "pidfd_send_signal",
     "pipe",
     "pipe2",
     "pkey_alloc",
@@ -704,7 +974,6 @@ static const char *const ns_seccomp_allowed_names[] = {
     "pread64",
     "preadv",
     "preadv2",
-    "prlimit64",
     "pselect6",
     "pselect6_time64",
     "pwrite64",
@@ -730,12 +999,10 @@ static const char *const ns_seccomp_allowed_names[] = {
     "rt_sigaction",
     "rt_sigpending",
     "rt_sigprocmask",
-    "rt_sigqueueinfo",
     "rt_sigreturn",
     "rt_sigsuspend",
     "rt_sigtimedwait",
     "rt_sigtimedwait_time64",
-    "rt_tgsigqueueinfo",
     "sched_getaffinity",
     "sched_getattr",
     "sched_getparam",
@@ -743,10 +1010,6 @@ static const char *const ns_seccomp_allowed_names[] = {
     "sched_get_priority_min",
     "sched_getscheduler",
     "sched_rr_get_interval",
-    "sched_setaffinity",
-    "sched_setattr",
-    "sched_setparam",
-    "sched_setscheduler",
     "sched_yield",
     "select",
     "semctl",
@@ -761,7 +1024,6 @@ static const char *const ns_seccomp_allowed_names[] = {
     "sendto",
     "setitimer",
     "setpgid",
-    "setpriority",
     "setrlimit",
     "set_robust_list",
     "setsid",
@@ -775,7 +1037,6 @@ static const char *const ns_seccomp_allowed_names[] = {
     "sigaltstack",
     "signalfd",
     "signalfd4",
-    "socket",
     "socketpair",
     "splice",
     "stat",
@@ -790,7 +1051,6 @@ static const char *const ns_seccomp_allowed_names[] = {
     "syncfs",
     "sysinfo",
     "tee",
-    "tgkill",
     "time",
     "timer_create",
     "timer_delete",
@@ -805,7 +1065,6 @@ static const char *const ns_seccomp_allowed_names[] = {
     "timerfd_settime",
     "timerfd_settime64",
     "times",
-    "tkill",
     "truncate",
     "truncate64",
     "umask",
@@ -822,46 +1081,239 @@ static const char *const ns_seccomp_allowed_names[] = {
     "write",
     "writev",
 };
+
+static gboolean
+ns_seccomp_is_sysv_ipc_call(const char *name)
+{
+    static const char *const calls[] = {
+        "semctl", "semget", "semop", "semtimedop",
+        "shmat", "shmctl", "shmdt", "shmget",
+        "msgctl", "msgget", "msgrcv", "msgsnd", "ipc",
+    };
+    for (gsize i = 0; i < G_N_ELEMENTS(calls); i++)
+        if (strcmp(name, calls[i]) == 0) return TRUE;
+    return FALSE;
+}
+
+static gboolean
+ns_seccomp_is_exec_memory_call(const char *name)
+{
+    static const char *const calls[] = {
+        "mmap", "mmap2", "mprotect", "pkey_mprotect", "remap_file_pages",
+    };
+    for (gsize i = 0; i < G_N_ELEMENTS(calls); i++)
+        if (strcmp(name, calls[i]) == 0) return TRUE;
+    return FALSE;
+}
+
+static gboolean
+ns_seccomp_is_memfd_call(const char *name)
+{
+    return strcmp(name, "memfd_create") == 0 ||
+           strcmp(name, "memfd_secret") == 0;
+}
+
+static void
+ns_seccomp_add_memory_rules(scmp_filter_ctx ctx)
+{
+    static const char *const mmaps[] = { "mmap", "mmap2" };
+    for (gsize i = 0; i < G_N_ELEMENTS(mmaps); i++) {
+        int nr = seccomp_syscall_resolve_name(mmaps[i]);
+        if (nr == __NR_SCMP_ERROR) continue;
+        (void)seccomp_rule_add(ctx, SCMP_ACT_ALLOW, nr, 1,
+                               SCMP_A2(SCMP_CMP_MASKED_EQ, PROT_EXEC, 0));
+        (void)seccomp_rule_add(ctx, SCMP_ACT_ALLOW, nr, 1,
+                               SCMP_A3(SCMP_CMP_MASKED_EQ, MAP_ANONYMOUS, 0));
+    }
+    static const char *const protects[] = { "mprotect", "pkey_mprotect" };
+    for (gsize i = 0; i < G_N_ELEMENTS(protects); i++) {
+        int nr = seccomp_syscall_resolve_name(protects[i]);
+        if (nr == __NR_SCMP_ERROR) continue;
+        (void)seccomp_rule_add(ctx, SCMP_ACT_ALLOW, nr, 1,
+                               SCMP_A2(SCMP_CMP_MASKED_EQ, PROT_EXEC, 0));
+    }
+}
+
+static void
+ns_seccomp_add_own_scheduling_rules(scmp_filter_ctx ctx, scmp_datum_t self_pid)
+{
+    static const char *const by_pid[] = {
+        "sched_setaffinity", "sched_setattr", "sched_setparam",
+        "sched_setscheduler",
+    };
+    const scmp_datum_t own_ids[] = { 0, self_pid };
+    for (gsize i = 0; i < G_N_ELEMENTS(by_pid); i++) {
+        int nr = seccomp_syscall_resolve_name(by_pid[i]);
+        if (nr == __NR_SCMP_ERROR) continue;
+        for (gsize k = 0; k < G_N_ELEMENTS(own_ids); k++)
+            (void)seccomp_rule_add(ctx, SCMP_ACT_ALLOW, nr, 1,
+                                   SCMP_A0(SCMP_CMP_EQ, own_ids[k], 0));
+    }
+    for (gsize k = 0; k < G_N_ELEMENTS(own_ids); k++)
+        (void)seccomp_rule_add(ctx, SCMP_ACT_ALLOW, SCMP_SYS(setpriority), 2,
+                               SCMP_A0(SCMP_CMP_EQ, PRIO_PROCESS, 0),
+                               SCMP_A1(SCMP_CMP_EQ, own_ids[k], 0));
+}
+
+static void
+ns_seccomp_add_process_rules(scmp_filter_ctx ctx)
+{
+#ifdef NS_SECCOMP_CLONE_FLAGS_ARG0
+    const scmp_datum_t new_namespaces =
+        CLONE_NEWNS | CLONE_NEWCGROUP | CLONE_NEWUTS | CLONE_NEWIPC |
+        CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET;
+    (void)seccomp_rule_add(ctx, SCMP_ACT_ALLOW, SCMP_SYS(clone), 1,
+                           SCMP_A0(SCMP_CMP_MASKED_EQ, new_namespaces, 0));
+#else
+    (void)seccomp_rule_add(ctx, SCMP_ACT_ALLOW, SCMP_SYS(clone), 0);
+#endif
+    int clone3_nr = seccomp_syscall_resolve_name("clone3");
+    if (clone3_nr != __NR_SCMP_ERROR)
+        (void)seccomp_rule_add(ctx, SCMP_ACT_ERRNO(ENOSYS), clone3_nr, 0);
+    static const int domains[] = { AF_UNIX, AF_INET, AF_INET6, AF_NETLINK };
+    for (gsize i = 0; i < G_N_ELEMENTS(domains); i++) {
+        if (domains[i] == AF_UNIX && !ns_seccomp_unix_sockets) continue;
+        if (domains[i] == AF_NETLINK) {
+            (void)seccomp_rule_add(ctx, SCMP_ACT_ALLOW, SCMP_SYS(socket), 2,
+                                   SCMP_A0(SCMP_CMP_EQ, AF_NETLINK, 0),
+                                   SCMP_A2(SCMP_CMP_EQ, NETLINK_ROUTE, 0));
+            continue;
+        }
+        (void)seccomp_rule_add(ctx, SCMP_ACT_ALLOW, SCMP_SYS(socket), 1,
+                               SCMP_A0(SCMP_CMP_EQ,
+                                       (scmp_datum_t)domains[i], 0));
+    }
+    const scmp_datum_t self_pid = (scmp_datum_t)getpid();
+    (void)seccomp_rule_add(ctx, SCMP_ACT_ALLOW, SCMP_SYS(kill), 1,
+                           SCMP_A0(SCMP_CMP_EQ, self_pid, 0));
+    (void)seccomp_rule_add(ctx, SCMP_ACT_ALLOW, SCMP_SYS(tgkill), 1,
+                           SCMP_A0(SCMP_CMP_EQ, self_pid, 0));
+    static const char *const own_process_only[] = {
+        "rt_sigqueueinfo", "rt_tgsigqueueinfo", "prlimit64",
+    };
+    for (gsize i = 0; i < G_N_ELEMENTS(own_process_only); i++) {
+        int nr = seccomp_syscall_resolve_name(own_process_only[i]);
+        if (nr == __NR_SCMP_ERROR) continue;
+        (void)seccomp_rule_add(ctx, SCMP_ACT_ALLOW, nr, 1,
+                               SCMP_A0(SCMP_CMP_EQ, self_pid, 0));
+    }
+    (void)seccomp_rule_add(ctx, SCMP_ACT_ALLOW, SCMP_SYS(prlimit64), 1,
+                           SCMP_A0(SCMP_CMP_EQ, 0, 0));
+    ns_seccomp_add_own_scheduling_rules(ctx, self_pid);
+}
+
+static int
+ns_seccomp_deny_signal_owner_fcntl(scmp_filter_ctx ctx)
+{
+    static const int commands[] = { F_SETOWN, F_SETOWN_EX, F_SETSIG };
+    static const char *const calls[] = { "fcntl", "fcntl64" };
+    int rc = 0;
+    for (gsize c = 0; rc == 0 && c < G_N_ELEMENTS(calls); c++) {
+        int nr = seccomp_syscall_resolve_name(calls[c]);
+        if (nr == __NR_SCMP_ERROR || nr < 0) continue;
+        for (gsize i = 0; rc == 0 && i < G_N_ELEMENTS(commands); i++)
+            rc = seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EPERM), nr, 1,
+                                  SCMP_A1(SCMP_CMP_MASKED_EQ, 0xFFFFFFFFu,
+                                          (scmp_datum_t)commands[i]));
+    }
+    return rc;
+}
+
+static int
+ns_seccomp_deny_tty_injection(void)
+{
+    scmp_filter_ctx ctx = seccomp_init(SCMP_ACT_ALLOW);
+    if (!ctx) return -ENOMEM;
+    (void)seccomp_attr_set(ctx, SCMP_FLTATR_CTL_TSYNC, 1);
+    static const unsigned long denied[] = { TIOCSTI, TIOCLINUX };
+    int rc = 0;
+    for (gsize i = 0; rc == 0 && i < G_N_ELEMENTS(denied); i++)
+        rc = seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EPERM), SCMP_SYS(ioctl), 1,
+                              SCMP_A1(SCMP_CMP_MASKED_EQ, 0xFFFFFFFFu,
+                                      (scmp_datum_t)denied[i]));
+    if (rc == 0)
+        rc = ns_seccomp_deny_signal_owner_fcntl(ctx);
+    if (rc == 0)
+        rc = seccomp_load(ctx);
+    seccomp_release(ctx);
+    return rc;
+}
+#endif
+
+#ifdef NS_HAVE_SECCOMP
+static gboolean
+ns_seccomp_call_denied(const char *name)
+{
+    return (ns_seccomp_exec_memory_denied &&
+            ns_seccomp_is_exec_memory_call(name)) ||
+           (ns_seccomp_sysv_ipc_denied && ns_seccomp_is_sysv_ipc_call(name)) ||
+           (ns_seccomp_memfd_denied && ns_seccomp_is_memfd_call(name));
+}
+
+static void
+ns_seccomp_add_allowed_calls(scmp_filter_ctx ctx)
+{
+    for (size_t i = 0; i < G_N_ELEMENTS(ns_seccomp_allowed_names); i++) {
+        const char *name = ns_seccomp_allowed_names[i];
+        if (ns_seccomp_call_denied(name)) continue;
+        int nr = seccomp_syscall_resolve_name(name);
+        if (nr == __NR_SCMP_ERROR) continue;
+        (void)seccomp_rule_add(ctx, SCMP_ACT_ALLOW, nr, 0);
+    }
+    if (ns_seccomp_exec_memory_denied)
+        ns_seccomp_add_memory_rules(ctx);
+}
 #endif
 
 void
 ns_security_seccomp_init(void)
 {
-    if (g_getenv("NS_NO_SANDBOX")) return;
-    if (g_getenv("NS_NO_SECCOMP")) return;
+    if (ns_security_env_flag("NS_NO_SANDBOX")) return;
+    if (ns_security_env_flag("NS_NO_SECCOMP")) {
+        ns_status.seccomp_disabled = TRUE;
+        return;
+    }
 
 #ifdef NS_HAVE_SECCOMP
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
         g_info("seccomp: PR_SET_NO_NEW_PRIVS failed: %s", g_strerror(errno));
         ns_sandbox_require_or_die("seccomp prerequisite (no_new_privs) failed");
+        ns_seccomp_filter_missing("the seccomp prerequisite (no_new_privs) failed");
         return;
+    }
+
+    int tty_rc = ns_seccomp_deny_tty_injection();
+    if (tty_rc != 0) {
+        g_warning("seccomp: terminal-injection filter failed to load: %s",
+                  g_strerror(-tty_rc));
+        ns_sandbox_require_or_die("seccomp terminal-injection filter failed to load");
+        ns_seccomp_filter_missing("the seccomp terminal-injection filter failed to load");
     }
 
     scmp_filter_ctx ctx = seccomp_init(SCMP_ACT_ERRNO(EPERM));
     if (!ctx) {
         g_info("seccomp: seccomp_init failed");
         ns_sandbox_require_or_die("seccomp syscall filter could not be created");
+        ns_seccomp_filter_missing("the seccomp syscall filter could not be created");
         return;
     }
     (void)seccomp_attr_set(ctx, SCMP_FLTATR_CTL_TSYNC, 1);
 
-    for (size_t i = 0; i < G_N_ELEMENTS(ns_seccomp_allowed_names); i++) {
-        int nr = seccomp_syscall_resolve_name(ns_seccomp_allowed_names[i]);
-        if (nr == __NR_SCMP_ERROR) continue;
-        (void)seccomp_rule_add(ctx, SCMP_ACT_ALLOW, nr, 0);
-    }
+    ns_seccomp_add_allowed_calls(ctx);
+    ns_seccomp_add_process_rules(ctx);
 
     int rc = seccomp_load(ctx);
     if (rc != 0) {
         g_warning("seccomp: load failed, process is NOT syscall-sandboxed: %s",
                   g_strerror(-rc));
         ns_sandbox_require_or_die("seccomp syscall filter failed to load");
+        ns_seccomp_filter_missing("the seccomp syscall filter failed to load");
     }
     seccomp_release(ctx);
 #endif
 }
 
-#elif defined(__APPLE__) && !TARGET_OS_IPHONE
+#elif defined(__APPLE__)
 
 #include <limits.h>
 #include <sandbox.h>
@@ -883,12 +1335,25 @@ sb_append_subpath(GString *prof, const char *dir)
     g_string_append(prof, "\")\n");
 }
 
+static void
+sb_append_own_dir(GString *prof, const char *base)
+{
+    char *dir = g_build_filename(base, "nordstjernen", NULL);
+    g_mkdir_with_parents(dir, 0700);
+    sb_append_subpath(prof, dir);
+    g_free(dir);
+}
+
+int sandbox_check(pid_t pid, const char *operation, int type, ...);
+
 void
 ns_security_sandbox_init(const char *self_exe)
 {
     (void)self_exe;
-    if (g_getenv("NS_NO_SANDBOX"))
+    if (ns_security_env_flag("NS_NO_SANDBOX")) {
+        ns_status.sandbox_disabled = TRUE;
         return;
+    }
 
     GString *prof = g_string_new(
         "(version 1)\n"
@@ -900,20 +1365,28 @@ ns_security_sandbox_init(const char *self_exe)
         "  (subpath \"/tmp\")\n"
         "  (subpath \"/dev\")\n");
 
-    sb_append_subpath(prof, g_get_user_runtime_dir());
+    if (ns_runtime_dir_writable)
+        sb_append_subpath(prof, g_get_user_runtime_dir());
 
-    char *cfg = g_build_filename(g_get_user_config_dir(), "nordstjernen", NULL);
-    sb_append_subpath(prof, cfg);
-    g_free(cfg);
-    char *data = g_build_filename(g_get_user_data_dir(), "nordstjernen", NULL);
-    sb_append_subpath(prof, data);
-    g_free(data);
-    char *cache = g_build_filename(g_get_user_cache_dir(), "nordstjernen", NULL);
-    sb_append_subpath(prof, cache);
-    g_free(cache);
-
-    const char *dl = g_get_user_special_dir(G_USER_DIRECTORY_DOWNLOAD);
-    sb_append_subpath(prof, dl);
+    if (ns_config_dir_writable) {
+        sb_append_own_dir(prof, g_get_user_config_dir());
+    } else {
+        const char *cfg_root = g_get_user_config_dir();
+        if (cfg_root && *cfg_root) {
+            char *cookies_dir =
+                g_build_filename(cfg_root, "nordstjernen", "cookies", NULL);
+            g_mkdir_with_parents(cookies_dir, 0700);
+            sb_append_subpath(prof, cookies_dir);
+            g_free(cookies_dir);
+        }
+    }
+    sb_append_own_dir(prof, g_get_user_data_dir());
+    sb_append_own_dir(prof, g_get_user_cache_dir());
+    if (ns_runtime_dir_writable) {
+        sb_append_own_dir(prof, g_get_user_state_dir());
+        const char *dl = g_get_user_special_dir(G_USER_DIRECTORY_DOWNLOAD);
+        sb_append_subpath(prof, dl);
+    }
 
     if (ns_extra_writable_dirs) {
         for (guint i = 0; i < ns_extra_writable_dirs->len; i++)
@@ -923,20 +1396,47 @@ ns_security_sandbox_init(const char *self_exe)
 
     g_string_append(prof, ")\n");
 
+    if (!ns_runtime_dir_writable) {
+        const char *state_root = g_get_user_state_dir();
+        if (state_root && *state_root) {
+            g_string_append(prof, "(deny file-read*\n");
+            sb_append_own_dir(prof, state_root);
+            g_string_append(prof, ")\n");
+        }
+    }
+
+    if (ns_process_exec_denied)
+        g_string_append(prof,
+            "(deny process-exec*)\n"
+            "(deny appleevent-send)\n");
+
     char *err = NULL;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     int rc = sandbox_init(prof->str, 0, &err);
 #pragma clang diagnostic pop
-    if (rc != 0) {
-        g_warning("sandbox: macOS Seatbelt init failed, process is NOT "
-                  "filesystem-confined: %s", err ? err : "unknown error");
+    if (rc != 0 && sandbox_check(getpid(), NULL, 0) == 1) {
+        g_warning("sandbox: macOS Seatbelt init failed (%s); running under "
+                  "the Seatbelt profile inherited from the parent process",
+                  err ? err : "unknown error");
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
         if (err)
             sandbox_free_error(err);
 #pragma clang diagnostic pop
+        ns_status.seatbelt_inherited = TRUE;
+    } else if (rc != 0) {
+        g_critical("sandbox: macOS Seatbelt init failed, refusing to run "
+                   "unconfined: %s", err ? err : "unknown error");
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        if (err)
+            sandbox_free_error(err);
+#pragma clang diagnostic pop
+        g_string_free(prof, TRUE);
+        _exit(78);
     } else {
+        ns_status.seatbelt_enforced = TRUE;
         g_info("sandbox: macOS Seatbelt filesystem write-confinement active");
     }
     g_string_free(prof, TRUE);
@@ -962,6 +1462,14 @@ ns_security_seccomp_init(void)
 
 #endif
 
+#ifndef __linux__
+gboolean
+ns_security_require_landlock(void)
+{
+    return TRUE;
+}
+#endif
+
 #ifdef G_OS_WIN32
 
 typedef BOOL (WINAPI *ns_smp_fn)(PROCESS_MITIGATION_POLICY policy,
@@ -982,16 +1490,30 @@ ns_win32_apply_mitigation(ns_smp_fn fn, PROCESS_MITIGATION_POLICY policy,
     (void)fn(policy, &m, sizeof m);
 }
 
+static void
+ns_win32_raise_timer_resolution(void)
+{
+    typedef UINT (WINAPI *ns_time_begin_period_fn)(UINT);
+    HMODULE winmm = LoadLibraryW(L"winmm.dll");
+    if (!winmm) return;
+    ns_time_begin_period_fn begin_period = (ns_time_begin_period_fn)(void *)
+        GetProcAddress(winmm, "timeBeginPeriod");
+    if (begin_period) begin_period(1);
+}
+
 void
 ns_security_win32_mitigations_init(gboolean allow_child_processes)
 {
-    if (g_getenv("NS_NO_WIN32_MITIGATIONS")) return;
+    ns_win32_raise_timer_resolution();
+    if (ns_security_env_flag("NS_NO_WIN32_MITIGATIONS")) return;
 
     HMODULE k = GetModuleHandleW(L"kernel32.dll");
     if (!k) return;
     ns_smp_fn fn = (ns_smp_fn)(void *)GetProcAddress(k, "SetProcessMitigationPolicy");
     if (!fn) return;
 
+    ns_status.win32_mitigations = TRUE;
+    ns_status.win32_child_processes_blocked = !allow_child_processes;
     ns_win32_apply_mitigation(fn, ProcessASLRPolicy,
                               NS_ASLR_FORCE_RELOCATE_IMAGES);
     ns_win32_apply_mitigation(fn, ProcessStrictHandleCheckPolicy,
@@ -1015,11 +1537,25 @@ ns_security_win32_mitigations_init(gboolean allow_child_processes)
 
 #endif
 
+static gboolean
+ns_security_origin_url_is_clean(const char *url)
+{
+    if (!url || (!g_str_has_prefix(url, "http://") &&
+                 !g_str_has_prefix(url, "https://")))
+        return FALSE;
+    for (const unsigned char *p = (const unsigned char *)url; *p; p++)
+        if (*p < 0x20 || *p == 0x7f)
+            return FALSE;
+    return TRUE;
+}
+
 void
 ns_security_mark_download_origin(const char *path, const char *url)
 {
     if (!path || !*path)
         return;
+    if (!ns_security_origin_url_is_clean(url))
+        url = NULL;
 #if defined(__APPLE__)
     (void)url;
     char value[96];
@@ -1059,5 +1595,34 @@ ns_security_harden_allocator(void)
 {
 #ifdef __GLIBC__
     mallopt(M_PERTURB, 0xAA);
+    ns_status.allocator_hardened = TRUE;
+#endif
+}
+
+#ifdef __linux__
+static int
+ns_proc_status_field(const char *contents, const char *key)
+{
+    const char *line = strstr(contents, key);
+    while (line && line != contents && line[-1] != '\n')
+        line = strstr(line + 1, key);
+    if (!line) return -1;
+    return (int)g_ascii_strtoll(line + strlen(key), NULL, 10);
+}
+#endif
+
+void
+ns_security_get_status(ns_security_status *out)
+{
+    *out = ns_status;
+#ifdef __linux__
+    char *contents = NULL;
+    if (g_file_get_contents("/proc/self/status", &contents, NULL, NULL)) {
+        out->seccomp_enforced = ns_proc_status_field(contents, "Seccomp:") == 2;
+        out->no_new_privs = ns_proc_status_field(contents, "NoNewPrivs:") == 1;
+        g_free(contents);
+    }
+    if (out->landlock_abi < 0)
+        out->landlock_abi = ns_security_landlock_abi();
 #endif
 }

@@ -22,9 +22,12 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  NS_SAFE_BROWSING_API_KEY: ${{ secrets.NS_SAFE_BROWSING_API_KEY }}
+
 jobs:
   build:
-    name: msys2/mingw64 on windows-${{ matrix.windows }}
+    name: msys2/ucrt64 on windows-${{ matrix.windows }}
     runs-on: windows-${{ matrix.windows }}
     timeout-minutes: 60
 
@@ -39,45 +42,50 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Set up MSYS2 (mingw64)
-        uses: msys2/setup-msys2@v2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          msystem: MINGW64
+          persist-credentials: false
+
+      - name: Set up MSYS2 (ucrt64)
+        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
+        with:
+          msystem: UCRT64
+          release: false
           update: true
           cache: true
           install: >-
             base-devel
             git
-            mingw-w64-x86_64-clang
-            mingw-w64-x86_64-pkgconf
-            mingw-w64-x86_64-meson
-            mingw-w64-x86_64-ninja
-            mingw-w64-x86_64-ccache
-            mingw-w64-x86_64-cmake
-            mingw-w64-x86_64-gtk4
-            mingw-w64-x86_64-libepoxy
-            mingw-w64-x86_64-curl
-            mingw-w64-x86_64-ca-certificates
-            mingw-w64-x86_64-uchardet
-            mingw-w64-x86_64-libpsl
-            mingw-w64-x86_64-sqlite3
-            mingw-w64-x86_64-libwebp
-            mingw-w64-x86_64-libavif
-            mingw-w64-x86_64-SDL2
-            mingw-w64-x86_64-nasm
+            mingw-w64-ucrt-x86_64-clang
+            mingw-w64-ucrt-x86_64-rust
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-meson
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-ccache
+            mingw-w64-ucrt-x86_64-gtk4
+            mingw-w64-ucrt-x86_64-libepoxy
+            mingw-w64-ucrt-x86_64-curl
+            mingw-w64-ucrt-x86_64-ca-certificates
+            mingw-w64-ucrt-x86_64-uchardet
+            mingw-w64-ucrt-x86_64-libpsl
+            mingw-w64-ucrt-x86_64-sqlite3
+            mingw-w64-ucrt-x86_64-libwebp
+            mingw-w64-ucrt-x86_64-libavif
+            mingw-w64-ucrt-x86_64-libjxl
+            mingw-w64-ucrt-x86_64-sdl3
+            mingw-w64-ucrt-x86_64-glslang
+            mingw-w64-ucrt-x86_64-nasm
             make
             zip
 
       - name: Restore ccache
         id: ccache-restore
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}\ccache
-          key: ccache-windows-${{ matrix.windows }}-${{ github.sha }}
+          key: ccache-windows-${{ matrix.windows }}-ucrt64-${{ github.sha }}
           restore-keys: |
-            ccache-windows-${{ matrix.windows }}-
+            ccache-windows-${{ matrix.windows }}-ucrt64-
 
       - name: Configure ccache
         run: |
@@ -97,16 +105,16 @@ jobs:
 
       - name: Cache LGPL FFmpeg
         id: ffcache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}\ffmpeg-lgpl
-          key: ffmpeg-lgpl-win-${{ matrix.windows }}-${{ hashFiles('scripts/build-ffmpeg-lgpl.sh') }}
+          key: ffmpeg-lgpl-win-${{ matrix.windows }}-ucrt64-${{ hashFiles('scripts/build-ffmpeg-lgpl.sh') }}
 
       - name: Provide LGPL FFmpeg (inline WebM)
         run: |
           # MSYS2's mingw FFmpeg is GPL; use a minimal LGPL one (VP9/VP8 +
           # Opus/Vorbis only). Build it once into a cached prefix (keyed on the
-          # build script), then install it into the mingw prefix so meson finds
+          # build script), then install it into the MSYS2 prefix so meson finds
           # it via the default pkg-config path and pack-windows.sh's DLL chase
           # bundles it. WebM is required on Windows, so this must succeed.
           PREFIX="$(cygpath -u "$RUNNER_TEMP")/ffmpeg-lgpl"
@@ -115,15 +123,20 @@ jobs:
           else
             echo "using cached LGPL FFmpeg at $PREFIX"
           fi
-          cp -r "$PREFIX"/bin/. /mingw64/bin/
-          cp -r "$PREFIX"/lib/. /mingw64/lib/
-          cp -r "$PREFIX"/include/. /mingw64/include/
-          sed -i "s|^prefix=.*|prefix=/mingw64|" /mingw64/lib/pkgconfig/libav*.pc \
-                                                 /mingw64/lib/pkgconfig/libsw*.pc
+          cp -r "$PREFIX"/bin/. "$MINGW_PREFIX"/bin/
+          cp -r "$PREFIX"/lib/. "$MINGW_PREFIX"/lib/
+          cp -r "$PREFIX"/include/. "$MINGW_PREFIX"/include/
+          sed -i "s|^prefix=.*|prefix=$MINGW_PREFIX|" \
+              "$MINGW_PREFIX"/lib/pkgconfig/libav*.pc \
+              "$MINGW_PREFIX"/lib/pkgconfig/libsw*.pc
+
+      - name: Prefetch wgpu-native through the GitHub API
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/prefetch-wrap.sh wgpu-native-windows-x86_64-gnu
 
       - name: Build
         id: build
-        if: hashFiles('meson.build') != ''
         run: |
           set -o pipefail
           export CC="ccache clang"
@@ -137,10 +150,10 @@ jobs:
       - name: Save ccache
         if: always() && steps.ccache-restore.outputs.cache-hit != 'true'
         continue-on-error: true
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}\ccache
-          key: ccache-windows-${{ matrix.windows }}-${{ github.sha }}
+          key: ccache-windows-${{ matrix.windows }}-ucrt64-${{ github.sha }}
 
       - name: Smoke test (binary present)
         if: hashFiles('builddir/src/gtk/nordstjernen.exe') != ''
@@ -160,10 +173,27 @@ jobs:
           head -3 about.txt
           grep -q Nordstjernen about.txt
 
+      - name: Headless PDF smoke (PDF.js viewer, file://)
+        if: hashFiles('builddir/src/pdfjs/pdf.min.mjs') != ''
+        env:
+          NS_ALLOW_ROOT: '1'
+        run: python3 scripts/pdf-smoke.py ./builddir/src/gtk/nordstjernen.exe
+
+      # Canvas paths far outside Cairo's fixed-point range used to crash in
+      # cairo_fill; the page prints PASS once every case has drawn.
+      - name: Headless canvas smoke (huge path coordinates)
+        if: hashFiles('builddir/src/gtk/nordstjernen.exe') != ''
+        env:
+          NS_ALLOW_ROOT: '1'
+        run: |
+          set -o pipefail
+          ./builddir/src/gtk/nordstjernen.exe --headless --dump=text --settle-ms=300 data/fixtures/canvas-huge-coords.html | tee canvas.txt
+          grep -q PASS canvas.txt
+
       - name: Upload build log
         if: always() && hashFiles('build.log') != ''
         continue-on-error: true
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-log-windows-${{ matrix.windows }}
           path: build.log
@@ -172,7 +202,7 @@ jobs:
 
       - name: Upload nordstjernen binary
         if: hashFiles('builddir/src/gtk/nordstjernen.exe') != ''
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nordstjernen-windows-${{ matrix.windows }}
           path: builddir/src/gtk/nordstjernen.exe
@@ -204,10 +234,18 @@ jobs:
           ( cd dist && zip -r -q "$(basename "$ZIP")" nordstjernen-win64 )
           echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
 
+      # The steps above run the bundle from the MSYS2 shell, whose PATH has
+      # every MSYS2 DLL. An installed or Store copy has none of them, so start
+      # the bundle again with only the Windows system folders on PATH.
+      - name: Bundle starts without MSYS2 on PATH
+        if: steps.pack.outcome == 'success'
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/check-windows-bundle.ps1
+
       - name: Upload pack-windows log
         if: always() && hashFiles('pack-windows.log') != ''
         continue-on-error: true
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pack-windows-log-${{ matrix.windows }}
           path: pack-windows.log
@@ -217,7 +255,7 @@ jobs:
       - name: Upload Windows bundle zip
         if: hashFiles('dist/nordstjernen-*-windows-*.zip') != ''
         continue-on-error: true
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nordstjernen-windows-${{ matrix.windows }}-zip
           path: dist/nordstjernen-*-windows-*.zip
@@ -235,7 +273,7 @@ jobs:
       - name: Upload MSIX package
         if: hashFiles('dist/*.msix') != ''
         continue-on-error: true
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nordstjernen-windows-${{ matrix.windows }}-msix
           path: dist/*.msix

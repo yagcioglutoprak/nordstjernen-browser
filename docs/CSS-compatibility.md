@@ -14,7 +14,15 @@ the feature (see [How to re-check](#how-to-re-check-this-document)).
 
 Snapshot: **1.0.23**, 2026-08-08. The paged-media and scroll-snap rows
 were revised against the engine for this release; the remaining rows
-carry forward from the 1.0.21 pass.
+carry forward from the 1.0.21 pass. The `@property`, `color-mix()`,
+transition/animation and design-constraint rows were re-checked against
+the 1.0.31-dev source. The `env()`, flow-relative property, sticky,
+`float`, `text-align-last`, `@counter-style`, `@supports` function and
+`@keyframes` / `MediaList` object-model rows were revised for 1.0.50-dev
+after a check against CSS Snapshot 2026 (see
+[Checked against CSS Snapshot 2026](#checked-against-css-snapshot-2026)).
+The `grid-template-areas`, constructable-stylesheet and View Transitions
+rows were updated for 1.0.51-dev.
 
 **Legend:** ✅ implemented · 🟡 partial / approximated · ❌ absent ·
 🚫 absent by design (a project non-goal — see
@@ -24,7 +32,9 @@ carry forward from the 1.0.21 pass.
 
 | Concern | Source |
 |---------|--------|
-| Tokenizer, parser, cascade, selector matching | `src/css.c`, `src/css.h` |
+| Tokenizer, parser, cascade, selector matching | `src/css.c`, `src/css.h`, `src/css_syntax.c` |
+| Media queries | `src/css_media.c` |
+| Registered custom-property `syntax` | `src/css_prop_syntax.c` |
 | Value/unit resolution, `calc()` | `src/css.c` (`length_resolve` in `src/layout.c`) |
 | Box layout (block/inline/flex/grid/table/multicol/float/position) | `src/layout.c`, `src/layout.h` |
 | Paint (Cairo): backgrounds, borders, shadows, gradients, filters | `src/paint.c`, `src/render.c` |
@@ -44,13 +54,15 @@ carry forward from the 1.0.21 pass.
 | Origins & specificity ordering | ✅ | UA → presentational hints → author; `!important` honoured; specificity (id/class/type) computed and ordered |
 | Inheritance | ✅ | per-property inheritance table (`prop_inherits` in `src/css.c`) |
 | `inherit` / `initial` / `unset` / `revert` | ✅ | CSS-wide keywords honoured in the cascade; `revert` rolls author declarations back to lower-origin UA results, while `revert-layer` remains folded into the simplified layer model |
+| CSS Nesting (`&`, nested rules) | ✅ | verified |
 | Shorthand expansion | ✅ | `margin`/`padding`/`border`/`background`/`font`/`flex`/`grid`/`gap`/`place-*`/`columns`/`outline`/`column-rule`/`inset`/`text-decoration` and the logical-property shorthands |
-| Custom properties (`--x`) + `var()` | ✅ | registered and substituted; `@property` registers `initial-value`/`inherits`/`syntax` (syntax parsed, not type-validated) |
+| Custom properties (`--x`) + `var()` | ✅ | registered and substituted; `@property` and `CSS.registerProperty()` register `initial-value`/`inherits`/`syntax`; the initial value and declared values are validated against the `syntax` grammar (`src/css_prop_syntax.c`), and an invalid declaration falls back to the inherited or initial value |
 
 ## Values & units (Values 4)
 
 | Topic | Status | Notes |
 |-------|:--:|------|
+| `env()` | ✅ | substituted in any declaration value: `safe-area-inset-*` / `safe-area-max-inset-*` are `0px`, other names take their fallback, and an `env()` with neither drops the declaration |
 | `px`, `%`, `em`, `rem` | ✅ | `em`/`rem` resolved against a 16px root in the layout fast path |
 | Viewport units `vw`/`vh`/`vmin`/`vmax`, `sv*`/`lv*`/`dv*`, `vi`/`vb` | ✅ | |
 | Container units `cqw`/`cqh`/`cqi`/`cqb`/`cqmin`/`cqmax` | ✅ | resolved against the nearest container (`container-type`/`container-name`) |
@@ -72,6 +84,14 @@ carry forward from the 1.0.21 pass.
 | `overflow` / `overflow-x` / `overflow-y` (`visible`/`hidden`/`clip`/`auto`/`scroll`) | ✅ | scrollable boxes get working scrollbars + hit-testing |
 | `scrollbar-width` (`auto`/`thin`/`none`) · `scrollbar-color` | ✅ | `none` hides the overlay scrollbar, `thin` narrows it; `scrollbar-color` themes thumb/track (inherited) |
 | `scroll-snap-type` · `scroll-snap-align` · `scroll-padding` · `scroll-margin` | ✅ | a scroll that lands from the wheel or from `scrollTop`/`scrollLeft` moves to the nearest snap position; `scroll-padding` insets the snapport, `scroll-margin` outsets the snap area |
+| `scroll-behavior` | ✅ | `smooth` eases programmatic scrolls (`scrollTo`/`scrollBy`/`scrollIntoView`, `scrollTop`/`scrollLeft`, same-document fragment navigation) over 300 ms, as does `behavior: 'smooth'`; off under reduced motion |
+| `overscroll-behavior` | ✅ | `contain`/`none` keep a wheel scroll in the scroller under the pointer once it reaches its end |
+| `scrollbar-gutter` | ✅ | scrollbars are overlay scrollbars and take no layout space, so every value is correctly a no-op |
+| `touch-action` | 🟡 | parsed; the GTK shell has no touch pan or pinch gesture to suppress, so it has no effect on desktop. Not wired to the Android shell's gestures |
+| `resize` | ✅ | grip in the bottom-right corner of a textarea or a non-`visible`-overflow box; dragging sets inline `width`/`height` on the allowed axes |
+| `field-sizing` | ✅ | `content` sizes text inputs to their value or placeholder and textareas to their lines |
+| `interpolate-size` | 🟡 | `allow-keywords` animates `width` and `height` transitions to and from `auto` and the intrinsic keywords; other sizing properties, CSS animations and `calc-size()` are not covered |
+| `forced-color-adjust` | ✅ | `forced-colors` always evaluates to `none`, so there is nothing to adjust |
 | `break-before` · `break-after` · `break-inside` (and the legacy `page-break-*`) | ✅ | honoured while paginating for paper; `always` maps onto `page` (see [printing.md](printing.md)) |
 | `text-overflow: ellipsis` | ✅ | verified on `white-space:nowrap` clipped boxes |
 | `object-fit` / `object-position` | ✅ | replaced-element sizing |
@@ -83,7 +103,8 @@ carry forward from the 1.0.21 pass.
 | Topic | Status | Notes |
 |-------|:--:|------|
 | `position: static / relative / absolute / fixed` | ✅ | |
-| `position: sticky` | ✅ | verified: header pins within its scroll container |
+| `position: sticky` | ✅ | verified: header pins within its scroll container; a sticky box that is a direct child of the scroller stays stuck over the whole scroll range |
+| Anchor positioning (`anchor-name`, `position-anchor`, `anchor()`, `anchor-size()`, `position-area`, `anchor-center`) | 🟡 | absolutely and fixed positioned boxes resolve against the last matching anchor in tree order (`src/css_anchor.c`); `position-try-fallbacks` (flip tactics, `@position-try` rules, `position-area` options) and `position-try-order` pick the first option that fits; `position-visibility`, implicit anchors and vertical writing modes are not applied yet |
 | `top`/`right`/`bottom`/`left`, `inset` shorthand | ✅ | |
 | `z-index` & stacking contexts | ✅ | opacity/transform/filter establish contexts |
 | Top layer (`dialog` modal, `::backdrop`) | 🟡 | modal `<dialog>` painted in the top layer; popover top-layer limited |
@@ -106,7 +127,7 @@ carry forward from the 1.0.21 pass.
 | Topic | Status | Notes |
 |-------|:--:|------|
 | `grid-template-columns` / `-rows` (px, %, `fr`, `auto`, `minmax()`, `repeat()`, `auto-fit`/`auto-fill`) | ✅ | |
-| `grid-template-areas` | ✅ | named-area placement |
+| `grid-template-areas` | ✅ | named-area placement; rows are split into cells as the grid spec tokenizes them (`". .main. ."` is five cells), and areas that are not rectangles make the declaration invalid |
 | `grid-column` / `grid-row` / `-start` / `-end` / `grid-area` (line numbers & spans) | ✅ | |
 | `gap` / `row-gap` / `column-gap` | ✅ | |
 | Auto-placement (`grid-auto-flow`, `grid-auto-rows`, `grid-auto-columns`) | ✅ | row-major flow with spanning; `grid-auto-flow: dense` back-fills earlier holes; `grid-auto-flow: column` flows column-major down the explicit rows, creating implicit columns sized by `grid-auto-columns` (cycled, `auto` fallback) after the template tracks (`layout_grid` in `src/layout.c`); the legacy `grid-gap`/`grid-row-gap`/`grid-column-gap` aliases map to `gap`/`row-gap`/`column-gap` |
@@ -114,7 +135,6 @@ carry forward from the 1.0.21 pass.
 | `align-items` / `align-self` (block axis) | ✅ | stretch/center/end within the row; rows stretch to a taller container height first |
 | `align-content` (row group) | ✅ | stretch (distribute), center, end, and space-between / -around / -evenly all honoured |
 | `justify-content` (column group) | ✅ | center / end / space-between / -around / -evenly position the column group when tracks don't fill the container; `1fr` tracks fill, so that case is a no-op |
-| CSS Nesting (`&`, nested rules) | ✅ | verified |
 | `place-items` / `place-self` / `place-content` shorthands | ✅ | expand to both axes; `display:grid; place-items:center` centres a box, verified |
 | `subgrid` | 🟡 | column-axis subgrid adopts the parent grid's spanned columns; row-axis subgrid adopts concrete parent row tracks (`grid-template-rows` / fixed `grid-auto-rows`) and gap, while fully auto-sized parent rows still fall back to the regular auto-row path |
 
@@ -144,6 +164,7 @@ carry forward from the 1.0.21 pass.
 | Topic | Status | Notes |
 |-------|:--:|------|
 | `list-style-type` (disc/circle/square, decimal & leading-zero, lower/upper alpha/latin/roman, lower-greek, `none`) | ✅ | `format_ordered_label` in `src/paint.c` |
+| `@counter-style` | 🟡 | `src/css_counter_style.c`: `cyclic`/`fixed`/`symbolic`/`alphabetic`/`numeric`/`additive`/`extends` with `symbols`, `additive-symbols`, `prefix`, `suffix`, `negative`, `range`, `pad`, `fallback`, used by list markers and `counter()`/`counters()`; no image symbols, `extends` of a built-in style counts in decimal, and the registry is per process rather than per document |
 | `list-style-position` (`outside`/`inside`) | ✅ | |
 | `list-style-image` | ✅ | `url(...)` markers fetched through the page image pipeline and painted in place of the bullet (`paint_marker` in `src/paint.c`), scaled down to the line's font size when larger; falls back to the generated marker until the image loads |
 | `list-style` shorthand | ✅ | type/position/`url()`/`none` |
@@ -173,12 +194,16 @@ carry forward from the 1.0.21 pass.
 | `color`, `font-family`/`size`/`weight`/`style`/`stretch`/`kerning`/`variant`, `line-height` | ✅ | Pango-backed; inline font/style ranges participate in width and line-height measurement; `font-stretch` keywords and percentages map to Pango's stretch buckets; `font-kerning`, ligature controls, raw `font-feature-settings`, and `font-variation-settings` map to OpenType features |
 | `text-align` (`left`/`right`/`center`/`justify`/`start`/`end`) | ✅ | |
 | `text-decoration` (line/style/color), `text-shadow` | ✅ | the `text-decoration-line` longhand is parsed and feeds the same line state as the shorthand |
+| `text-decoration-skip-ink` | ✅ | `auto` breaks solid underlines around glyph descenders; `none` draws straight through. Overlines are not skipped |
 | `text-transform` (uppercase/lowercase/capitalize) | ✅ | |
 | `text-indent` (incl. negative sprite-hiding) | ✅ | |
 | `letter-spacing` / `word-spacing` / `tab-size` | ✅ | |
 | `white-space` (`normal`/`nowrap`/`pre`/`pre-wrap`/`pre-line`/`break-spaces`) | ✅ | |
 | `word-break` / `overflow-wrap` / `text-wrap`(`-mode`) / `hyphens` | ✅ | wrapping keywords mapped; `hyphens:auto` enables Pango inserted hyphens using the element language, while `manual`/`none` keep automatic insertion disabled |
 | `font-variant: small-caps`, `font-variant-ligatures`, `font-feature-settings`, `font-variation-settings` | ✅ | common/discretionary/historical/contextual ligature keywords, quoted four-character feature tags, and variable-font axes map to Pango OpenType settings |
+| `font-size-adjust` | 🟡 | parsed with metric keywords, `from-font` and `calc()`; inherited, computed (from-font resolves through font metrics), interpolated and composited as a number; not yet applied when sizing glyphs |
+| `text-align-last`, `text-justify` | 🟡 | last-line alignment of justified text (including `justify` via Pango's justify-last-line), `text-justify: none`, and a block whose text fits on one line takes `text-align-last`; the last line of a multi-line, non-justified block keeps the `text-align` alignment |
+| `contain: size`/`inline-size`/`strict`, `contain-intrinsic-size` | ✅ | size containment sizes the box as if empty or from `contain-intrinsic-*` (`auto` treated as its length; no last-remembered size) |
 | `direction` / `unicode-bidi`, `:dir()` | 🟡 | base direction drives Pango + `text-align:start/end`; full bidi override partial |
 | `writing-mode` (vertical-rl/lr, sideways) | 🟡 | vertical inline runs are measured and painted in right-to-left or left-to-right columns; `text-orientation:upright` stacks glyphs and `mixed`/`sideways` rotate the run. Orthogonal-flow box layout and full vertical line breaking remain limited; invalid values are rejected |
 | Ruby (`display:ruby`) | 🟡 | parsed; no ruby positioning |
@@ -188,7 +213,8 @@ carry forward from the 1.0.21 pass.
 | Topic | Status | Notes |
 |-------|:--:|------|
 | `background-color` / `-image` / `-repeat` / `-position` / `-size` | ✅ | incl. multiple background layers and stylesheet-relative `url(...)` |
-| Gradients: `linear-gradient` / `radial-gradient` / `conic-gradient` | ✅ | incl. `repeating-*` variants (stop pattern tiles via `CAIRO_EXTEND_REPEAT` / angular modulo), `%` and `px` colour-stop positions, the double-position shorthand (`#222 0 20px`), and `at <position>` centring (radial sizes to the farthest corner from the centre) |
+| Gradients: `linear-gradient` / `radial-gradient` / `conic-gradient` | ✅ | incl. `repeating-*` variants (stop pattern tiles via `CAIRO_EXTEND_REPEAT` / angular modulo), `%` and `px` colour-stop positions, the double-position shorthand (`#222 0 20px`), and `at <position>` centring (radial sizes to the farthest corner from the centre). A gradient layer is sized, positioned and tiled by `background-size` / `background-position` / `background-repeat` like an image without intrinsic size (`paint_bg_gradient_layer`), so stripes, dot grids and underline bars render; inline boxes paint gradient layers too. The legacy `-webkit-gradient(linear\|radial, <point>, …, from()/to()/color-stop())` form is rewritten to the modern syntax when parsed (axis-aligned linear gradients and concentric radial gradients exactly, other forms approximately) |
+| `-webkit-` property aliases | ✅ | `-webkit-`-prefixed spellings of the standard animation, transition, transform, flexbox, multi-column, `box-shadow`, `box-sizing`, `background-size`/`-origin`, `border-radius`, `filter`, `clip-path`, `opacity`, `perspective` and `backface-visibility` properties are parsed as the unprefixed property (`webkit_prefixed_alias` in `src/css.c`) |
 | `background-clip` (`border-box`/`padding-box`/`content-box`) | ✅ | clips background colour/image/gradient to the chosen box; `text` falls back to border-box |
 | `box-shadow` (incl. inset, multiple) | ✅ | |
 | `border-image` | ✅ | the five longhands (`-source`/`-slice`/`-width`/`-outset`/`-repeat`), the `border-image` shorthand and the `-webkit-border-image` alias parse, cascade and serialize canonically (`getComputedStyle` reports each longhand, and the `border` shorthand resets them). `paint_border_image` in `src/paint.c` nine-slices the source — a `url()` raster image or a gradient rasterized to the border-image area — honouring `fill`, number and percentage slices, `auto`/length/percentage/number widths, outsets, and `stretch`/`repeat`/`round`/`space` on both axes; while it renders it replaces the element's border style. Block-level boxes only — an inline box's border image is not painted
@@ -198,9 +224,12 @@ carry forward from the 1.0.21 pass.
 
 | Topic | Status | Notes |
 |-------|:--:|------|
+| `color-scheme`, `<meta name=color-scheme>`, `light-dark()`, system colours | 🟡 | the used scheme is computed per element; `light-dark()` and system colours in colour properties resolve against it, the canvas and default text colour follow the root, and UA form controls use system colours. Not scheme-aware: colours inside gradients and shadows, checkbox/radio glyphs, scrollbars, and colours parsed outside the cascade (canvas `fillStyle`) |
 | Named, `#hex`, `rgb()`/`rgba()`, `hsl()`/`hsla()` | ✅ | modern space/slash syntax |
-| `hwb()`, `lab()`/`lch()`, `oklab()`/`oklch()` | ✅ | converted to sRGB |
-| `color-mix(in srgb, …)` | ✅ | |
+| `hwb()`, `lab()`/`lch()`, `oklab()`/`oklch()`, `color()` | ✅ | every predefined space; values keep their color space and `none` components through specified and computed serialization (`src/css_color.c`); painted after conversion to sRGB |
+| Relative colors (`rgb(from …)`, `oklch(from …)`, `color(from …)`), `alpha()` | ✅ | channel keywords and math functions |
+| `color-mix()` | ✅ | any number of colors, every interpolation space and hue method, missing-component carry-forward and powerless hues |
+| `contrast-color()`, `color-layers()`, `light-dark()` | 🟡 | `color-layers()` accepts every blend mode but composites them all as `normal` |
 | `currentColor`, `transparent` | ✅ | |
 | `accent-color` / `caret-color` | ✅ | |
 
@@ -208,9 +237,10 @@ carry forward from the 1.0.21 pass.
 
 | Topic | Status | Notes |
 |-------|:--:|------|
+| View Transitions (`view-transition-name`, `::view-transition-*`) | 🟡 | `document.startViewTransition()` cross-fades the whole page from a snapshot of the old state to the new one over 250 ms. Named elements are not captured or animated separately, the pseudo-elements are not rendered or styleable, and cross-document transitions are not supported |
 | 2D/3D `transform` (translate/scale/rotate/skew/matrix), `transform-origin` | ✅ | `getComputedStyle().transform` returns the CSSOM **resolved value** — the function list is composed into a single `matrix(...)` (2D) or `matrix3d(...)` (3D, column-order) via `ns_css_transform_to_mat4`, with translate percentages resolved against the border box (`ns_computed_transform_matrix` in `src/js.c`); `none` when no transform |
-| `transition` (`opacity`/`transform`/`color`/`background-color`) | ✅ | `src/anim.c`; respects `prefers-reduced-motion` |
-| `@keyframes` + `animation` | 🟡 | opacity/transform/color/bg-color targets; `animation-direction` (normal/reverse/alternate/alternate-reverse) and `animation-fill-mode` (none/forwards/backwards/both) honoured |
+| `transition` | ✅ | `src/anim.c`; any animatable property whose start and end values interpolate (`ns_css_value_interpolate`), with `visibility` animating discretely; respects `prefers-reduced-motion` |
+| `@keyframes` + `animation` | 🟡 | any property the keyframes set, interpolated the same way (values that cannot interpolate flip at the midpoint), with per-keyframe timing functions; `animation-direction` (normal/reverse/alternate/alternate-reverse) and `animation-fill-mode` (none/forwards/backwards/both) honoured. `animation-composition` and `animation-timeline` (scroll-driven animations) are not applied |
 | Easing (`linear`/`ease`/`ease-in`/`-out`/`-in-out`, `steps()`, `step-start`/`step-end`, `cubic-bezier()`) | ✅ | steps() jump terms and a Newton-Raphson cubic-bezier solver in `src/anim.c` |
 
 ## Visual effects (Filter Effects 1, Compositing 1, Masking 1)
@@ -220,13 +250,17 @@ carry forward from the 1.0.21 pass.
 | `opacity` | ✅ | |
 | `filter` (grayscale/sepia/invert/brightness/contrast/saturate/blur/drop-shadow) | ✅ | on images; `blur()` is a separable box blur; `drop-shadow()` uses the image alpha mask, CSS lengths, and parsed colors/currentColor |
 | `mix-blend-mode` | ✅ | |
-| `clip-path` (basic shapes) | ✅ | |
+| `background-blend-mode` | ✅ | per-layer, isolated to the element's own background |
+| `clip-path` (basic shapes) | 🟡 | `circle()`, `ellipse()`, `inset()`, `rect()`, `xywh()`, `polygon()`, `path()`, `shape()` with geometry boxes; canonical specified and computed serialization; interpolation and `add` composition; `path()` and `shape()` are parsed and serialized but not yet painted |
+| `shape-outside` / `shape-margin` / `shape-image-threshold` | 🟡 | parsed and serialized (`circle()`, `ellipse()`, `inset()`, `rect()`, `xywh()`, `polygon()`, `path()`, `shape()`, shape boxes; interpolation and `add` composition; computed values resolve lengths and positions); floats do not wrap around the shape yet |
 | `mask-image` (`url()` + linear/radial gradient) | ✅ | gradient masks composite the whole element through the gradient's alpha (fade effects); `mask`/`-webkit-mask` aliased; conic masks skipped |
+| `mask-border` (+ longhands) | 🟡 | parsed, computed and animated like `border-image`; not painted yet |
 | `image-rendering` (`pixelated`/`crisp-edges`) | ✅ | nearest-neighbour upscaling for raster `<img>` |
 | `-webkit-line-clamp` | ✅ | |
 
 ## Selectors (Selectors 4)
 
+| `::highlight(name)` with `Highlight` / `CSS.highlights` | 🟡 | paints `color` and `background-color` over registered ranges, inherited from ancestors; matching rules apply in document order (specificity, layers and `!important` are not weighed), text-decoration and shadows are not painted, and a range changed after registration is picked up at the next registry or `Highlight` change |
 | Group | Status |
 |-------|:--:|
 | Type / `*` / `.class` / `#id` / `[attr]` (all matchers, `i` flag) | ✅ |
@@ -242,11 +276,12 @@ carry forward from the 1.0.21 pass.
 
 | Topic | Status | Notes |
 |-------|:--:|------|
+| `@starting-style` | ✅ | top level and nested; supplies the before-change style for an element's first style and for leaving `display: none`. Its rules appear flattened in `cssRules`; there is no `CSSStartingStyleRule` |
 | `@media` (width/height/orientation/aspect-ratio/resolution, range syntax, `prefers-*`, color-gamut, etc.) | ✅ | broad MQ4/5 feature coverage |
-| `@supports` (incl. `selector()`) | ✅ | evaluated |
+| `@supports` (incl. `selector()`, `font-tech()`, `font-format()`) | ✅ | evaluated; the font functions answer for what the FreeType/HarfBuzz stack loads |
 | `@font-face` | ✅ | |
 | `@keyframes` | 🟡 | see animation |
-| `@property` | ✅ | `initial-value` + `inherits` honoured; `syntax` parsed |
+| `@property` | ✅ | `initial-value` + `inherits` honoured; `syntax` parsed and enforced (see Syntax & cascade) |
 | `@scope` | ✅ | roots/limits, `:scope`, proximity |
 | `@container` + `container-type`/`container-name` | ✅ | container query units resolve |
 | `@layer` | ✅ | layers are ordered as a tree (`css_layer_ranks_finalize` in `src/css.c`): sublayers sort within their parent in first-declaration order, a layer's own un-sublayered declarations act as its implicit final sublayer, and nested anonymous layers stay nested |
@@ -269,33 +304,55 @@ same task.
 | Topic | Status | Notes |
 |-------|:--:|------|
 | `document.styleSheets` | ✅ | live `StyleSheetList` of `CSSStyleSheet` for `<style>` / `<link rel=stylesheet>`; the same object is returned across reads, and `style.sheet` is that same object (`[SameObject]`) |
+| `CSSKeyframesRule` / `CSSKeyframeRule` | ✅ | `name`, `cssRules`, `length`, `appendRule` / `deleteRule` / `findRule`; each keyframe has `keyText` (serialized as percentages) and a live `style`; edits reach animations started afterwards, not ones already running |
+| `CSSLayerStatementRule` · `CSSImportRule.layerName` | ✅ | `nameList` for `@layer a, b;` |
 | `StyleSheet.media` | ✅ | a live `MediaList` whose `appendMedium` / `deleteMedium` write back to the owner node's `media` attribute |
 | `sheet.cssRules` / `.rules` | ✅ | a stable `CSSRuleList` of real rule objects parsed from the owner node, with `.item()` and indexed access |
 | `CSSRule` / `CSSStyleRule` types | ✅ | proper prototype chain (`CSSStyleRule` → `CSSRule`) and `type` constants (`STYLE_RULE`=1, `MEDIA_RULE`=4, …); read-only `type` / `parentRule` / `parentStyleSheet` |
 | `CSSStyleRule.style` | ✅ | a live `CSSStyleDeclaration` (`[SameObject]`, `[PutForwards=cssText]`); `cssText` serializes the declaration block canonically |
 | `CSSStyleRule.selectorText` | 🟡 | getter + validating setter (invalid selectors rejected, re-cascades on change); the selector text is kept largely verbatim |
 | `insertRule` / `deleteRule` (sheet + grouping) | ✅ | index validation (`IndexSizeError`), parse errors (`SyntaxError`), `@import`/`@namespace` constraints; mutates the live `CSSRuleList` in place |
-| `CSSGroupingRule` / `CSSMediaRule` / `CSSSupportsRule` | ✅ | nested `cssRules`; `CSSMediaRule` serializes its media query list (lower-cased types/features, leading `all and` dropped) |
+| `CSSGroupingRule` / `CSSMediaRule` / `CSSSupportsRule` | ✅ | nested `cssRules`; `CSSMediaRule` serializes its media query list (lower-cased types/features, leading `all and` dropped), and `media.appendMedium` / `deleteMedium` / assignment change the rule's condition |
 | `CSSStyleDeclaration` (`el.style`) | ✅ | `getPropertyValue` / `setProperty` / `removeProperty` / `getPropertyPriority`, indexed `item()` + `length`, `Symbol.iterator`, `cssText` round-trip |
-| `new CSSStyleSheet()` + `adoptedStyleSheets` | 🟡 | `replace` / `replaceSync` apply styles and `adoptedStyleSheets` works on documents and shadow roots; rule introspection on a *constructed* sheet is limited |
+| `new CSSStyleSheet()` + `adoptedStyleSheets` | 🟡 | `replace` / `replaceSync` apply styles and `adoptedStyleSheets` works on documents and shadow roots; a CSS module script (`import sheet from "./x.css" with { type: "css" }`) yields such a sheet; rule introspection on a *constructed* sheet is limited |
 | Full selector serialization | ❌ | the CSSOM "serialize a group of selectors" canonicalisation (e.g. `*\|div` → `div`, `:after` → `::after`) is not implemented |
 
 ---
+
+## Checked against CSS Snapshot 2026
+
+[CSS Snapshot 2026](https://www.w3.org/TR/css-2026/) was probed in
+1.0.50-dev with a page of 666 parsing and API checks run headless. 625
+pass. What that check found and is still open:
+
+| Topic | Status | Notes |
+|-------|:--:|------|
+| Flow-relative properties and `direction` | ✅ | the inline sides (`margin-inline-start`, `padding-inline-end`, `inset-inline-*`, `border-inline-*`, the shorthands, flow-relative radii) follow the element's `direction` in the cascade; `float` / `clear` take `inline-start` / `inline-end`. The block axis still maps to top/bottom in a vertical writing mode |
+| CSS Speech 1 | ❌ | no `speak`, `voice-*`, `pause`, `rest`, `cue` |
+| `text-box-trim` / `text-box-edge` | ❌ | |
+| `shape-outside` | ❌ | parsed, line boxes are not shortened |
+| `column-span: all` | ❌ | parsed, the element stays in its column |
+| `offset-path` (Motion Path 1) | ❌ | parsed, the box is not moved |
+| Ruby layout | ❌ | `<rt>` renders inline after its base |
+| `:state()` | ❌ | `ElementInternals.states` is a stub |
+| Parsed without effect | ❌ | `text-emphasis`, `box-decoration-break`, `text-combine-upright`, `mask-border`, `font-palette`, `font-size-adjust`, `font-synthesis`, `font-optical-sizing`, `hyphenate-character`, `line-break`, `image-orientation`, `margin-trim`, `display: run-in`, `view-transition-name` |
+| View Transitions 1 | 🟡 | `document.startViewTransition()` cross-fades the whole page over 250 ms; elements with `view-transition-name` are not animated separately and the `::view-transition-*` pseudo-elements cannot be styled |
 
 ## Design constraints
 
 Project non-goals (see `CLAUDE.md` / `README.md`), not defects:
 
-- No CSS that requires **WebGL/WebGPU** or AI-style surfaces.
-- No reliance on **Web/Service Workers** for style (e.g. paint worklets,
-  `@property` registered via JS Houdini are not a goal).
+- No AI-style surfaces.
+- No reliance on **worklets** for style (e.g. Houdini paint worklets are
+  not a goal; `CSS.registerProperty()` is supported).
 - Orthogonal-flow writing-mode layout and full bidi override remain incomplete.
 
 ## Highest-leverage CSS gaps for real-world sites
 
 Ordered by how often they block ordinary browsing:
 
-1. `writing-mode` / full bidi — absent; affects CJK and some RTL layouts.
+1. `writing-mode` / full bidi — partial (no orthogonal-flow layout or
+   full bidi override); affects CJK and some RTL layouts.
 2. `scrollWidth` / `scrollHeight` on inline-level boxes (`inline-block`,
    `inline-flex`, `inline-grid`) do not match `clientWidth`/`clientHeight`
    when there is no overflow.
@@ -303,7 +360,7 @@ Ordered by how often they block ordinary browsing:
    `getComputedStyle().content` is serialized, so the resolved value
    still reads `attr(...)`.
 
-(`border-image`, `border-collapse` shared-edge de-duplication and exact
+(`border-image`, `border-collapse` shared-edge de-duplication, exact
 absolute units and single-text-run multi-column fragmentation have since
 been implemented.)
 
@@ -320,8 +377,7 @@ nordstjernen --headless --url=FILE --viewport=900 --dump=png:out.png
 The fixtures under `data/render-tests/` (`grid-align.html`,
 `multicol-columnwidth.html`, `flex.html`, `grid-markers.html`,
 `table.html`, `selectors-color4.html`, `units.html`, `border-image.html`,
-…) exercise much of
-the surface above. `--inspect=SELECTOR` / `--inspect-at=X,Y` print the
+…) exercise much of the surface above. `--inspect=SELECTOR` / `--inspect-at=X,Y` print the
 box model and key computed styles for any element, like a browser's
 inspector. Treat this file as a living map and update it whenever
 behaviour changes.

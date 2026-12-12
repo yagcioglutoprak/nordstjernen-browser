@@ -1,6 +1,7 @@
 /* Nordstjernen — minimal HTTP/1.1 + JSON framing for the IPC experiment. */
 
 #include "ipc_http.h"
+#include "json_string.h"
 
 #include <errno.h>
 #include <stdint.h>
@@ -156,6 +157,7 @@ static int
 conn_read_line(http_conn *c, char *out, size_t cap)
 {
     size_t n = 0;
+    int overflow = 0;
     for (;;) {
         if (c->len == 0 && conn_fill(c) != 0)
             return -1;
@@ -163,6 +165,8 @@ conn_read_line(http_conn *c, char *out, size_t cap)
         c->start++;
         c->len--;
         if (ch == '\n') {
+            if (overflow)
+                return -1;
             while (n > 0 && out[n - 1] == '\r')
                 n--;
             out[n] = '\0';
@@ -170,6 +174,8 @@ conn_read_line(http_conn *c, char *out, size_t cap)
         }
         if (n + 1 < cap)
             out[n++] = (char)ch;
+        else
+            overflow = 1;
     }
 }
 
@@ -213,6 +219,21 @@ http_skip_body(http_conn *c, long n)
         got += (long)take;
     }
     return 0;
+}
+
+static long
+head_number(const char *val)
+{
+    errno = 0;
+    char *end = NULL;
+    long long n = strtoll(val, &end, 10);
+    if (end == val)
+        return 0;
+    if (errno == ERANGE || n > NS_HTTP_MAX_NUMBER)
+        return NS_HTTP_MAX_NUMBER;
+    if (n < -NS_HTTP_MAX_NUMBER)
+        return -NS_HTTP_MAX_NUMBER;
+    return (long)n;
 }
 
 int
@@ -268,29 +289,43 @@ http_read_head(http_conn *c, http_head *out)
         while (*val == ' ')
             val++;
         if (strcasecmp(line, "Content-Length") == 0)
-            out->content_length = atol(val);
+            out->content_length = head_number(val);
         else if (strcasecmp(line, "X-W") == 0)
-            out->x_w = atol(val);
+            out->x_w = head_number(val);
         else if (strcasecmp(line, "X-H") == 0)
-            out->x_h = atol(val);
+            out->x_h = head_number(val);
         else if (strcasecmp(line, "X-Stride") == 0)
-            out->x_stride = atol(val);
+            out->x_stride = head_number(val);
         else if (strcasecmp(line, "X-Anim") == 0)
-            out->x_anim = atol(val);
+            out->x_anim = head_number(val);
         else if (strcasecmp(line, "X-PageW") == 0)
-            out->x_page_w = atol(val);
+            out->x_page_w = head_number(val);
         else if (strcasecmp(line, "X-PageH") == 0)
-            out->x_page_h = atol(val);
+            out->x_page_h = head_number(val);
         else if (strcasecmp(line, "X-ScrollY") == 0)
-            out->x_scroll_y = atol(val);
+            out->x_scroll_y = head_number(val);
         else if (strcasecmp(line, "X-ScrollX") == 0)
-            out->x_scroll_x = atol(val);
+            out->x_scroll_x = head_number(val);
         else if (strcasecmp(line, "X-Unchanged") == 0)
-            out->x_unchanged = atol(val);
+            out->x_unchanged = head_number(val);
         else if (strcasecmp(line, "X-Render-RC") == 0)
-            out->x_render_rc = atol(val);
+            out->x_render_rc = head_number(val);
         else if (strcasecmp(line, "X-Clipboard") == 0)
-            out->x_clipboard = atol(val);
+            out->x_clipboard = head_number(val);
+        else if (strcasecmp(line, "X-Tiles") == 0)
+            out->x_tiles = head_number(val);
+        else if (strcasecmp(line, "X-Session-Gen") == 0)
+            out->x_session_gen = strtoul(val, NULL, 10);
+        else if (strcasecmp(line, "X-Wake") == 0)
+            out->x_wake = head_number(val);
+        else if (strcasecmp(line, "X-Popup") == 0)
+            out->x_popup = head_number(val);
+        else if (strcasecmp(line, "X-WebAuthn") == 0)
+            out->x_webauthn = head_number(val);
+        else if (strcasecmp(line, "X-Pointer-Lock") == 0)
+            out->x_pointer_lock = head_number(val);
+        else if (strcasecmp(line, "X-History-Clear") == 0)
+            out->x_history_clear = head_number(val);
         else if (strcasecmp(line, "X-Nav") == 0) {
             size_t vlen = strlen(val);
             if (vlen >= sizeof out->x_nav)
@@ -312,12 +347,26 @@ http_read_head(http_conn *c, http_head *out)
             memcpy(out->x_camera, val, vlen);
             out->x_camera[vlen] = '\0';
         }
+        else if (strcasecmp(line, "X-Capability") == 0) {
+            size_t vlen = strlen(val);
+            if (vlen >= sizeof out->x_capability)
+                vlen = sizeof out->x_capability - 1;
+            memcpy(out->x_capability, val, vlen);
+            out->x_capability[vlen] = '\0';
+        }
         else if (strcasecmp(line, "X-Download") == 0) {
             size_t vlen = strlen(val);
             if (vlen >= sizeof out->x_download)
                 vlen = sizeof out->x_download - 1;
             memcpy(out->x_download, val, vlen);
             out->x_download[vlen] = '\0';
+        }
+        else if (strcasecmp(line, "X-Config") == 0) {
+            size_t vlen = strlen(val);
+            if (vlen >= sizeof out->x_config)
+                vlen = sizeof out->x_config - 1;
+            memcpy(out->x_config, val, vlen);
+            out->x_config[vlen] = '\0';
         }
         else if (strcasecmp(line, "X-Audio") == 0) {
             size_t vlen = strlen(val);
@@ -332,6 +381,13 @@ http_read_head(http_conn *c, http_head *out)
                 vlen = sizeof out->x_window_action - 1;
             memcpy(out->x_window_action, val, vlen);
             out->x_window_action[vlen] = '\0';
+        }
+        else if (strcasecmp(line, "X-Plugin") == 0) {
+            size_t vlen = strlen(val);
+            if (vlen >= sizeof out->x_plugin)
+                vlen = sizeof out->x_plugin - 1;
+            memcpy(out->x_plugin, val, vlen);
+            out->x_plugin[vlen] = '\0';
         }
     }
     if (out->content_length < 0 || out->content_length > NS_HTTP_MAX_BODY)
@@ -443,18 +499,36 @@ json_escape(const char *s)
 }
 
 static const char *
+json_skip_string(const char *p)
+{
+    for (p++; *p && *p != '"'; p++)
+        if (*p == '\\' && p[1])
+            p++;
+    return *p ? p + 1 : p;
+}
+
+static const char *
+json_skip_space(const char *p)
+{
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
+        p++;
+    return p;
+}
+
+static const char *
 json_find_value(const char *body, const char *key)
 {
     if (!body)
         return NULL;
     size_t klen = strlen(key);
-    for (const char *p = body; (p = strchr(p, '"')) != NULL; p++) {
-        if (strncmp(p + 1, key, klen) == 0 && p[1 + klen] == '"') {
-            const char *q = p + 1 + klen + 1;
-            while (*q == ' ' || *q == ':')
-                q++;
-            return q;
-        }
+    for (const char *p = body; (p = strchr(p, '"')) != NULL;) {
+        const char *name = p + 1;
+        const char *end = json_skip_string(p);
+        const char *after = json_skip_space(end);
+        if (*after == ':' && (size_t)(end - 1 - name) == klen &&
+            strncmp(name, key, klen) == 0)
+            return json_skip_space(after + 1);
+        p = end;
     }
     return NULL;
 }
@@ -465,7 +539,12 @@ json_get_long(const char *body, const char *key, long *out)
     const char *v = json_find_value(body, key);
     if (!v)
         return -1;
-    *out = atol(v);
+    errno = 0;
+    char *end = NULL;
+    long n = strtol(v, &end, 10);
+    if (errno == ERANGE)
+        return -1;
+    *out = end == v ? 0 : n;
     return 0;
 }
 
@@ -508,46 +587,6 @@ json_get_double(const char *body, const char *key, double *out)
     return 0;
 }
 
-static int
-json_hex4(const char *s)
-{
-    int v = 0;
-    for (int i = 0; i < 4; i++) {
-        int c = (unsigned char)s[i];
-        if (c >= '0' && c <= '9') c -= '0';
-        else if (c >= 'a' && c <= 'f') c -= 'a' - 10;
-        else if (c >= 'A' && c <= 'F') c -= 'A' - 10;
-        else return -1;
-        v = (v << 4) | c;
-    }
-    return v;
-}
-
-static int
-json_utf8_encode(unsigned int cp, char *out)
-{
-    if (cp < 0x80) {
-        out[0] = (char)cp;
-        return 1;
-    }
-    if (cp < 0x800) {
-        out[0] = (char)(0xC0 | (cp >> 6));
-        out[1] = (char)(0x80 | (cp & 0x3F));
-        return 2;
-    }
-    if (cp < 0x10000) {
-        out[0] = (char)(0xE0 | (cp >> 12));
-        out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
-        out[2] = (char)(0x80 | (cp & 0x3F));
-        return 3;
-    }
-    out[0] = (char)(0xF0 | (cp >> 18));
-    out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
-    out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
-    out[3] = (char)(0x80 | (cp & 0x3F));
-    return 4;
-}
-
 char *
 json_get_str(const char *body, const char *key)
 {
@@ -555,43 +594,11 @@ json_get_str(const char *body, const char *key)
     if (!v || *v != '"')
         return NULL;
     v++;
-    size_t cap = strlen(v) + 1;
-    char *out = malloc(cap);
+    const char *stop = v;
+    ns_json_decode_string(v, NULL, NULL, &stop, 0);
+    char *out = malloc((size_t)(stop - v) + 1);
     if (!out)
         return NULL;
-    char *w = out;
-    while (*v && *v != '"') {
-        if (*v == '\\' && v[1]) {
-            v++;
-            switch (*v) {
-            case 'n': *w++ = '\n'; break;
-            case 'r': *w++ = '\r'; break;
-            case 't': *w++ = '\t'; break;
-            case 'u': {
-                int hi = json_hex4(v + 1);
-                if (hi < 0)
-                    break;
-                v += 4;
-                unsigned int cp = (unsigned int)hi;
-                if (cp >= 0xD800 && cp <= 0xDBFF &&
-                    v[1] == '\\' && v[2] == 'u') {
-                    int lo = json_hex4(v + 3);
-                    if (lo >= 0xDC00 && lo <= 0xDFFF) {
-                        cp = 0x10000u + ((cp - 0xD800u) << 10) +
-                             ((unsigned int)lo - 0xDC00u);
-                        v += 6;
-                    }
-                }
-                w += json_utf8_encode(cp, w);
-                break;
-            }
-            default: *w++ = *v; break;
-            }
-            v++;
-        } else {
-            *w++ = *v++;
-        }
-    }
-    *w = '\0';
+    ns_json_decode_string(v, NULL, out, NULL, 0);
     return out;
 }

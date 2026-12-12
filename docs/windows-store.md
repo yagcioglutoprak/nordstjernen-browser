@@ -1,8 +1,7 @@
 # Nordstjernen in the Microsoft Store
 
-available in Microsoft store here now:
-https://apps.microsoft.com/detail/9nw8t7w5z4pl
-
+Nordstjernen is available in the Microsoft Store:
+<https://apps.microsoft.com/detail/9nw8t7w5z4pl>
 
 This document records the research, the packaging work, and the
 submission procedure for shipping Nordstjernen through the Microsoft
@@ -16,9 +15,9 @@ version 7.19, effective October 14, 2025 — re-check the live page
 before every submission, the version number bumps several times a
 year.
 
+## The blocker: policy 10.2.1 (browser engines)
 
-
-
+Policy 10.2.1 requires browsers to use the Chromium or Gecko engine.
 Nordstjernen is an independent engine — neither Chromium nor Gecko —
 so a straightforward "Web browser" submission **fails certification
 on 10.2.1 as written**. The policy was introduced in June 2022 (it
@@ -56,7 +55,7 @@ versioned installer is hosted at a stable URL, submission is one
 command (it generates the manifest trio and opens the PR):
 
 ```powershell
-wingetcreate new https://nordstjernen.org/dl/nordstjernen-1.0.26-win64-setup.exe
+wingetcreate new https://nordstjernen.org/dl/nordstjernen-1.0.56-win64-setup.exe
 ```
 
 ## Packaging: MSIX
@@ -73,14 +72,14 @@ for Nordstjernen:
   writes of our own.
 - Per-user by design, which matches the browser's policy of never
   running with Administrator rights — it drops them if it is launched
-  elevated (`src/security.c::ns_security_refuse_root`).
+  elevated (`src/security_root.c::ns_security_refuse_root`).
 
 [Package requirements](https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/msix/app-package-requirements)
 that shaped the manifest:
 
 - Version must be 4-part numeric `Major.Minor.Build.Revision` with
   **Revision = 0** (the Store reserves the fourth part). Meson's
-  `1.0.26` maps to `1.0.26.0`.
+  `1.0.56` maps to `1.0.56.0`.
 - `Package/Identity/Name` and `Publisher` must exactly match the
   values Partner Center assigns for the reserved Store product
   **Nordstjernen Web Browser**. The script defaults match the
@@ -106,8 +105,9 @@ that shaped the manifest:
     the URI as a command-line argument, which the binary already
     accepts. (Same mechanism Firefox's MSIX uses.)
   - `windows.fileTypeAssociation` for `.htm .html .xht .xhtml .svg`.
-  - `windows.appExecutionAlias` so `nordstjernen.exe` works from a
-    console regardless of install path.
+  - `windows.appExecutionAlias` so `nordstjernen.exe` (and
+    `open-browser-nordstjernen.exe`) works from a console regardless
+    of install path.
   - A single `en-US` package resource. UI translation is in-app
     (`src/i18n.c` picks the OS language at startup), not
     Windows-resource-based, so declaring 40 package languages would
@@ -117,8 +117,8 @@ that shaped the manifest:
   the bundle plus tile PNGs rendered from
   `data/icons/hicolor/scalable/apps/nordstjernen.svg` with
   `rsvg-convert`: StoreLogo (50), Square44x44, Square71x71,
-  Square150x150 and Square310x310, each in `scale-100/125/150/200/400`
-  variants, plus `targetsize-16/24/32/48/256` (and
+  Square150x150, Square310x310 and Wide310x150, each in
+  `scale-100/125/150/200/400` variants, plus `targetsize-16/24/32/48/256` (and
   `altform-unplated`) variants of Square44x44 for taskbar and
   Start-list rendering. If `makepri.exe` is available the variants
   are indexed into `resources.pri` (without it Windows only uses
@@ -202,7 +202,7 @@ install an unsigned MSIX locally. Two options:
      -KeyUsage DigitalSignature -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3')
    # export to .pfx, then:
    #   NS_MSIX_CERT_PFX=/c/path/test.pfx ./scripts/pack-msix.sh
-   Add-AppxPackage dist\nordstjernen-1.0.26-win64.msix
+   Add-AppxPackage dist\nordstjernen-1.0.56-win64.msix
    ```
 
 Verify after install: app launches from Start, appears under
@@ -289,7 +289,7 @@ inside the package), and uninstall from Start removes it cleanly.
 
 **Description:**
 
-> Nordstjernen is a web browser written from scratch — its own
+> Nordstjernen is a web browser with its own
 > HTML, CSS and JavaScript engine, not another Chromium shell. The
 > result is a browser that is small, fast to start, and simple
 > enough for one person to read and audit.
@@ -298,14 +298,14 @@ inside the package), and uninstall from Start removes it cleanly.
 >   no update pinger, no accounts. Nordstjernen never phones home;
 >   the only servers it talks to are the sites you visit.
 > - **Secure by default.** Every tab renders in its own isolated
->   process. WebGL use is visible and can be disabled globally. If it is launched
+>   process. WebGL can be disabled globally. If it is launched
 >   with administrator rights, the browser drops them.
 > - **Modern web, no bloat.** HTML5, modern CSS and JavaScript,
->   WebAssembly, WebCrypto and WebGL — without WebGPU, ad
->   tech, or AI surface area. Audio and video hand off to the
->   player you already have.
+>   WebAssembly, WebCrypto, WebGL and experimental WebGPU — without
+>   ad tech or AI surface area. WebM, MPEG-1 and MP3 media play
+>   inline.
 > - **Yours.** Open source, with your history, cookies and settings
->   stored only on your device. Search defaults to DuckDuckGo Lite
+>   stored only on your device. Search defaults to Google
 >   and is one setting away from anything else.
 >
 > The UI speaks your language: the interface translates to the
@@ -317,7 +317,7 @@ inside the package), and uninstall from Start removes it cleanly.
 - Independent browser engine — not Chromium, not a fork
 - Per-tab renderer process isolation
 - Zero telemetry, zero phone-home connections
-- WebGL enabled by default with visible use indicator
+- WebGL enabled by default, switchable off in Settings
 - In-box UI translation for 40 languages
 - Small footprint, fast startup
 

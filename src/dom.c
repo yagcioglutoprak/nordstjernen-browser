@@ -1,17 +1,109 @@
 /* Nordstjernen — DOM data structure.
  * Copyright 2026 Andreas Røsdal
- * SPDX-License-Identifier: LicenseRef-NSL-1.0
+ * SPDX-License-Identifier: LicenseRef-NSL-1.0 OR GPL-3.0-or-later
  */
 
+#define NS_TAG_NAMES_TABLE
 #include "dom.h"
 
+#include "css.h"
+#include "smil.h"
+#include "video.h"
+#include "webgl.h"
+#ifdef ND_HAVE_WEBGPU
+#include "webgpu.h"
+#endif
 #include "datetime.h"
+#include "html.h"
 
 #include <errno.h>
 #include <math.h>
 #include <string.h>
 
 static void ns_class_set_clear(ns_node *el);
+
+static guint g_dom_tree_serial;
+
+void
+ns_dom_tree_changed(void)
+{
+    g_dom_tree_serial++;
+}
+
+static void
+ns_dom_attr_changed(const char *name)
+{
+    if (name && g_ascii_strcasecmp(name, "id") == 0)
+        g_dom_tree_serial++;
+}
+
+#define NS_ID_INDEX_TRACKED 4
+
+typedef struct ns_id_index_state {
+    const ns_node *doc;
+    guint complete_serial;
+    guint walked_serial;
+    gboolean complete;
+    gboolean walked;
+} ns_id_index_state;
+
+static ns_id_index_state g_id_index_states[NS_ID_INDEX_TRACKED];
+static guint g_id_index_state_next;
+
+static ns_id_index_state *
+ns_id_index_state_find(const ns_node *doc)
+{
+    for (guint i = 0; i < NS_ID_INDEX_TRACKED; i++)
+        if (g_id_index_states[i].doc == doc) return &g_id_index_states[i];
+    return NULL;
+}
+
+static ns_id_index_state *
+ns_id_index_state_for(const ns_node *doc)
+{
+    ns_id_index_state *s = ns_id_index_state_find(doc);
+    if (s) return s;
+    s = &g_id_index_states[g_id_index_state_next++ % NS_ID_INDEX_TRACKED];
+    *s = (ns_id_index_state){ .doc = doc };
+    return s;
+}
+
+static void
+ns_id_index_state_forget(const ns_node *doc)
+{
+    ns_id_index_state *s = ns_id_index_state_find(doc);
+    if (s) *s = (ns_id_index_state){ 0 };
+}
+
+static gboolean
+ns_id_index_complete(const ns_node *doc)
+{
+    const ns_id_index_state *s = ns_id_index_state_find(doc);
+    return s && s->complete && s->complete_serial == g_dom_tree_serial;
+}
+
+static gboolean
+ns_id_index_walked_unchanged(const ns_node *doc)
+{
+    const ns_id_index_state *s = ns_id_index_state_find(doc);
+    return s && s->walked && s->walked_serial == g_dom_tree_serial;
+}
+
+static void
+ns_id_index_note_walk(const ns_node *doc)
+{
+    ns_id_index_state *s = ns_id_index_state_for(doc);
+    s->walked = TRUE;
+    s->walked_serial = g_dom_tree_serial;
+}
+
+static void
+ns_id_index_note_complete(const ns_node *doc)
+{
+    ns_id_index_state *s = ns_id_index_state_for(doc);
+    s->complete = TRUE;
+    s->complete_serial = g_dom_tree_serial;
+}
 
 static gboolean
 ns_str_is_ascii_lower(const char *s)
@@ -104,8 +196,8 @@ ns_form_control_readonly_bars_validation(const ns_node *control)
     if (!control || control->kind != NS_NODE_ELEMENT || !control->name)
         return FALSE;
     if (!ns_element_get_attr(control, "readonly")) return FALSE;
-    if (strcmp(control->name, "textarea") == 0) return TRUE;
-    if (strcmp(control->name, "input") != 0) return FALSE;
+    if (ns_node_is_tag(control, NS_TAG_TEXTAREA)) return TRUE;
+    if (!ns_node_is_tag(control, NS_TAG_INPUT)) return FALSE;
     return ns_input_type_supports_readonly(ns_element_get_attr(control, "type"));
 }
 
@@ -114,8 +206,8 @@ ns_form_control_length_limits_apply(const ns_node *control)
 {
     if (!control || control->kind != NS_NODE_ELEMENT || !control->name)
         return FALSE;
-    if (strcmp(control->name, "textarea") == 0) return TRUE;
-    if (strcmp(control->name, "input") != 0) return FALSE;
+    if (ns_node_is_tag(control, NS_TAG_TEXTAREA)) return TRUE;
+    if (!ns_node_is_tag(control, NS_TAG_INPUT)) return FALSE;
     return ns_input_type_supports_text_constraints(ns_element_get_attr(control, "type"));
 }
 
@@ -124,10 +216,10 @@ ns_form_control_supports_required(const ns_node *control)
 {
     if (!control || control->kind != NS_NODE_ELEMENT || !control->name)
         return FALSE;
-    if (strcmp(control->name, "textarea") == 0 ||
-        strcmp(control->name, "select") == 0)
+    if (ns_node_is_tag(control, NS_TAG_TEXTAREA) ||
+        ns_node_is_tag(control, NS_TAG_SELECT))
         return TRUE;
-    if (strcmp(control->name, "input") != 0) return FALSE;
+    if (!ns_node_is_tag(control, NS_TAG_INPUT)) return FALSE;
     const char *type = ns_element_get_attr(control, "type");
     if (!type || !*type) return TRUE;
     return g_ascii_strcasecmp(type, "hidden") != 0 &&
@@ -151,7 +243,6 @@ ns_form_parse_finite_double(const char *v, double *out)
     if (out) *out = d;
     return TRUE;
 }
-
 
 gboolean
 ns_input_value_to_number(const char *type, const char *value, double *out)
@@ -218,7 +309,7 @@ ns_input_value_range_state(const ns_node *input, const char *value,
 {
     if (underflow) *underflow = FALSE;
     if (overflow) *overflow = FALSE;
-    if (!input || !ns_node_is_element_named(input, "input")) return FALSE;
+    if (!input || !ns_node_is_tag(input, NS_TAG_INPUT)) return FALSE;
     const char *type = ns_element_get_attr(input, "type");
     double v;
     if (!ns_input_value_to_number(type, value, &v)) return FALSE;
@@ -344,7 +435,7 @@ int
 ns_input_step_apply(const ns_node *input, int sign, double n, char *buf,
                     gsize buflen)
 {
-    if (!input || !ns_node_is_element_named(input, "input"))
+    if (!input || !ns_node_is_tag(input, NS_TAG_INPUT))
         return NS_STEP_NOT_APPLICABLE;
     const char *type = ns_element_get_attr(input, "type");
     ns_form_input_kind kind = ns_form_input_kind_of_type(type);
@@ -399,7 +490,7 @@ ns_input_step_apply(const ns_node *input, int sign, double n, char *buf,
 gboolean
 ns_input_value_step_mismatch(const ns_node *input, const char *value)
 {
-    if (!input || !ns_node_is_element_named(input, "input")) return FALSE;
+    if (!input || !ns_node_is_tag(input, NS_TAG_INPUT)) return FALSE;
     const char *type = ns_element_get_attr(input, "type");
     ns_form_input_kind kind = ns_form_input_kind_of_type(type);
     if (kind == NS_FORM_INPUT_OTHER) return FALSE;
@@ -426,7 +517,7 @@ ns_input_value_step_mismatch(const ns_node *input, const char *value)
 static gboolean
 ns_input_type_is(const ns_node *node, const char *want)
 {
-    if (!ns_node_is_element_named(node, "input")) return FALSE;
+    if (!ns_node_is_tag(node, NS_TAG_INPUT)) return FALSE;
     const char *type = ns_element_get_attr(node, "type");
     return type && g_ascii_strcasecmp(type, want) == 0;
 }
@@ -541,8 +632,8 @@ gboolean
 ns_node_is_text_input(const ns_node *n)
 {
     if (!n || n->kind != NS_NODE_ELEMENT || !n->name) return FALSE;
-    if (strcmp(n->name, "textarea") == 0) return TRUE;
-    if (strcmp(n->name, "input") != 0) return FALSE;
+    if (ns_node_is_tag(n, NS_TAG_TEXTAREA)) return TRUE;
+    if (!ns_node_is_tag(n, NS_TAG_INPUT)) return FALSE;
     const char *type = ns_element_get_attr(n, "type");
     if (!type || !*type) return TRUE;
     return g_ascii_strcasecmp(type, "text")     == 0 ||
@@ -558,7 +649,7 @@ gboolean
 ns_node_is_contenteditable_host(const ns_node *n)
 {
     if (!n || n->kind != NS_NODE_ELEMENT || !n->name) return FALSE;
-    if (strcmp(n->name, "input") == 0 || strcmp(n->name, "textarea") == 0)
+    if (ns_node_is_tag(n, NS_TAG_INPUT) || ns_node_is_tag(n, NS_TAG_TEXTAREA))
         return FALSE;
     return ns_ce_attr_enables(ns_element_get_attr(n, "contenteditable"));
 }
@@ -582,6 +673,29 @@ ns_node_spellcheck_used(const ns_node *n)
     return TRUE;
 }
 
+void
+ns_node_arm_spellcheck(ns_node *n)
+{
+    for (ns_node *cur = n; cur; cur = cur->parent) {
+        if (ns_node_is_editable(cur) || ns_node_is_tag(cur, NS_TAG_INPUT) ||
+            ns_node_is_tag(cur, NS_TAG_TEXTAREA)) {
+            if (!ns_element_get_attr(cur, NS_SPELLCHECK_ARMED_ATTR))
+                ns_element_set_attr(cur, NS_SPELLCHECK_ARMED_ATTR, "");
+            return;
+        }
+    }
+}
+
+gboolean
+ns_node_spellcheck_armed(const ns_node *n)
+{
+    for (const ns_node *cur = n; cur; cur = cur->parent)
+        if (cur->kind == NS_NODE_ELEMENT &&
+            ns_element_get_attr(cur, NS_SPELLCHECK_ARMED_ATTR))
+            return TRUE;
+    return FALSE;
+}
+
 const ns_node *
 ns_node_spellcheck_host(const ns_node *n)
 {
@@ -594,7 +708,7 @@ ns_node_spellcheck_host(const ns_node *n)
 gboolean
 ns_input_value_is_dirty_mode(const ns_node *n)
 {
-    if (!n || !n->name || strcmp(n->name, "input") != 0) return FALSE;
+    if (!n || !n->name || !ns_node_is_tag(n, NS_TAG_INPUT)) return FALSE;
     const char *type = ns_element_get_attr(n, "type");
     if (!type) return TRUE;
     return !(g_ascii_strcasecmp(type, "checkbox") == 0 ||
@@ -611,7 +725,7 @@ const char *
 ns_input_used_value(const ns_node *n)
 {
     if (!n) return NULL;
-    if (n->name && strcmp(n->name, "textarea") == 0) {
+    if (ns_node_is_tag(n, NS_TAG_TEXTAREA)) {
         const char *dirty = ns_element_get_attr(n, "data-nd-vdirty");
         if (dirty) {
             const char *value = ns_element_get_attr(n, "data-nd-value");
@@ -633,7 +747,7 @@ char *
 ns_textarea_default_value_dup(const ns_node *n)
 {
     GString *value = g_string_new(NULL);
-    if (n && n->name && strcmp(n->name, "textarea") == 0) {
+    if (n && ns_node_is_tag(n, NS_TAG_TEXTAREA)) {
         for (const ns_node *c = n->first_child; c; c = c->next_sibling)
             if (c->kind == NS_NODE_TEXT && c->text)
                 g_string_append(value, c->text);
@@ -679,17 +793,74 @@ ns_input_is_checked(const ns_node *n)
     return ns_element_get_attr(n, "checked") != NULL;
 }
 
+#define NS_EDITABLE_MAX_DEPTH 64
+
+static gboolean
+editable_text_is_blank(const ns_node *text)
+{
+    for (const char *p = text->text; p && *p; p++)
+        if (!g_ascii_isspace(*p)) return FALSE;
+    return TRUE;
+}
+
+static gboolean
+editable_holds_children(const ns_node *n)
+{
+    return n->kind == NS_NODE_ELEMENT && n->name && !ns_html_is_void(n->name);
+}
+
+static ns_node *
+editable_last_text(const ns_node *n, int depth)
+{
+    if (depth >= NS_EDITABLE_MAX_DEPTH) return NULL;
+    for (ns_node *c = n->last_child; c; c = c->prev_sibling) {
+        if (c->kind == NS_NODE_TEXT && c->text && !editable_text_is_blank(c))
+            return c;
+        ns_node *inner = editable_holds_children(c)
+            ? editable_last_text(c, depth + 1) : NULL;
+        if (inner) return inner;
+    }
+    return NULL;
+}
+
+ns_node *
+ns_node_editable_text_node(const ns_node *host)
+{
+    if (!ns_node_is_contenteditable_host(host)) return NULL;
+    for (ns_node *c = host->first_child; c; c = c->next_sibling)
+        if (c->kind == NS_NODE_TEXT && c->text && !editable_text_is_blank(c))
+            return c;
+    ns_node *text = editable_last_text(host, 0);
+    if (text) return text;
+    const ns_node *container = ns_node_editable_text_container((ns_node *)host);
+    for (ns_node *c = container->last_child; c; c = c->prev_sibling)
+        if (c->kind == NS_NODE_TEXT && c->text) return c;
+    return NULL;
+}
+
+ns_node *
+ns_node_editable_text_container(ns_node *host)
+{
+    ns_node *at = host;
+    for (int depth = 0; depth < NS_EDITABLE_MAX_DEPTH; depth++) {
+        ns_node *inner = NULL;
+        for (ns_node *c = at->last_child; c && !inner; c = c->prev_sibling)
+            if (editable_holds_children(c)) inner = c;
+        if (!inner) break;
+        at = inner;
+    }
+    return at;
+}
+
 const char *
 ns_node_editable_value(const ns_node *n)
 {
     if (!n) return "";
-    if (n->name && strcmp(n->name, "textarea") == 0)
+    if (ns_node_is_tag(n, NS_TAG_TEXTAREA))
         return ns_input_used_value(n);
     if (ns_node_is_contenteditable_host(n)) {
-        for (const ns_node *c = n->first_child; c; c = c->next_sibling)
-            if (c->kind == NS_NODE_TEXT && c->text)
-                return c->text;
-        return "";
+        const ns_node *text = ns_node_editable_text_node(n);
+        return text ? text->text : "";
     }
     const char *v = ns_input_used_value(n);
     return v ? v : "";
@@ -699,26 +870,34 @@ void
 ns_node_set_editable_value(ns_node *n, const char *value)
 {
     if (!n) return;
-    if (n->name && strcmp(n->name, "textarea") == 0) {
+    if (ns_node_is_tag(n, NS_TAG_TEXTAREA)) {
         char *normalized = ns_textarea_normalized_value_dup(value);
         ns_element_set_attr(n, "data-nd-value", normalized);
         ns_element_set_attr(n, "data-nd-vdirty", "1");
         ns_element_set_attr(n, "data-nd-user-edited", "1");
         g_free(normalized);
     } else if (ns_node_is_contenteditable_host(n)) {
-        ns_node *doc = (ns_node *)ns_node_root(n);
-        for (ns_node *c = n->first_child; c; ) {
+        ns_node *text = ns_node_editable_text_node(n);
+        if (text) {
+            ns_node_replace_text_owned(text, g_strdup(value ? value : ""));
+            return;
+        }
+        ns_node *doc = n;
+        while (doc->parent) doc = doc->parent;
+        ns_node *container = ns_node_editable_text_container(n);
+        for (ns_node *c = container->first_child; c; ) {
             ns_node *next = c->next_sibling;
-            ns_node_remove(c);
-            if (doc && doc != c) {
+            if (ns_node_is_tag(c, NS_TAG_BR)) {
+                ns_node_remove(c);
                 ns_doc_id_index_subtree_removed(doc, c);
                 ns_doc_class_index_subtree_removed(doc, c);
                 ns_doc_tag_index_subtree_removed(doc, c);
+                ns_node_free(c);
             }
-            ns_node_free(c);
             c = next;
         }
-        ns_node_append_child(n, ns_node_new_text(g_strdup(value ? value : "")));
+        ns_node_append_child(container,
+                             ns_node_new_text(g_strdup(value ? value : "")));
     } else if (ns_input_value_is_dirty_mode(n)) {
         ns_element_set_attr(n, "data-nd-value", value ? value : "");
         ns_element_set_attr(n, "data-nd-user-edited", "1");
@@ -741,7 +920,7 @@ ns_node_is_numeric_input(const ns_node *control)
 {
     if (!control || control->kind != NS_NODE_ELEMENT || !control->name)
         return FALSE;
-    if (strcmp(control->name, "input") != 0) return FALSE;
+    if (!ns_node_is_tag(control, NS_TAG_INPUT)) return FALSE;
     const char *type = ns_element_get_attr(control, "type");
     return type && g_ascii_strcasecmp(type, "number") == 0;
 }
@@ -760,7 +939,6 @@ ns_numeric_filter_insert(const char *insert, gsize len, gsize *out_len)
     return g_string_free(s, FALSE);
 }
 
-
 static ns_node *
 ns_node_new(ns_node_kind kind)
 {
@@ -775,11 +953,44 @@ ns_node_new_document(void)
     return ns_node_new(NS_NODE_DOCUMENT);
 }
 
+const char *
+ns_element_namespace_uri(const ns_node *n)
+{
+    if (!n || n->kind != NS_NODE_ELEMENT) return NULL;
+    if (n->flags & NS_NODE_SVG_NS) return NS_SVG_NAMESPACE;
+    if (n->flags & NS_NODE_MATHML_NS) return NS_MATHML_NAMESPACE;
+    if (n->flags & NS_NODE_FOREIGN_NS)
+        return ns_element_get_attr(n, "data-nd-ns-uri");
+    return NULL;
+}
+
+ns_tag
+ns_tag_lookup(const char *name)
+{
+    if (!name || !*name) return NS_TAG_UNKNOWN;
+    gsize lo = 0, hi = G_N_ELEMENTS(ns_tag_sorted);
+    while (lo < hi) {
+        gsize mid = (lo + hi) / 2;
+        int cmp = strcmp(ns_tag_names[ns_tag_sorted[mid]], name);
+        if (cmp == 0) return (ns_tag)ns_tag_sorted[mid];
+        if (cmp < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    return NS_TAG_UNKNOWN;
+}
+
+const char *
+ns_tag_name(ns_tag tag)
+{
+    return tag > NS_TAG_UNKNOWN && tag < NS_TAG_COUNT ? ns_tag_names[tag] : NULL;
+}
+
 ns_node *
 ns_node_new_element(char *name)
 {
     ns_node *n = ns_node_new(NS_NODE_ELEMENT);
     n->name = name;
+    n->tag = (guint16)ns_tag_lookup(name);
     n->flags |= NS_NODE_OWN_NAME;
     return n;
 }
@@ -820,9 +1031,17 @@ void
 ns_node_set_name_borrow(ns_node *n, const char *name)
 {
     if (!n) return;
+    ns_node_set_name_borrow_tag(n, name, ns_tag_lookup(name));
+}
+
+void
+ns_node_set_name_borrow_tag(ns_node *n, const char *name, ns_tag tag)
+{
+    if (!n) return;
     if (n->flags & NS_NODE_OWN_NAME)
         g_free(n->name);
     n->name = (char *)name;
+    n->tag = n->kind == NS_NODE_ELEMENT ? (guint16)tag : 0;
     n->flags &= ~NS_NODE_OWN_NAME;
 }
 
@@ -836,13 +1055,50 @@ ns_node_set_name_owned(ns_node *n, char *name)
     if (n->flags & NS_NODE_OWN_NAME)
         g_free(n->name);
     n->name = name;
+    n->tag = n->kind == NS_NODE_ELEMENT ? (guint16)ns_tag_lookup(name) : 0;
     n->flags |= NS_NODE_OWN_NAME;
+}
+
+static guint64
+node_text_hash_compute(const char *s, gsize n)
+{
+    guint64 h = 1469598103934665603ULL;
+    gsize i = 0;
+    for (; i + 8 <= n; i += 8) {
+        guint64 w;
+        memcpy(&w, s + i, 8);
+        h = (h ^ w) * 1099511628211ULL;
+        h ^= h >> 29;
+    }
+    for (; i < n; i++)
+        h = (h ^ (guchar)s[i]) * 1099511628211ULL;
+    return h ^ n;
+}
+
+static void
+node_text_hash_forget(ns_node *n)
+{
+    if (n->kind != NS_NODE_ELEMENT) n->text_hash = 0;
+}
+
+guint64
+ns_node_text_hash(ns_node *n)
+{
+    if (!n || !n->text) return 0;
+    if (n->kind == NS_NODE_ELEMENT)
+        return node_text_hash_compute(n->text, n->text_len);
+    if (!n->text_hash) {
+        guint64 h = node_text_hash_compute(n->text, n->text_len);
+        n->text_hash = h ? h : 1;
+    }
+    return n->text_hash;
 }
 
 void
 ns_node_set_text_borrow(ns_node *n, const char *text)
 {
     if (!n) return;
+    node_text_hash_forget(n);
     if (n->flags & NS_NODE_OWN_TEXT)
         g_free(n->text);
     n->text = (char *)text;
@@ -857,6 +1113,7 @@ ns_node_replace_text_len_owned(ns_node *n, char *text, guint32 len)
         g_free(text);
         return;
     }
+    node_text_hash_forget(n);
     if (n->flags & NS_NODE_OWN_TEXT)
         g_free(n->text);
     n->text = text;
@@ -904,8 +1161,8 @@ ns_node_own_strings_deep(ns_node *n)
         ns_node *cur = g_ptr_array_index(stack, stack->len - 1);
         g_ptr_array_set_size(stack, stack->len - 1);
         ns_node_own_strings_one(cur);
-        if (cur->tpl_content)
-            g_ptr_array_add(stack, cur->tpl_content);
+        if (ns_node_tpl_content(cur))
+            g_ptr_array_add(stack, ns_node_tpl_content(cur));
         for (ns_node *c = cur->first_child; c; c = c->next_sibling)
             g_ptr_array_add(stack, c);
     }
@@ -913,21 +1170,58 @@ ns_node_own_strings_deep(ns_node *n)
 }
 
 void
-ns_element_append_attr_borrow(ns_node *el, const char *name, const char *value)
+ns_node_take_strings(ns_node *root)
 {
-    if (!el || el->kind != NS_NODE_ELEMENT || !name) return;
+    if (!root) return;
+    ns_node_own_strings_deep(root);
+    if (!root->extra) return;
+    if (root->extra->backing && root->extra->backing_free)
+        root->extra->backing_free(root->extra->backing);
+    root->extra->backing = NULL;
+    root->extra->backing_free = NULL;
+}
+
+static guint32
+ns_attr_presence_bit(const char *name)
+{
+    if (!name) return 0;
+    if ((name[0] | 0x20) == 'i' && (name[1] | 0x20) == 'd' && name[2] == '\0')
+        return NS_NODE_ATTR_MAYBE_ID;
+    if ((name[0] | 0x20) == 'd' && g_ascii_strcasecmp(name, NS_SHADOW_ATTR) == 0)
+        return NS_NODE_ATTR_MAYBE_SHADOW;
+    return 0;
+}
+
+static void
+ns_attr_presence_removed(ns_node *el, const char *name)
+{
+    guint32 bit = ns_attr_presence_bit(name);
+    if (!bit) return;
+    el->flags &= ~bit;
+    for (const ns_attr *a = el->attrs; a; a = a->next)
+        el->flags |= ns_attr_presence_bit(a->name) & bit;
+}
+
+ns_attr *
+ns_element_append_attr_borrow(ns_node *el, ns_attr *tail_hint,
+                              const char *name, const char *value)
+{
+    if (!el || el->kind != NS_NODE_ELEMENT || !name) return NULL;
     if (el->class_set) ns_class_set_clear(el);
     el->attr_bloom = 0;
     el->attr_gen++;
+    ns_dom_attr_changed(name);
     ns_attr *a = g_new0(ns_attr, 1);
     a->name  = (char *)name;
     a->value = (char *)(value ? value : "");
     a->value_len = value ? (guint)strlen(value) : 0;
     a->flags = ns_str_is_ascii_lower(name) ? NS_ATTR_NAME_LOWER : 0;
-    ns_attr *tail = NULL;
-    for (ns_attr *cur = el->attrs; cur; cur = cur->next) tail = cur;
+    ns_attr *tail = tail_hint ? tail_hint : el->attrs;
+    while (tail && tail->next) tail = tail->next;
     if (tail) tail->next = a;
     else      el->attrs = a;
+    el->flags |= ns_attr_presence_bit(a->name);
+    return a;
 }
 
 void
@@ -937,10 +1231,11 @@ ns_node_attach_backing(ns_node *root, void *backing, void (*destroy)(void *))
         if (backing && destroy) destroy(backing);
         return;
     }
-    if (root->backing && root->backing_free)
-        root->backing_free(root->backing);
-    root->backing = backing;
-    root->backing_free = destroy;
+    ns_node_extra *extra = ns_node_extra_get(root);
+    if (extra->backing && extra->backing_free)
+        extra->backing_free(extra->backing);
+    extra->backing = backing;
+    extra->backing_free = destroy;
 }
 
 static void
@@ -1027,6 +1322,8 @@ ns_node_has_class(const ns_node *el, const char *name, gsize len)
     return FALSE;
 }
 
+static ns_node_invalidator g_js_invalidator;
+
 void
 ns_node_free(ns_node *node)
 {
@@ -1038,9 +1335,9 @@ ns_node_free(ns_node *node)
 
     while (stack->len > 0) {
         ns_node *cur = g_ptr_array_index(stack, stack->len - 1);
-        if (cur->tpl_content) {
-            ns_node *tc = cur->tpl_content;
-            cur->tpl_content = NULL;
+        if (ns_node_tpl_content(cur)) {
+            ns_node *tc = cur->extra->tpl_content;
+            cur->extra->tpl_content = NULL;
             g_ptr_array_add(stack, tc);
             continue;
         }
@@ -1057,29 +1354,70 @@ ns_node_free(ns_node *node)
             continue;
         }
         g_ptr_array_set_size(stack, stack->len - 1);
-        if (cur->js_invalidate)
-            cur->js_invalidate(cur);
+        if ((cur->flags & NS_NODE_JS_ARMED) && g_js_invalidator)
+            g_js_invalidator(cur);
+        ns_css_forget_node(cur);
+        ns_smil_forget_node(cur);
+        if (cur->kind == NS_NODE_ELEMENT) {
+            ns_video_forget_node(cur);
+            ns_webgl_forget_node(cur);
+#ifdef ND_HAVE_WEBGPU
+            ns_webgpu_forget_node(cur);
+#endif
+        }
         if (cur->flags & NS_NODE_OWN_NAME) g_free(cur->name);
         if (cur->flags & NS_NODE_OWN_TEXT) g_free(cur->text);
         ns_class_set_clear(cur);
         ns_attr_free(cur->attrs);
-        if (cur->backing && cur->backing_free)
-            cur->backing_free(cur->backing);
-        if (cur->id_index) {
-            g_hash_table_destroy(cur->id_index);
-            cur->id_index = NULL;
-        }
-        if (cur->class_index) {
-            g_hash_table_destroy(cur->class_index);
-            cur->class_index = NULL;
-        }
-        if (cur->tag_index) {
-            g_hash_table_destroy(cur->tag_index);
-            cur->tag_index = NULL;
+        ns_node_extra *extra = g_steal_pointer(&cur->extra);
+        if (extra) {
+            if (extra->backing && extra->backing_free)
+                extra->backing_free(extra->backing);
+            if (extra->id_index) {
+                g_hash_table_destroy(extra->id_index);
+                ns_id_index_state_forget(cur);
+            }
+            if (extra->class_index) g_hash_table_destroy(extra->class_index);
+            if (extra->tag_index) g_hash_table_destroy(extra->tag_index);
+            g_free(extra);
         }
         g_free(cur);
     }
     g_ptr_array_free(stack, TRUE);
+}
+
+ns_node_extra *
+ns_node_extra_get(ns_node *n)
+{
+    if (!n->extra) n->extra = g_new0(ns_node_extra, 1);
+    return n->extra;
+}
+
+void
+ns_node_set_tpl_content(ns_node *n, ns_node *content)
+{
+    if (content || n->extra) ns_node_extra_get(n)->tpl_content = content;
+}
+
+void
+ns_node_set_source_position(ns_node *n, int line, int col)
+{
+    ns_node_extra *extra = ns_node_extra_get(n);
+    extra->src_line = line;
+    extra->src_col = col;
+}
+
+void
+ns_node_arm_invalidator(ns_node *n, ns_node_invalidator invalidate)
+{
+    g_js_invalidator = invalidate;
+    n->flags |= NS_NODE_JS_ARMED;
+}
+
+void
+ns_node_disarm_invalidator(ns_node *n)
+{
+    n->flags &= ~NS_NODE_JS_ARMED;
 }
 
 static void
@@ -1088,6 +1426,7 @@ ns_node_detach(ns_node *child)
     ns_node *p = child->parent;
     if (!p)
         return;
+    g_dom_tree_serial++;
     if (child->prev_sibling)
         child->prev_sibling->next_sibling = child->next_sibling;
     else
@@ -1108,6 +1447,7 @@ ns_node_append_child(ns_node *parent, ns_node *child)
     g_return_if_fail(child != NULL);
 
     ns_node_detach(child);
+    g_dom_tree_serial++;
     child->parent = parent;
     child->prev_sibling = parent->last_child;
     if (parent->last_child)
@@ -1121,6 +1461,32 @@ void
 ns_node_remove(ns_node *child)
 {
     ns_node_detach(child);
+}
+
+ns_node *
+ns_node_next_in_subtree(const ns_node *node, const ns_node *root,
+                        gboolean descend)
+{
+    if (descend && node->first_child)
+        return node->first_child;
+    for (const ns_node *n = node; n && n != root; n = n->parent)
+        if (n->next_sibling)
+            return n->next_sibling;
+    return NULL;
+}
+
+gboolean
+ns_node_is_pdf_embed(const ns_node *n)
+{
+    if (!n || n->kind != NS_NODE_ELEMENT || !n->name ||
+        !ns_node_is_tag(n, NS_TAG_EMBED))
+        return FALSE;
+    const char *type = ns_element_get_attr(n, "type");
+    if (type && *type)
+        return g_ascii_strncasecmp(type, "application/pdf", 15) == 0;
+    const char *src = ns_element_get_attr(n, "src");
+    gsize path = src ? strcspn(src, "?#") : 0;
+    return path >= 4 && g_ascii_strncasecmp(src + path - 4, ".pdf", 4) == 0;
 }
 
 gboolean
@@ -1160,6 +1526,37 @@ ns_attr_matches_ns(const ns_attr *attr, const char *namespace_uri,
            strcmp(ns_attr_local_name(attr), local_name) == 0;
 }
 
+static gboolean
+ns_attr_names_exact(const ns_node *el)
+{
+    return (el->flags & (NS_NODE_SVG_NS | NS_NODE_KEEP_CASE |
+                         NS_NODE_XML_DOC)) != 0;
+}
+
+static gboolean
+ns_attr_name_is(const ns_node *el, const char *stored, const char *name)
+{
+    if (ns_attr_names_exact(el)) return strcmp(stored, name) == 0;
+    return g_ascii_strcasecmp(stored, name) == 0;
+}
+
+static gboolean
+ns_node_is_document_root(const ns_node *n)
+{
+    return n->kind == NS_NODE_DOCUMENT && !(n->flags & NS_NODE_FRAGMENT);
+}
+
+gboolean
+ns_node_in_html_document(const ns_node *n)
+{
+    if (!(n->flags & (NS_NODE_XML_DOC | NS_NODE_KEEP_CASE))) return TRUE;
+    const ns_node *p = n->parent;
+    for (int depth = 0; p && !ns_node_is_document_root(p) &&
+                        depth < NS_DOM_MAX_DEPTH; depth++)
+        p = p->parent;
+    return p && ns_node_is_document_root(p) && !(p->flags & NS_NODE_XML_DOC);
+}
+
 char *
 ns_value_dup_len(const char *value, gsize len)
 {
@@ -1182,10 +1579,11 @@ ns_element_set_attr_len(ns_node *el, const char *name,
         ns_class_set_clear(el);
     el->attr_bloom = 0;
     el->attr_gen++;
+    ns_dom_attr_changed(name);
 
     ns_attr *tail = NULL;
     for (ns_attr *a = el->attrs; a; a = a->next) {
-        if (g_ascii_strcasecmp(a->name, name) == 0) {
+        if (ns_attr_name_is(el, a->name, name)) {
             if (a->flags & NS_ATTR_OWN_VALUE) g_free(a->value);
             a->value = ns_value_dup_len(value, vlen);
             a->value_len = (guint)vlen;
@@ -1203,6 +1601,7 @@ ns_element_set_attr_len(ns_node *el, const char *name,
     a->next = NULL;
     if (tail) tail->next = a;
     else      el->attrs = a;
+    el->flags |= ns_attr_presence_bit(a->name);
 }
 
 void
@@ -1224,10 +1623,13 @@ ns_element_set_attr_ns(ns_node *el, const char *namespace_uri,
     const char *pfx = prefix && *prefix ? prefix : NULL;
     const char *qualified = name && *name ? name : local_name;
 
-    if (el->class_set && !ns && g_ascii_strcasecmp(local_name, "class") == 0)
+    if (el->class_set && (g_ascii_strcasecmp(local_name, "class") == 0 ||
+                          g_ascii_strcasecmp(qualified, "class") == 0))
         ns_class_set_clear(el);
     el->attr_bloom = 0;
     el->attr_gen++;
+    ns_dom_attr_changed(local_name);
+    ns_dom_attr_changed(qualified);
 
     gsize vlen = value ? strlen(value) : 0;
     ns_attr *tail = NULL;
@@ -1253,6 +1655,7 @@ ns_element_set_attr_ns(ns_node *el, const char *namespace_uri,
                (ns_str_is_ascii_lower(qualified) ? NS_ATTR_NAME_LOWER : 0);
     if (tail) tail->next = a;
     else      el->attrs = a;
+    el->flags |= ns_attr_presence_bit(a->name);
 }
 
 void
@@ -1263,11 +1666,13 @@ ns_element_remove_attr(ns_node *el, const char *name)
         ns_class_set_clear(el);
     el->attr_bloom = 0;
     el->attr_gen++;
+    ns_dom_attr_changed(name);
     ns_attr **link = &el->attrs;
     while (*link) {
-        if (g_ascii_strcasecmp((*link)->name, name) == 0) {
+        if (ns_attr_name_is(el, (*link)->name, name)) {
             ns_attr *dead = *link;
             *link = dead->next;
+            ns_attr_presence_removed(el, dead->name);
             ns_attr_free_one(dead);
             return;
         }
@@ -1281,15 +1686,17 @@ ns_element_remove_attr_ns(ns_node *el, const char *namespace_uri,
 {
     if (!el || el->kind != NS_NODE_ELEMENT || !local_name) return;
     const char *ns = ns_attr_normalize_namespace(namespace_uri);
-    if (el->class_set && !ns && g_ascii_strcasecmp(local_name, "class") == 0)
+    if (el->class_set && g_ascii_strcasecmp(local_name, "class") == 0)
         ns_class_set_clear(el);
     el->attr_bloom = 0;
     el->attr_gen++;
+    ns_dom_attr_changed(local_name);
     ns_attr **link = &el->attrs;
     while (*link) {
         if (ns_attr_matches_ns(*link, ns, local_name)) {
             ns_attr *dead = *link;
             *link = dead->next;
+            ns_attr_presence_removed(el, dead->name);
             ns_attr_free_one(dead);
             return;
         }
@@ -1308,8 +1715,10 @@ ns_node_clone_depth(const ns_node *src, gboolean deep, int depth)
     case NS_NODE_ELEMENT:
         out = ns_node_new_element(src->name ? g_strdup(src->name) : g_strdup(""));
         out->flags |= src->flags & (NS_NODE_SVG_NS | NS_NODE_FOREIGN_NS |
+                                    NS_NODE_MATHML_NS |
                                     NS_NODE_KEEP_CASE |
-                                    NS_NODE_INPUT_INDETERMINATE);
+                                    NS_NODE_INPUT_INDETERMINATE |
+                                    NS_NODE_STYLE_ATTR_TRUSTED);
         for (const ns_attr *a = src->attrs; a; a = a->next)
             ns_element_set_attr_ns(out, a->namespace_uri, a->prefix,
                                    ns_attr_local_name(a), a->name,
@@ -1353,8 +1762,8 @@ ns_node_clone_depth(const ns_node *src, gboolean deep, int depth)
             ns_node *cc = ns_node_clone_depth(c, TRUE, depth + 1);
             if (cc) ns_node_append_child(out, cc);
         }
-        if (src->tpl_content)
-            out->tpl_content = ns_node_clone_depth(src->tpl_content, TRUE,
+        if (ns_node_tpl_content(src))
+            ns_node_extra_get(out)->tpl_content = ns_node_clone_depth(src->extra->tpl_content, TRUE,
                                                    depth + 1);
     }
     return out;
@@ -1370,13 +1779,13 @@ ns_node *
 ns_template_content_get(ns_node *tpl)
 {
     if (!tpl) return NULL;
-    if (!tpl->tpl_content) {
+    if (!ns_node_tpl_content(tpl)) {
         ns_node *frag = ns_node_new_document();
         if (!frag) return NULL;
         frag->flags |= NS_NODE_FRAGMENT | NS_NODE_TEMPLATE_CONTENT;
-        tpl->tpl_content = frag;
+        ns_node_extra_get(tpl)->tpl_content = frag;
     }
-    return tpl->tpl_content;
+    return tpl->extra->tpl_content;
 }
 
 guint64
@@ -1406,7 +1815,8 @@ ns_element_find_attr(const ns_node *el, const char *name)
 {
     if (!el || el->kind != NS_NODE_ELEMENT || !name)
         return NULL;
-    if (el->flags & NS_NODE_SVG_NS) {
+
+    if (ns_attr_names_exact(el)) {
         for (const ns_attr *a = el->attrs; a; a = a->next)
             if (a->name && strcmp(a->name, name) == 0)
                 return a;
@@ -1430,6 +1840,23 @@ ns_element_find_attr(const ns_node *el, const char *name)
             return a;
     }
     return NULL;
+}
+
+gboolean
+ns_element_has_shadow_marker(const ns_node *el)
+{
+    return el && el->kind == NS_NODE_ELEMENT &&
+           (el->flags & NS_NODE_ATTR_MAYBE_SHADOW) &&
+           ns_element_find_attr(el, NS_SHADOW_ATTR) != NULL;
+}
+
+const char *
+ns_element_id_attr(const ns_node *el)
+{
+    if (!el || el->kind != NS_NODE_ELEMENT ||
+        !(el->flags & NS_NODE_ATTR_MAYBE_ID))
+        return NULL;
+    return ns_element_get_attr(el, "id");
 }
 
 const char *
@@ -1471,7 +1898,7 @@ ns_node_is_element_named(const ns_node *n, const char *tag)
 gboolean
 ns_input_is_one_line_text(const ns_node *n)
 {
-    if (!ns_node_is_element_named(n, "input")) return FALSE;
+    if (!ns_node_is_tag(n, NS_TAG_INPUT)) return FALSE;
     const char *type = ns_element_get_attr(n, "type");
     if (!type) return TRUE;
     static const char *const other_states[] = {
@@ -1493,13 +1920,21 @@ ns_node_root(const ns_node *n)
     return n;
 }
 
+const ns_node *
+ns_node_document_or_root(const ns_node *n)
+{
+    int depth = 0;
+    for (const ns_node *p = n; p && depth++ < NS_DOM_MAX_DEPTH; p = p->parent)
+        if (p->kind == NS_NODE_DOCUMENT) return p;
+    return ns_node_root(n);
+}
+
 static gboolean
 ns_dom_tree_scope_boundary(const ns_node *n)
 {
     return n &&
         ((n->kind == NS_NODE_DOCUMENT && n->parent) ||
-         (n->kind == NS_NODE_ELEMENT &&
-          ns_element_get_attr(n, NS_SHADOW_ATTR) != NULL));
+         ns_element_has_shadow_marker(n));
 }
 
 static ns_node *
@@ -1519,7 +1954,7 @@ ns_node_find_first_element_depth(const ns_node *root, const char *tag, int depth
 ns_node *
 ns_node_find_first_element(const ns_node *root, const char *tag)
 {
-    if (root && tag && *tag && root->tag_index) {
+    if (root && tag && *tag && ns_node_tag_index(root)) {
         GPtrArray *list = ns_doc_tag_index_lookup(root, tag);
         if (list && list->len > 0) return g_ptr_array_index(list, 0);
         return NULL;
@@ -1534,10 +1969,10 @@ ns_node_find_by_id_depth(const ns_node *root, const char *id, int depth)
 {
     if (!root || !id || depth >= NS_DOM_MAX_DEPTH) return NULL;
     if (root->kind == NS_NODE_ELEMENT) {
-        const char *eid = ns_element_get_attr(root, "id");
+        const char *eid = ns_element_id_attr(root);
         if (eid && strcmp(eid, id) == 0) return (ns_node *)root;
     }
-    if (ns_node_is_element_named(root, "template")) return NULL;
+    if (ns_node_is_html_tag(root, NS_TAG_TEMPLATE)) return NULL;
     for (const ns_node *c = root->first_child; c; c = c->next_sibling) {
         if (ns_dom_tree_scope_boundary(c)) continue;
         ns_node *m = ns_node_find_by_id_depth(c, id, depth + 1);
@@ -1546,94 +1981,86 @@ ns_node_find_by_id_depth(const ns_node *root, const char *id, int depth)
     return NULL;
 }
 
+typedef void (*ns_doc_index_visit)(ns_node *doc, ns_node *n);
+
 static void
-ns_doc_id_index_register_subtree(ns_node *doc, ns_node *n, int depth)
+ns_doc_index_walk(ns_node *doc, ns_node *root, gboolean scoped,
+                  ns_doc_index_visit visit)
 {
-    if (!n || depth >= NS_DOM_MAX_DEPTH) return;
-    if (n != doc && ns_dom_tree_scope_boundary(n)) return;
-    if (n->kind == NS_NODE_ELEMENT) {
-        const char *eid = ns_element_get_attr(n, "id");
-        if (eid && *eid && !g_hash_table_contains(doc->id_index, eid))
-            g_hash_table_insert(doc->id_index, g_strdup(eid), n);
+    ns_node *n = root;
+    while (n) {
+        gboolean descend = TRUE;
+        if (scoped && n != doc && ns_dom_tree_scope_boundary(n)) {
+            descend = FALSE;
+        } else {
+            visit(doc, n);
+            if (scoped && ns_node_is_html_tag(n, NS_TAG_TEMPLATE))
+                descend = FALSE;
+        }
+        n = ns_node_next_in_subtree(n, root, descend);
     }
-    if (ns_node_is_element_named(n, "template")) return;
-    for (ns_node *c = n->first_child; c; c = c->next_sibling)
-        ns_doc_id_index_register_subtree(doc, c, depth + 1);
+}
+
+static void
+ns_doc_id_index_add_node(ns_node *doc, ns_node *n)
+{
+    if (n->kind != NS_NODE_ELEMENT) return;
+    const char *eid = ns_element_id_attr(n);
+    if (eid && *eid && !g_hash_table_contains(ns_node_id_index(doc), eid))
+        g_hash_table_insert(ns_node_id_index(doc), g_strdup(eid), n);
+}
+
+static void
+ns_doc_id_index_remove_node(ns_node *doc, ns_node *n)
+{
+    if (n->kind != NS_NODE_ELEMENT) return;
+    const char *eid = ns_element_id_attr(n);
+    if (eid && *eid && g_hash_table_lookup(ns_node_id_index(doc), eid) == n)
+        g_hash_table_remove(ns_node_id_index(doc), eid);
 }
 
 void
 ns_doc_id_index_build(ns_node *doc)
 {
     if (!doc) return;
-    if (doc->id_index) {
-        g_hash_table_remove_all(doc->id_index);
+    if (ns_node_id_index(doc)) {
+        g_hash_table_remove_all(ns_node_id_index(doc));
     } else {
-        doc->id_index = g_hash_table_new_full(g_str_hash, g_str_equal,
+        ns_node_extra_get(doc)->id_index = g_hash_table_new_full(g_str_hash, g_str_equal,
                                               g_free, NULL);
     }
-    ns_doc_id_index_register_subtree(doc, doc, 0);
+    ns_doc_index_walk(doc, doc, TRUE, ns_doc_id_index_add_node);
+    ns_id_index_note_complete(doc);
 }
 
 void
 ns_doc_id_index_register(ns_node *doc, const char *id, ns_node *node)
 {
-    if (!doc || !doc->id_index || !id || !*id || !node) return;
-    if (g_hash_table_contains(doc->id_index, id)) return;
-    g_hash_table_insert(doc->id_index, g_strdup(id), node);
+    if (!doc || !ns_node_id_index(doc) || !id || !*id || !node) return;
+    if (g_hash_table_contains(ns_node_id_index(doc), id)) return;
+    g_hash_table_insert(ns_node_id_index(doc), g_strdup(id), node);
 }
 
 void
 ns_doc_id_index_unregister(ns_node *doc, const char *id, const ns_node *node)
 {
-    if (!doc || !doc->id_index || !id || !*id) return;
-    gpointer cur = g_hash_table_lookup(doc->id_index, id);
-    if (cur == node) g_hash_table_remove(doc->id_index, id);
-}
-
-static void
-ns_doc_id_index_add_subtree(ns_node *doc, ns_node *n, int depth)
-{
-    if (!n || depth >= NS_DOM_MAX_DEPTH) return;
-    if (n != doc && ns_dom_tree_scope_boundary(n)) return;
-    if (n->kind == NS_NODE_ELEMENT) {
-        const char *eid = ns_element_get_attr(n, "id");
-        if (eid && *eid && !g_hash_table_contains(doc->id_index, eid))
-            g_hash_table_insert(doc->id_index, g_strdup(eid), n);
-    }
-    if (ns_node_is_element_named(n, "template")) return;
-    for (ns_node *c = n->first_child; c; c = c->next_sibling)
-        ns_doc_id_index_add_subtree(doc, c, depth + 1);
-}
-
-static void
-ns_doc_id_index_remove_subtree(ns_node *doc, ns_node *n, int depth)
-{
-    if (!n || depth >= NS_DOM_MAX_DEPTH) return;
-    if (n != doc && ns_dom_tree_scope_boundary(n)) return;
-    if (n->kind == NS_NODE_ELEMENT) {
-        const char *eid = ns_element_get_attr(n, "id");
-        if (eid && *eid) {
-            gpointer cur = g_hash_table_lookup(doc->id_index, eid);
-            if (cur == n) g_hash_table_remove(doc->id_index, eid);
-        }
-    }
-    if (ns_node_is_element_named(n, "template")) return;
-    for (ns_node *c = n->first_child; c; c = c->next_sibling)
-        ns_doc_id_index_remove_subtree(doc, c, depth + 1);
+    if (!doc || !ns_node_id_index(doc) || !id || !*id) return;
+    gpointer cur = g_hash_table_lookup(ns_node_id_index(doc), id);
+    if (cur == node) g_hash_table_remove(ns_node_id_index(doc), id);
 }
 
 void
 ns_doc_id_index_subtree_added(ns_node *doc, ns_node *root)
 {
-    if (!doc || !doc->id_index || !root) return;
-    ns_doc_id_index_add_subtree(doc, root, 0);
+    if (!doc || !ns_node_id_index(doc) || !root) return;
+    ns_doc_index_walk(doc, root, TRUE, ns_doc_id_index_add_node);
 }
 
 void
 ns_doc_id_index_subtree_removed(ns_node *doc, ns_node *root)
 {
-    if (!doc || !doc->id_index || !root) return;
-    ns_doc_id_index_remove_subtree(doc, root, 0);
+    if (!doc || !ns_node_id_index(doc) || !root) return;
+    ns_doc_index_walk(doc, root, FALSE, ns_doc_id_index_remove_node);
 }
 
 #define NS_DOC_INDEX_SCAN_MAX 64
@@ -1661,7 +2088,7 @@ ns_doc_index_bucket_free(gpointer p)
     g_free(b);
 }
 
-static int
+int
 ns_node_document_order_cmp(const ns_node *a, const ns_node *b)
 {
     if (a == b) return 0;
@@ -1893,94 +2320,82 @@ ns_class_is_ws(char c)
 void
 ns_doc_class_index_register(ns_node *doc, const char *class_attr, ns_node *node)
 {
-    if (!doc || !doc->class_index || !class_attr || !node) return;
+    if (!doc || !ns_node_class_index(doc) || !class_attr || !node) return;
     const char *p = class_attr;
     while (*p) {
         while (*p && ns_class_is_ws(*p)) p++;
         if (!*p) break;
         const char *tok = p;
         while (*p && !ns_class_is_ws(*p)) p++;
-        ns_doc_class_index_add_token(doc->class_index, tok, (gsize)(p - tok), node);
+        ns_doc_class_index_add_token(ns_node_class_index(doc), tok, (gsize)(p - tok), node);
     }
 }
 
 void
 ns_doc_class_index_unregister(ns_node *doc, const char *class_attr, ns_node *node)
 {
-    if (!doc || !doc->class_index || !class_attr || !node) return;
+    if (!doc || !ns_node_class_index(doc) || !class_attr || !node) return;
     const char *p = class_attr;
     while (*p) {
         while (*p && ns_class_is_ws(*p)) p++;
         if (!*p) break;
         const char *tok = p;
         while (*p && !ns_class_is_ws(*p)) p++;
-        ns_doc_class_index_remove_token(doc->class_index, tok, (gsize)(p - tok), node);
+        ns_doc_class_index_remove_token(ns_node_class_index(doc), tok, (gsize)(p - tok), node);
     }
 }
 
 static void
-ns_doc_class_index_add_subtree(ns_node *doc, ns_node *n, int depth)
+ns_doc_class_index_add_node(ns_node *doc, ns_node *n)
 {
-    if (!n || depth >= NS_DOM_MAX_DEPTH) return;
-    if (n != doc && ns_dom_tree_scope_boundary(n)) return;
-    if (n->kind == NS_NODE_ELEMENT) {
-        const char *cls = ns_element_get_attr(n, "class");
-        if (cls && *cls) ns_doc_class_index_register(doc, cls, n);
-    }
-    if (ns_node_is_element_named(n, "template")) return;
-    for (ns_node *c = n->first_child; c; c = c->next_sibling)
-        ns_doc_class_index_add_subtree(doc, c, depth + 1);
+    if (n->kind != NS_NODE_ELEMENT) return;
+    const char *cls = ns_element_get_attr(n, "class");
+    if (cls && *cls) ns_doc_class_index_register(doc, cls, n);
 }
 
 static void
-ns_doc_class_index_remove_subtree(ns_node *doc, ns_node *n, int depth)
+ns_doc_class_index_remove_node(ns_node *doc, ns_node *n)
 {
-    if (!n || depth >= NS_DOM_MAX_DEPTH) return;
-    if (n != doc && ns_dom_tree_scope_boundary(n)) return;
-    if (n->kind == NS_NODE_ELEMENT) {
-        const char *cls = ns_element_get_attr(n, "class");
-        if (cls && *cls) ns_doc_class_index_unregister(doc, cls, n);
-    }
-    if (ns_node_is_element_named(n, "template")) return;
-    for (ns_node *c = n->first_child; c; c = c->next_sibling)
-        ns_doc_class_index_remove_subtree(doc, c, depth + 1);
+    if (n->kind != NS_NODE_ELEMENT) return;
+    const char *cls = ns_element_get_attr(n, "class");
+    if (cls && *cls) ns_doc_class_index_unregister(doc, cls, n);
 }
 
 void
 ns_doc_class_index_build(ns_node *doc)
 {
     if (!doc) return;
-    if (doc->class_index) {
-        g_hash_table_remove_all(doc->class_index);
+    if (ns_node_class_index(doc)) {
+        g_hash_table_remove_all(ns_node_class_index(doc));
     } else {
-        doc->class_index = g_hash_table_new_full(g_str_hash, g_str_equal,
+        ns_node_extra_get(doc)->class_index = g_hash_table_new_full(g_str_hash, g_str_equal,
                                                  g_free, ns_doc_index_bucket_free);
     }
     g_doc_index_building = TRUE;
-    ns_doc_class_index_add_subtree(doc, doc, 0);
+    ns_doc_index_walk(doc, doc, TRUE, ns_doc_class_index_add_node);
     g_doc_index_building = FALSE;
 }
 
 void
 ns_doc_class_index_subtree_added(ns_node *doc, ns_node *root)
 {
-    if (!doc || !doc->class_index || !root) return;
-    ns_doc_class_index_add_subtree(doc, root, 0);
+    if (!doc || !ns_node_class_index(doc) || !root) return;
+    ns_doc_index_walk(doc, root, TRUE, ns_doc_class_index_add_node);
 }
 
 void
 ns_doc_class_index_subtree_removed(ns_node *doc, ns_node *root)
 {
-    if (!doc || !doc->class_index || !root) return;
-    ns_doc_class_index_remove_subtree(doc, root, 0);
+    if (!doc || !ns_node_class_index(doc) || !root) return;
+    ns_doc_index_walk(doc, root, FALSE, ns_doc_class_index_remove_node);
 }
 
 GPtrArray *
 ns_doc_class_index_lookup(const ns_node *doc, const char *cls)
 {
-    if (!doc || !doc->class_index || !cls || !*cls) return NULL;
+    if (!doc || !ns_node_class_index(doc) || !cls || !*cls) return NULL;
     return ns_doc_index_bucket_nodes(doc,
-                                     g_hash_table_lookup(doc->class_index, cls));
+                                     g_hash_table_lookup(ns_node_class_index(doc), cls));
 }
 
 static void
@@ -2022,67 +2437,57 @@ ns_doc_tag_index_remove_single(GHashTable *map, const char *tag, ns_node *node)
 }
 
 static void
-ns_doc_tag_index_add_subtree(ns_node *doc, ns_node *n, int depth)
+ns_doc_tag_index_add_node(ns_node *doc, ns_node *n)
 {
-    if (!n || depth >= NS_DOM_MAX_DEPTH) return;
-    if (n != doc && ns_dom_tree_scope_boundary(n)) return;
     if (n->kind == NS_NODE_ELEMENT && n->name)
-        ns_doc_tag_index_add_single(doc->tag_index, n->name, n);
-    if (ns_node_is_element_named(n, "template")) return;
-    for (ns_node *c = n->first_child; c; c = c->next_sibling)
-        ns_doc_tag_index_add_subtree(doc, c, depth + 1);
+        ns_doc_tag_index_add_single(ns_node_tag_index(doc), n->name, n);
 }
 
 static void
-ns_doc_tag_index_remove_subtree(ns_node *doc, ns_node *n, int depth)
+ns_doc_tag_index_remove_node(ns_node *doc, ns_node *n)
 {
-    if (!n || depth >= NS_DOM_MAX_DEPTH) return;
-    if (n != doc && ns_dom_tree_scope_boundary(n)) return;
     if (n->kind == NS_NODE_ELEMENT && n->name)
-        ns_doc_tag_index_remove_single(doc->tag_index, n->name, n);
-    if (ns_node_is_element_named(n, "template")) return;
-    for (ns_node *c = n->first_child; c; c = c->next_sibling)
-        ns_doc_tag_index_remove_subtree(doc, c, depth + 1);
+        ns_doc_tag_index_remove_single(ns_node_tag_index(doc), n->name, n);
 }
 
 void
 ns_doc_tag_index_build(ns_node *doc)
 {
     if (!doc) return;
-    if (doc->tag_index) {
-        g_hash_table_remove_all(doc->tag_index);
+    if (ns_node_tag_index(doc)) {
+        g_hash_table_remove_all(ns_node_tag_index(doc));
     } else {
-        doc->tag_index = g_hash_table_new_full(g_str_hash, g_str_equal,
+        ns_node_extra_get(doc)->tag_index = g_hash_table_new_full(g_str_hash, g_str_equal,
                                                g_free, ns_doc_index_bucket_free);
     }
     g_doc_index_building = TRUE;
-    ns_doc_tag_index_add_subtree(doc, doc, 0);
+    ns_doc_index_walk(doc, doc, TRUE, ns_doc_tag_index_add_node);
     g_doc_index_building = FALSE;
 }
 
 void
 ns_doc_tag_index_subtree_added(ns_node *doc, ns_node *root)
 {
-    if (!doc || !doc->tag_index || !root) return;
-    ns_doc_tag_index_add_subtree(doc, root, 0);
+    if (!doc || !ns_node_tag_index(doc) || !root) return;
+    ns_doc_index_walk(doc, root, TRUE, ns_doc_tag_index_add_node);
 }
 
 void
 ns_doc_tag_index_subtree_removed(ns_node *doc, ns_node *root)
 {
-    if (!doc || !doc->tag_index || !root) return;
-    ns_doc_tag_index_remove_subtree(doc, root, 0);
+    if (!doc || !ns_node_tag_index(doc) || !root) return;
+    ns_doc_index_walk(doc, root, FALSE, ns_doc_tag_index_remove_node);
 }
 
 GPtrArray *
 ns_doc_tag_index_lookup(const ns_node *doc, const char *tag)
 {
-    if (!doc || !doc->tag_index || !tag || !*tag) return NULL;
+    if (!doc || !ns_node_tag_index(doc) || !tag || !*tag) return NULL;
     if (ns_str_is_ascii_lower(tag))
         return ns_doc_index_bucket_nodes(doc,
-                                         g_hash_table_lookup(doc->tag_index, tag));
+                                         g_hash_table_lookup(ns_node_tag_index(doc), tag));
     gchar *key = g_ascii_strdown(tag, -1);
-    ns_doc_index_bucket *bucket = g_hash_table_lookup(doc->tag_index, key);
+    ns_doc_index_bucket *bucket = g_hash_table_lookup(ns_node_tag_index(doc), key);
     g_free(key);
     return ns_doc_index_bucket_nodes(doc, bucket);
 }
@@ -2091,28 +2496,34 @@ ns_node *
 ns_node_find_by_id(const ns_node *root, const char *id)
 {
     if (!root || !id || !*id) return NULL;
-    if (root->id_index) {
-        ns_node *hit = g_hash_table_lookup(root->id_index, id);
+    if (ns_node_id_index(root)) {
+        if (ns_id_index_complete(root))
+            return g_hash_table_lookup(ns_node_id_index(root), id);
+        ns_node *hit = g_hash_table_lookup(ns_node_id_index(root), id);
         if (hit) {
             const char *hid = ns_element_get_attr(hit, "id");
             if (hid && strcmp(hid, id) == 0 && ns_node_contains(root, hit))
                 return hit;
         }
+        if (ns_id_index_walked_unchanged(root)) {
+            ns_doc_id_index_build((ns_node *)root);
+            return g_hash_table_lookup(ns_node_id_index(root), id);
+        }
         ns_node *found = ns_node_find_by_id_depth(root, id, 0);
+        ns_id_index_note_walk(root);
         if (found)
-            g_hash_table_replace(root->id_index, g_strdup(id), found);
+            g_hash_table_replace(ns_node_id_index(root), g_strdup(id), found);
         else
-            g_hash_table_remove(root->id_index, id);
+            g_hash_table_remove(ns_node_id_index(root), id);
         return found;
     }
-    /* The document's index covers its own tree; below a shadow root the
-     * lookup walks instead of reading or filling it. */
     const ns_node *doc = root;
     while (doc && doc->parent && doc->kind != NS_NODE_DOCUMENT &&
            !ns_dom_tree_scope_boundary(doc))
         doc = doc->parent;
-    if (doc && doc != root && doc->kind == NS_NODE_DOCUMENT && doc->id_index) {
-        ns_node *hit = g_hash_table_lookup(doc->id_index, id);
+    if (doc && doc != root && doc->kind == NS_NODE_DOCUMENT && ns_node_id_index(doc)) {
+        ns_node *hit = g_hash_table_lookup(ns_node_id_index(doc), id);
+        if (!hit && ns_id_index_complete(doc)) return NULL;
         if (hit) {
             const char *hid = ns_element_get_attr(hit, "id");
             if (hid && strcmp(hid, id) == 0 && ns_node_contains(root, hit))
@@ -2120,7 +2531,7 @@ ns_node_find_by_id(const ns_node *root, const char *id)
         }
         ns_node *found = ns_node_find_by_id_depth(root, id, 0);
         if (found)
-            g_hash_table_replace(doc->id_index, g_strdup(id), found);
+            g_hash_table_replace(ns_node_id_index(doc), g_strdup(id), found);
         return found;
     }
     return ns_node_find_by_id_depth(root, id, 0);
@@ -2130,11 +2541,11 @@ static ns_node *
 ns_node_find_anchor_name_depth(const ns_node *root, const char *name, int depth)
 {
     if (!root || !name || depth >= NS_DOM_MAX_DEPTH) return NULL;
-    if (ns_node_is_element_named(root, "a")) {
+    if (ns_node_is_tag(root, NS_TAG_A)) {
         const char *n = ns_element_get_attr(root, "name");
         if (n && strcmp(n, name) == 0) return (ns_node *)root;
     }
-    if (ns_node_is_element_named(root, "template")) return NULL;
+    if (ns_node_is_html_tag(root, NS_TAG_TEMPLATE)) return NULL;
     for (const ns_node *c = root->first_child; c; c = c->next_sibling) {
         ns_node *m = ns_node_find_anchor_name_depth(c, name, depth + 1);
         if (m) return m;
@@ -2162,7 +2573,7 @@ ns_element_hidden_until_found(const ns_node *el)
 gboolean
 ns_details_fragment_needs_open(const ns_node *details, const ns_node *target)
 {
-    if (!ns_node_is_element_named(details, "details") ||
+    if (!ns_node_is_tag(details, NS_TAG_DETAILS) ||
         !target || target == details ||
         ns_element_get_attr(details, "open"))
         return FALSE;
@@ -2172,7 +2583,7 @@ ns_details_fragment_needs_open(const ns_node *details, const ns_node *target)
     if (!child || child->parent != details) return FALSE;
     const ns_node *summary = NULL;
     for (const ns_node *c = details->first_child; c; c = c->next_sibling) {
-        if (ns_node_is_element_named(c, "summary")) {
+        if (ns_node_is_tag(c, NS_TAG_SUMMARY)) {
             summary = c;
             break;
         }
@@ -2256,28 +2667,87 @@ ns_option_value_dup(const ns_node *option)
     return ns_option_text_dup(option);
 }
 
+ns_node *
+ns_select_next_option(const ns_node *select, const ns_node *prev)
+{
+    const ns_node *c;
+    if (!prev) {
+        c = select->first_child;
+    } else if (prev->parent != select) {
+        for (const ns_node *o = prev->next_sibling; o; o = o->next_sibling)
+            if (ns_node_is_tag(o, NS_TAG_OPTION)) return (ns_node *)o;
+        c = prev->parent->next_sibling;
+    } else {
+        c = prev->next_sibling;
+    }
+    for (; c; c = c->next_sibling) {
+        if (ns_node_is_tag(c, NS_TAG_OPTION)) return (ns_node *)c;
+        if (ns_node_is_tag(c, NS_TAG_OPTGROUP))
+            for (const ns_node *o = c->first_child; o; o = o->next_sibling)
+                if (ns_node_is_tag(o, NS_TAG_OPTION)) return (ns_node *)o;
+    }
+    return NULL;
+}
+
 const ns_node *
 ns_select_first_selected_option(const ns_node *select)
 {
     if (!select) return NULL;
     gboolean last_wins = !ns_element_get_attr(select, "multiple");
     const ns_node *found = NULL;
-    for (const ns_node *c = select->first_child; c; c = c->next_sibling) {
-        if (ns_node_is_element_named(c, "optgroup")) {
-            for (const ns_node *cc = c->first_child; cc; cc = cc->next_sibling) {
-                if (ns_node_is_element_named(cc, "option") &&
-                    ns_element_get_attr(cc, "selected")) {
-                    if (!last_wins) return cc;
-                    found = cc;
-                }
-            }
-        } else if (ns_node_is_element_named(c, "option") &&
-                   ns_element_get_attr(c, "selected")) {
-            if (!last_wins) return c;
-            found = c;
-        }
+    for (const ns_node *o = ns_select_next_option(select, NULL); o;
+         o = ns_select_next_option(select, o)) {
+        if (!ns_element_get_attr(o, "selected")) continue;
+        if (!last_wins) return o;
+        found = o;
     }
     return found;
+}
+
+ns_node *
+ns_option_select(const ns_node *option)
+{
+    if (!ns_node_is_tag(option, NS_TAG_OPTION)) return NULL;
+    ns_node *p = option->parent;
+    if (ns_node_is_tag(p, NS_TAG_OPTGROUP)) p = p->parent;
+    return ns_node_is_tag(p, NS_TAG_SELECT) ? p : NULL;
+}
+
+gboolean
+ns_select_picks_first_option(const ns_node *select)
+{
+    if (ns_element_get_attr(select, "data-nd-noselect")) return FALSE;
+    if (ns_element_get_attr(select, "multiple")) return FALSE;
+    const char *size = ns_element_get_attr(select, "size");
+    if (size) {
+        char *end = NULL;
+        long v = strtol(size, &end, 10);
+        if (end != size && v > 1) return FALSE;
+    }
+    return TRUE;
+}
+
+gboolean
+ns_option_in_dropdown(const ns_node *option)
+{
+    if (!ns_node_is_tag(option, NS_TAG_OPTION)) return FALSE;
+    if (ns_node_is_tag(option->parent, NS_TAG_DATALIST)) return TRUE;
+    const ns_node *select = ns_option_select(option);
+    if (!select || ns_element_get_attr(select, "multiple")) return FALSE;
+    const char *size = ns_element_get_attr(select, "size");
+    if (!size) return TRUE;
+    char *end = NULL;
+    long v = strtol(size, &end, 10);
+    return end == size || v <= 1;
+}
+
+gboolean
+ns_option_selectable(const ns_node *option)
+{
+    if (ns_element_get_attr(option, "disabled")) return FALSE;
+    const ns_node *p = option->parent;
+    return !ns_node_is_tag(p, NS_TAG_OPTGROUP) ||
+           !ns_element_get_attr(p, "disabled");
 }
 
 const ns_node *
@@ -2286,31 +2756,11 @@ ns_select_chosen_option(const ns_node *select)
     if (!select) return NULL;
     const ns_node *selected = ns_select_first_selected_option(select);
     if (selected) return selected;
-    if (ns_element_get_attr(select, "data-nd-noselect")) return NULL;
-    if (ns_element_get_attr(select, "multiple")) return NULL;
-    const char *size = ns_element_get_attr(select, "size");
-    if (size) {
-        char *end = NULL;
-        long v = strtol(size, &end, 10);
-        if (end != size && v > 1) return NULL;
-    }
-    const ns_node *first = NULL;
-    for (const ns_node *c = select->first_child; c && !first; c = c->next_sibling) {
-        if (ns_node_is_element_named(c, "optgroup")) {
-            if (ns_element_get_attr(c, "disabled")) continue;
-            for (const ns_node *cc = c->first_child; cc; cc = cc->next_sibling) {
-                if (ns_node_is_element_named(cc, "option") &&
-                    !ns_element_get_attr(cc, "disabled")) {
-                    first = cc;
-                    break;
-                }
-            }
-        } else if (ns_node_is_element_named(c, "option") &&
-                   !ns_element_get_attr(c, "disabled")) {
-            first = c;
-        }
-    }
-    return first;
+    if (!ns_select_picks_first_option(select)) return NULL;
+    for (const ns_node *o = ns_select_next_option(select, NULL); o;
+         o = ns_select_next_option(select, o))
+        if (ns_option_selectable(o)) return o;
+    return NULL;
 }
 
 const ns_node *
@@ -2322,22 +2772,23 @@ ns_form_owner(const ns_node *control, const ns_node *doc)
     if (form_id) {
         if (*form_id) {
             const ns_node *tree_root = control;
-            while (tree_root->parent &&
+            while (tree_root->parent && tree_root->kind != NS_NODE_DOCUMENT &&
                    !(tree_root->kind == NS_NODE_ELEMENT &&
                      ns_element_get_attr(tree_root, "data-nd-shadow-root") != NULL)) {
                 tree_root = tree_root->parent;
             }
             ns_node *owner = ns_node_find_by_id(tree_root, form_id);
-            if (ns_node_is_element_named(owner, "form")) return owner;
+            if (ns_node_is_tag(owner, NS_TAG_FORM)) return owner;
         }
         return NULL;
     }
     int depth = 0;
     for (const ns_node *p = control->parent; p && depth++ < NS_DOM_MAX_DEPTH; p = p->parent) {
+        if (p->kind == NS_NODE_DOCUMENT) break;
         if (p->kind == NS_NODE_ELEMENT &&
             ns_element_get_attr(p, "data-nd-shadow-root") != NULL)
             break;
-        if (ns_node_is_element_named(p, "form")) return p;
+        if (ns_node_is_tag(p, NS_TAG_FORM)) return p;
     }
     return NULL;
 }
@@ -2346,8 +2797,8 @@ static void
 ns_form_reset_control(ns_node *n)
 {
     if (!n || n->kind != NS_NODE_ELEMENT || !n->name) return;
-    if (strcmp(n->name, "input") == 0 ||
-        strcmp(n->name, "textarea") == 0) {
+    if (ns_node_is_tag(n, NS_TAG_INPUT) ||
+        ns_node_is_tag(n, NS_TAG_TEXTAREA)) {
         const char *type = ns_element_get_attr(n, "type");
         if (type && (g_ascii_strcasecmp(type, "checkbox") == 0 ||
                      g_ascii_strcasecmp(type, "radio") == 0)) {
@@ -2356,10 +2807,10 @@ ns_form_reset_control(ns_node *n)
         ns_element_remove_attr(n, "data-nd-value");
         ns_element_remove_attr(n, "data-nd-vdirty");
         ns_element_remove_attr(n, "data-nd-user-edited");
-    } else if (strcmp(n->name, "select") == 0) {
+    } else if (ns_node_is_tag(n, NS_TAG_SELECT)) {
         ns_element_remove_attr(n, "data-nd-noselect");
         for (ns_node *o = n->first_child; o; o = o->next_sibling) {
-            if (ns_node_is_element_named(o, "option"))
+            if (ns_node_is_tag(o, NS_TAG_OPTION))
                 ns_element_remove_attr(o, "selected");
         }
     }
@@ -2395,7 +2846,7 @@ ns_fieldset_first_legend(const ns_node *fieldset)
 {
     if (!fieldset) return NULL;
     for (const ns_node *c = fieldset->first_child; c; c = c->next_sibling)
-        if (ns_node_is_element_named(c, "legend")) return c;
+        if (ns_node_is_tag(c, NS_TAG_LEGEND)) return c;
     return NULL;
 }
 
@@ -2403,13 +2854,13 @@ gboolean
 ns_element_supports_disabled(const ns_node *el)
 {
     if (!el || el->kind != NS_NODE_ELEMENT || !el->name) return FALSE;
-    return strcmp(el->name, "button") == 0 ||
-           strcmp(el->name, "fieldset") == 0 ||
-           strcmp(el->name, "input") == 0 ||
-           strcmp(el->name, "optgroup") == 0 ||
-           strcmp(el->name, "option") == 0 ||
-           strcmp(el->name, "select") == 0 ||
-           strcmp(el->name, "textarea") == 0;
+    return ns_node_is_tag(el, NS_TAG_BUTTON) ||
+           ns_node_is_tag(el, NS_TAG_FIELDSET) ||
+           ns_node_is_tag(el, NS_TAG_INPUT) ||
+           ns_node_is_tag(el, NS_TAG_OPTGROUP) ||
+           ns_node_is_tag(el, NS_TAG_OPTION) ||
+           ns_node_is_tag(el, NS_TAG_SELECT) ||
+           ns_node_is_tag(el, NS_TAG_TEXTAREA);
 }
 
 gboolean
@@ -2418,11 +2869,11 @@ ns_element_effectively_disabled(const ns_node *el)
     if (!ns_element_supports_disabled(el)) return FALSE;
     if (ns_element_get_attr(el, "disabled")) return TRUE;
     for (const ns_node *p = el->parent; p; p = p->parent) {
-        if (ns_node_is_element_named(el, "option") &&
-            ns_node_is_element_named(p, "optgroup") &&
+        if (ns_node_is_tag(el, NS_TAG_OPTION) &&
+            ns_node_is_tag(p, NS_TAG_OPTGROUP) &&
             ns_element_get_attr(p, "disabled"))
             return TRUE;
-        if (!ns_node_is_element_named(p, "fieldset") ||
+        if (!ns_node_is_tag(p, NS_TAG_FIELDSET) ||
             !ns_element_get_attr(p, "disabled"))
             continue;
         const ns_node *legend = ns_fieldset_first_legend(p);
@@ -2460,36 +2911,44 @@ ns_element_effectively_inert(const ns_node *el)
 }
 
 static void
-collect_text(const ns_node *n, GString *out, int depth)
+collect_text(const ns_node *n, GString *out, int depth, gboolean own_document)
 {
     if (!n || depth >= NS_DOM_MAX_DEPTH) return;
+    if (own_document && depth > 0 && n->kind == NS_NODE_DOCUMENT) return;
     if (n->kind == NS_NODE_TEXT) {
         if (n->text) g_string_append(out, n->text);
         return;
     }
     if (n->kind == NS_NODE_ELEMENT && n->name &&
-        (strcmp(n->name, "style")    == 0 ||
-         strcmp(n->name, "script")   == 0 ||
-         strcmp(n->name, "noscript") == 0 ||
-         strcmp(n->name, "template") == 0))
+        (ns_node_is_tag(n, NS_TAG_STYLE) ||
+         ns_node_is_tag(n, NS_TAG_SCRIPT) ||
+         ns_node_is_tag(n, NS_TAG_NOSCRIPT) ||
+         ns_node_is_tag(n, NS_TAG_TEMPLATE)))
         return;
     for (const ns_node *c = n->first_child; c; c = c->next_sibling)
-        collect_text(c, out, depth + 1);
+        collect_text(c, out, depth + 1, own_document);
 }
 
 char *
 ns_node_collect_text(const ns_node *root)
 {
     GString *out = g_string_new(NULL);
-    collect_text(root, out, 0);
+    collect_text(root, out, 0, FALSE);
+    return g_string_free(out, FALSE);
+}
+
+char *
+ns_node_collect_own_text(const ns_node *root)
+{
+    GString *out = g_string_new(NULL);
+    collect_text(root, out, 0, TRUE);
     return g_string_free(out, FALSE);
 }
 
 static gboolean
 ns_node_is_shadow_root_marked(const ns_node *n)
 {
-    return n && n->kind == NS_NODE_ELEMENT &&
-           ns_element_get_attr(n, NS_SHADOW_ATTR) != NULL;
+    return ns_element_has_shadow_marker(n);
 }
 
 gboolean
@@ -2529,13 +2988,6 @@ ns_node_collect_all_text_len(const ns_node *root, size_t *out_len)
     return g_string_free(out, FALSE);
 }
 
-char *
-ns_node_collect_all_text(const ns_node *root)
-{
-    return ns_node_collect_all_text_len(root, NULL);
-}
-
-#include "html.h"
 #define is_void_tag ns_html_is_void
 
 static gboolean
@@ -2605,9 +3057,21 @@ serialize_shadow_template(const ns_node *sr, GString *out, int depth,
 }
 
 static void
+serialize_qualified_name(const ns_node *n, GString *out)
+{
+    const char *prefix = ns_element_get_attr(n, "data-nd-ns-prefix");
+    if (prefix && *prefix) {
+        g_string_append(out, prefix);
+        g_string_append_c(out, ':');
+    }
+    g_string_append(out, n->name ? n->name : "");
+}
+
+static void
 serialize_node_opts(const ns_node *n, GString *out, gboolean include_self,
                     int depth, const ns_html_ser_opts *opts)
 {
+    if (n && (n->flags & NS_NODE_UA_OVERLAY)) return;
     if (!n || depth >= NS_DOM_MAX_DEPTH) return;
     if (n->kind == NS_NODE_TEXT) {
         ns_html_escape_append(out, n->text, FALSE);
@@ -2634,7 +3098,7 @@ serialize_node_opts(const ns_node *n, GString *out, gboolean include_self,
     gboolean raw_text = serialize_raw_text(n);
     if (n->kind == NS_NODE_ELEMENT && include_self) {
         g_string_append_c(out, '<');
-        g_string_append(out, n->name ? n->name : "");
+        serialize_qualified_name(n, out);
         for (const ns_attr *a = n->attrs; a; a = a->next) {
             if (ns_attr_name_is_internal(a->name)) continue;
             g_string_append_c(out, ' ');
@@ -2650,8 +3114,8 @@ serialize_node_opts(const ns_node *n, GString *out, gboolean include_self,
             n->first_child->text[0] == '\n')
             g_string_append_c(out, '\n');
     }
-    if (n->tpl_content)
-        for (const ns_node *c = n->tpl_content->first_child; c;
+    if (ns_node_tpl_content(n))
+        for (const ns_node *c = ns_node_tpl_content(n)->first_child; c;
              c = c->next_sibling)
             serialize_node_opts(c, out, TRUE, depth + 1, opts);
     const ns_node *shadow = ns_serialize_shadow_child(n);
@@ -2667,7 +3131,7 @@ serialize_node_opts(const ns_node *n, GString *out, gboolean include_self,
     }
     if (n->kind == NS_NODE_ELEMENT && include_self) {
         g_string_append(out, "</");
-        g_string_append(out, n->name ? n->name : "");
+        serialize_qualified_name(n, out);
         g_string_append_c(out, '>');
     }
 }
@@ -2685,8 +3149,8 @@ ns_node_inner_html(const ns_node *root)
         return g_strdup("");
     GString *out = g_string_new(NULL);
     gboolean raw_text = serialize_raw_text(root);
-    if (root && root->tpl_content)
-        root = root->tpl_content;
+    if (root && ns_node_tpl_content(root))
+        root = ns_node_tpl_content(root);
     const ns_node *shadow = ns_serialize_shadow_child(root);
     if (root)
         for (const ns_node *c = root->first_child; c; c = c->next_sibling) {
@@ -2706,8 +3170,8 @@ ns_node_get_html(const ns_node *root, const ns_html_ser_opts *opts)
         return g_strdup("");
     GString *out = g_string_new(NULL);
     gboolean raw_text = serialize_raw_text(root);
-    if (root && root->tpl_content)
-        root = root->tpl_content;
+    if (root && ns_node_tpl_content(root))
+        root = ns_node_tpl_content(root);
     const ns_node *shadow = ns_serialize_shadow_child(root);
     if (shadow && ns_shadow_root_included(shadow, opts))
         serialize_shadow_template(shadow, out, 0, opts);
@@ -2737,7 +3201,7 @@ ns_xml_element_ns(const ns_node *n)
 {
     if (n->flags & NS_NODE_SVG_NS) return "http://www.w3.org/2000/svg";
     if (n->flags & NS_NODE_FOREIGN_NS) {
-        const char *u = ns_element_get_attr(n, "data-nd-ns-uri");
+        const char *u = ns_element_namespace_uri(n);
         return u ? u : "";
     }
     return NS_HTML_NAMESPACE;
@@ -2811,7 +3275,9 @@ xml_serialize_node(const ns_node *n, GString *out, const char *parent_ns,
         g_string_append_c(out, '"');
     }
     gboolean html = strcmp(ns, NS_HTML_NAMESPACE) == 0;
-    if (!n->first_child) {
+    const ns_node *kids = ns_node_tpl_content(n) ? ns_node_tpl_content(n)->first_child
+                                         : n->first_child;
+    if (!kids) {
         if (html && !is_void_tag(n->name)) {
             g_string_append(out, "></");
             if (prefix && *prefix) {
@@ -2826,7 +3292,7 @@ xml_serialize_node(const ns_node *n, GString *out, const char *parent_ns,
         return;
     }
     g_string_append_c(out, '>');
-    for (const ns_node *c = n->first_child; c; c = c->next_sibling)
+    for (const ns_node *c = kids; c; c = c->next_sibling)
         if (!ns_node_is_embedded_doc(c))
             xml_serialize_node(c, out, ns, depth + 1);
     g_string_append(out, "</");
@@ -2982,7 +3448,7 @@ static const ns_node *
 ns_find_map(const ns_node *n, const char *name, int depth)
 {
     if (!n || depth >= NS_DOM_MAX_DEPTH) return NULL;
-    if (ns_node_is_element_named(n, "map")) {
+    if (ns_node_is_tag(n, NS_TAG_MAP)) {
         const char *mn = ns_element_get_attr(n, "name");
         const char *mid = ns_element_get_attr(n, "id");
         if ((mn && strcmp(mn, name) == 0) || (mid && strcmp(mid, name) == 0))
@@ -3001,7 +3467,7 @@ ns_map_first_area(const ns_node *n, double lx, double ly, double iw, double ih,
 {
     if (!n || depth >= NS_DOM_MAX_DEPTH) return NULL;
     for (const ns_node *c = n->first_child; c; c = c->next_sibling) {
-        if (ns_node_is_element_named(c, "area") &&
+        if (ns_node_is_tag(c, NS_TAG_AREA) &&
             ns_area_hit(ns_element_get_attr(c, "shape"),
                         ns_element_get_attr(c, "coords"), lx, ly, iw, ih))
             return c;

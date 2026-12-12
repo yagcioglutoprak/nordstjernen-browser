@@ -1,9 +1,10 @@
 /* Nordstjernen — CSS transitions and @keyframes animation engine.
  * Copyright 2026 Andreas Røsdal
- * SPDX-License-Identifier: LicenseRef-NSL-1.0
+ * SPDX-License-Identifier: LicenseRef-NSL-1.0 OR GPL-3.0-or-later
  */
 
 #include "anim.h"
+#include "layout.h"
 
 #include <math.h>
 #include <string.h>
@@ -18,13 +19,17 @@ typedef struct ns_anim_chan {
     ns_css_value *to;
     ns_css_value *current;
     gboolean      has_last;
+    const void     *starting_seen;
+    ns_css_value *size_from;
+    double        size_duration_ms;
+    double        size_delay_ms;
+    ns_css_timing size_timing;
     gboolean      last_currentcolor;
     gboolean      active;
     gboolean      cancelled;
     gboolean      discrete;
     gboolean      pending;
     int           phase;
-    gboolean      started;
     gboolean      paused;
     gboolean      finished;
     double        start_us;
@@ -51,7 +56,6 @@ typedef struct ns_anim_run {
     gboolean paused;
     gboolean css_paused;
     gboolean api_override;
-    gboolean started;
     gboolean finished;
     gboolean pending;
     int      phase;
@@ -66,15 +70,29 @@ typedef struct ns_anim_run {
     ns_css_anim_direction direction;
     ns_css_anim_fill      fill;
     ns_css_timing timing;
+    int      composite;
     guint    generation;
     GHashTable *values;
     GHashTable *partials;
+    ns_css_timeline timeline;
+    gboolean       duration_auto;
+    gboolean       scroll_driven;
+    gboolean       tl_root;
+    gboolean       tl_inactive;
+    const ns_node *tl_source;
+    int            tl_axis;
+    double         tl_progress;
 } ns_anim_run;
+
+enum { NS_ANIM_COMPOSITE_REPLACE, NS_ANIM_COMPOSITE_ADD,
+       NS_ANIM_COMPOSITE_ACCUMULATE };
 
 typedef struct ns_anim_partial {
     ns_css_value *from;
     ns_css_value *to;
     double        t;
+    int           from_composite;
+    int           to_composite;
 } ns_anim_partial;
 
 enum { NS_ANIM_PHASE_IDLE, NS_ANIM_PHASE_BEFORE, NS_ANIM_PHASE_ACTIVE,
@@ -87,8 +105,11 @@ typedef struct ns_anim_state {
     GPtrArray     *scripts;
     GHashTable    *base_values;
     ns_style      *prev_style;
-    gboolean       has_transition;
     guint          run_generation;
+    gboolean       watch_size;
+    gboolean       has_used_size;
+    double         used_size[2];
+    gboolean       unrendered;
 } ns_anim_state;
 
 typedef struct {
@@ -98,13 +119,35 @@ typedef struct {
     double         elapsed_ms;
 } ns_anim_event;
 
+typedef struct {
+    double pos[2];
+    double max[2];
+} ns_anim_scroll_pos;
+
 struct ns_anim {
     GHashTable *states;
     GHashTable *active;
     GHashTable *keyframes;
+    guint64     keyframe_sheets_sig;
     int         active_count;
     GArray     *events;
+    GPtrArray  *draining;
     gint64      now_us;
+    GHashTable *scroll_sources;
+    GHashTable *scroll_known;
+    ns_anim_scroll_pos viewport;
+    gboolean    viewport_known;
+    gboolean    scroll_sync;
+    int         scroll_runs;
+    int         scroll_root_runs;
+    guint       scroll_epoch;
+    gboolean    scroll_fresh;
+    ns_anim_scroll_lookup_cb scroll_lookup;
+    gpointer    scroll_lookup_user;
+    ns_anim_size_visit_cb size_visit;
+    gpointer    size_visit_user;
+    gboolean    size_watch_any;
+    guint       size_pending;
 };
 
 static gint64
@@ -132,11 +175,14 @@ ns_anim_drain_events(ns_anim *a, ns_anim_event_cb cb, gpointer user)
     if (!a || !a->events || a->events->len == 0) return;
     GArray *evs = a->events;
     a->events = NULL;
+    if (!a->draining) a->draining = g_ptr_array_new();
+    g_ptr_array_add(a->draining, evs);
     for (guint i = 0; i < evs->len; i++) {
         ns_anim_event *e = &g_array_index(evs, ns_anim_event, i);
-        if (cb) cb(e->node, e->type, e->name, e->elapsed_ms, user);
+        if (cb && e->node) cb(e->node, e->type, e->name, e->elapsed_ms, user);
         g_free(e->name);
     }
+    g_ptr_array_remove_fast(a->draining, evs);
     g_array_free(evs, TRUE);
 }
 
@@ -144,6 +190,7 @@ static void
 chan_free(gpointer data)
 {
     ns_anim_chan *ch = data;
+    ns_css_value_free(ch->size_from);
     ns_css_value_free(ch->last);
     ns_css_value_free(ch->from);
     ns_css_value_free(ch->to);
@@ -203,6 +250,7 @@ static gboolean advance_run(ns_anim *a, ns_anim_run *r, gint64 now_us);
 static void partial_free(gpointer data);
 static void chan_cancel(ns_anim *a, ns_anim_state *s, ns_anim_chan *ch, gint64 now_us);
 static double run_active_ms(const ns_anim_run *r);
+static void ns_anim_apply(ns_anim *a, GHashTable *styles);
 static gboolean advance_chan(ns_anim *a, ns_anim_state *s, ns_anim_chan *ch, gint64 now_us);
 static void run_emit_progress(ns_anim *a, ns_anim_state *s, ns_anim_run *r, gint64 now_us);
 static void run_emit_script(ns_anim *a, ns_anim_state *s, ns_anim_run *r,
@@ -249,6 +297,10 @@ ns_anim_new(void)
     a->active    = g_hash_table_new(g_direct_hash, g_direct_equal);
     a->keyframes = g_hash_table_new_full(g_str_hash, g_str_equal,
                                          g_free, ns_anim_keyframes_free);
+    a->scroll_sources = g_hash_table_new(g_direct_hash, g_direct_equal);
+    a->scroll_known = g_hash_table_new_full(g_direct_hash, g_direct_equal,
+                                            NULL, g_free);
+    ns_anim_load_from_stylesheet(a, ns_css_ua_stylesheet());
     return a;
 }
 
@@ -264,11 +316,14 @@ ns_anim_free(ns_anim *a)
     g_hash_table_destroy(a->active);
     g_hash_table_destroy(a->states);
     g_hash_table_destroy(a->keyframes);
+    g_hash_table_destroy(a->scroll_sources);
+    g_hash_table_destroy(a->scroll_known);
     if (a->events) {
         for (guint i = 0; i < a->events->len; i++)
             g_free(g_array_index(a->events, ns_anim_event, i).name);
         g_array_free(a->events, TRUE);
     }
+    if (a->draining) g_ptr_array_free(a->draining, TRUE);
     g_free(a);
 }
 
@@ -288,7 +343,7 @@ state_active_count(const ns_anim_state *s)
     return n;
 }
 
-void
+static void
 ns_anim_prune(ns_anim *a, GHashTable *live)
 {
     if (!a || !live) return;
@@ -303,6 +358,36 @@ ns_anim_prune(ns_anim *a, GHashTable *live)
         g_hash_table_remove(a->active, s);
         ns_css_incremental_exclude(key, FALSE);
         g_hash_table_iter_remove(&it);
+    }
+}
+
+void
+ns_anim_forget_node(ns_anim *a, const ns_node *node)
+{
+    if (!a || !node) return;
+    ns_anim_state *s = g_hash_table_lookup(a->states, node);
+    if (s) {
+        a->active_count -= state_active_count(s);
+        if (a->active_count < 0) a->active_count = 0;
+        g_hash_table_remove(a->active, s);
+        ns_css_incremental_exclude(node, FALSE);
+        g_hash_table_remove(a->states, node);
+    }
+    if (a->draining) {
+        for (guint b = 0; b < a->draining->len; b++) {
+            GArray *evs = g_ptr_array_index(a->draining, b);
+            for (guint i = 0; i < evs->len; i++) {
+                ns_anim_event *e = &g_array_index(evs, ns_anim_event, i);
+                if (e->node == node) e->node = NULL;
+            }
+        }
+    }
+    if (!a->events) return;
+    for (guint i = a->events->len; i-- > 0;) {
+        ns_anim_event *e = &g_array_index(a->events, ns_anim_event, i);
+        if (e->node != node) continue;
+        g_free(e->name);
+        g_array_remove_index(a->events, i);
     }
 }
 
@@ -342,6 +427,7 @@ ns_anim_register_keyframes(ns_anim *a, const ns_css_keyframes *src)
             copy->stops[i].raw_props = g_strdup(src->stops[i].raw_props);
     }
     g_hash_table_replace(a->keyframes, g_strdup(src->name), copy);
+    a->keyframe_sheets_sig = 0;
 }
 
 void
@@ -353,6 +439,23 @@ ns_anim_load_from_stylesheet(ns_anim *a, const ns_css_stylesheet *sh)
             &g_array_index(sh->keyframes, ns_css_keyframes, i);
         ns_anim_register_keyframes(a, kf);
     }
+}
+
+void
+ns_anim_load_from_stylesheets(ns_anim *a, const ns_css_stylesheet *const *sheets,
+                              guint n_sheets)
+{
+    if (!a) return;
+    guint64 sig = 1469598103934665603ULL ^ n_sheets;
+    for (guint i = 0; i < n_sheets; i++) {
+        sig ^= sheets[i] ? sheets[i]->serial : 0;
+        sig *= 1099511628211ULL;
+    }
+    sig |= 1;
+    if (a->keyframe_sheets_sig == sig) return;
+    for (guint i = 0; i < n_sheets; i++)
+        ns_anim_load_from_stylesheet(a, sheets[i]);
+    a->keyframe_sheets_sig = sig;
 }
 
 static double
@@ -383,17 +486,30 @@ static double
 cubic_bezier_apply(const double cb[4], double x)
 {
     double t = x;
-    for (int i = 0; i < 8; i++) {
+    gboolean solved = FALSE;
+    for (int i = 0; i < 8 && !solved; i++) {
         double xt = cubic_bezier_axis(t, cb[0], cb[2]) - x;
-        if (fabs(xt) < 1e-6) break;
+        if (fabs(xt) < 1e-9) {
+            solved = TRUE;
+            break;
+        }
         double mt = 1.0 - t;
         double d = 3.0 * mt * mt * cb[0]
                  + 6.0 * mt * t * (cb[2] - cb[0])
                  + 3.0 * t * t * (1.0 - cb[2]);
         if (fabs(d) < 1e-6) break;
         t -= xt / d;
-        if (t < 0) t = 0;
-        if (t > 1) t = 1;
+        if (t < 0 || t > 1) break;
+    }
+    if (!solved && x > 0 && x < 1) {
+        double lo = 0, hi = 1;
+        for (int i = 0; i < 48; i++) {
+            t = (lo + hi) / 2;
+            if (cubic_bezier_axis(t, cb[0], cb[2]) < x) lo = t;
+            else hi = t;
+        }
+    } else if (!solved) {
+        t = x < 0 ? 0 : x > 1 ? 1 : t;
     }
     return cubic_bezier_axis(t, cb[1], cb[3]);
 }
@@ -436,7 +552,6 @@ state_for(ns_anim *a, const ns_node *dom)
     s = g_new0(ns_anim_state, 1);
     s->node = dom;
     g_hash_table_insert(a->states, (gpointer)dom, s);
-    ns_css_incremental_exclude(dom, TRUE);
     return s;
 }
 
@@ -584,7 +699,6 @@ chan_start(ns_anim *a, ns_anim_state *s, ns_anim_chan *ch,
     ch->to = new_to;
     ch->current = new_current;
     ch->active = TRUE;
-    ch->started = FALSE;
     ch->paused = FALSE;
     ch->finished = FALSE;
     ch->cancelled = FALSE;
@@ -647,6 +761,142 @@ initial_value_for(int prop)
     return v;
 }
 
+static ns_css_value *
+currentcolor_used(int prop, ns_css_value *v, const ns_style *st)
+{
+    if (prop == NS_CSS_COLOR || !st || !st->values[NS_CSS_COLOR] ||
+        !ns_css_keyword_is(v, "currentcolor"))
+        return v;
+    ns_css_value_free(v);
+    return ns_css_value_dup(st->values[NS_CSS_COLOR]);
+}
+
+static ns_css_value *
+value_or_initial_used(int prop, const ns_css_value *v, const ns_style *st)
+{
+    ns_css_value *out = v ? ns_css_value_dup((ns_css_value *)v) : initial_value_for(prop);
+    return currentcolor_used(prop, out, st);
+}
+
+static gboolean
+value_is_size_keyword(const ns_css_value *v)
+{
+    return v && v->kind == NS_CSS_V_KEYWORD && v->u.keyword &&
+           (strcmp(v->u.keyword, "auto") == 0 ||
+            strcmp(v->u.keyword, "min-content") == 0 ||
+            strcmp(v->u.keyword, "max-content") == 0 ||
+            strcmp(v->u.keyword, "fit-content") == 0);
+}
+
+static gboolean
+style_interpolates_size_keywords(const ns_style *style)
+{
+    const ns_css_value *mode = style->values[NS_CSS_INTERPOLATE_SIZE];
+    return mode && mode->kind == NS_CSS_V_KEYWORD && mode->u.keyword &&
+           strcmp(mode->u.keyword, "allow-keywords") == 0;
+}
+
+static ns_css_value *
+used_size_value(const ns_anim_state *s, int prop)
+{
+    if (!s->has_used_size) return NULL;
+    ns_css_value *v = ns_css_value_new(NS_CSS_V_LENGTH);
+    v->u.length.v = s->used_size[prop == NS_CSS_HEIGHT ? 1 : 0];
+    v->u.length.unit = NS_CSS_UNIT_PX;
+    return v;
+}
+
+static void
+anim_note_used_size(const ns_node *node, double width, double height,
+                    gpointer data)
+{
+    ns_anim *a = data;
+    ns_anim_state *s = g_hash_table_lookup(a->states, node);
+    if (!s || !s->watch_size) return;
+    s->used_size[0] = width;
+    s->used_size[1] = height;
+    s->has_used_size = TRUE;
+}
+
+static void
+chan_drop_pending_size(ns_anim *a, ns_anim_chan *ch)
+{
+    if (!ch->size_from) return;
+    ns_css_value_free(ch->size_from);
+    ch->size_from = NULL;
+    if (a->size_pending > 0) a->size_pending--;
+}
+
+static gboolean
+chan_start_keyword_size(ns_anim *a, ns_anim_state *s, ns_anim_chan *ch,
+                        const ns_style *style, const ns_css_value *from,
+                        const ns_css_value *to, const ns_css_anim_entry *e,
+                        gint64 now_us)
+{
+    if ((ch->prop != NS_CSS_WIDTH && ch->prop != NS_CSS_HEIGHT) ||
+        !(value_is_size_keyword(from) || value_is_size_keyword(to)))
+        return FALSE;
+    if (!style_interpolates_size_keywords(style)) return FALSE;
+    ns_css_value *used = value_is_size_keyword(from)
+        ? used_size_value(s, ch->prop) : NULL;
+    if (value_is_size_keyword(from) && !used) return FALSE;
+    const ns_css_value *start = used ? used : from;
+    chan_drop_pending_size(a, ch);
+    if (!value_is_size_keyword(to)) {
+        chan_start(a, s, ch, start, to, e, now_us, FALSE);
+    } else {
+        if (ch->active) chan_cancel(a, s, ch, now_us);
+        ch->size_from = ns_css_value_dup(start);
+        ch->size_duration_ms = e->duration_ms;
+        ch->size_delay_ms = e->delay_ms;
+        ch->size_timing = e->timing;
+        a->size_pending++;
+    }
+    ns_css_value_free(used);
+    return TRUE;
+}
+
+void
+ns_anim_set_size_visitor(ns_anim *a, ns_anim_size_visit_cb cb, gpointer user)
+{
+    if (!a) return;
+    a->size_visit = cb;
+    a->size_visit_user = user;
+}
+
+gboolean
+ns_anim_resolve_pending_sizes(ns_anim *a)
+{
+    if (!a || !a->size_watch_any || !a->size_visit) return FALSE;
+    a->size_visit(a->size_visit_user, anim_note_used_size, a);
+    if (a->size_pending == 0) return FALSE;
+    gboolean any = FALSE;
+    GHashTableIter it;
+    gpointer key, val;
+    g_hash_table_iter_init(&it, a->states);
+    while (g_hash_table_iter_next(&it, &key, &val)) {
+        ns_anim_state *s = val;
+        for (guint i = 0; s->chans && i < s->chans->len; i++) {
+            ns_anim_chan *ch = s->chans->pdata[i];
+            if (!ch->size_from) continue;
+            ns_css_value *to = used_size_value(s, ch->prop);
+            ns_css_anim_entry e = { .duration_ms = ch->size_duration_ms,
+                                    .delay_ms = ch->size_delay_ms,
+                                    .timing = ch->size_timing };
+            if (to && !ns_css_value_equal(to, ch->size_from)) {
+                chan_start(a, s, ch, ch->size_from, to, &e, anim_now(a),
+                           FALSE);
+                any = TRUE;
+            }
+            ns_css_value_free(to);
+            ns_css_value_free(ch->size_from);
+            ch->size_from = NULL;
+        }
+    }
+    a->size_pending = 0;
+    return any;
+}
+
 static void
 observe_transition_prop(ns_anim *a, ns_anim_state *s, const ns_style *style,
                         int prop, const ns_css_anim_entry *e, gint64 now_us)
@@ -654,6 +904,15 @@ observe_transition_prop(ns_anim *a, ns_anim_state *s, const ns_style *style,
     const ns_css_value *cur = style->values[prop];
     ns_anim_chan *ch = chan_ensure(s, prop);
     if (cur && ch->current && cur == ch->current) return;
+    const ns_style *starting = ns_css_style_starting(s->node);
+    if (!starting) ch->starting_seen = NULL;
+    if (starting && starting != style && ch->starting_seen != starting) {
+        ch->starting_seen = starting;
+        ns_css_value_free(ch->last);
+        ch->last = ns_css_value_dup(starting->values[prop]);
+        ch->last_currentcolor = ns_style_prop_from_currentcolor(starting, prop);
+        ch->has_last = TRUE;
+    }
     if (!ch->has_last && s->prev_style && s->prev_style != style) {
         ch->last = ns_css_value_dup(s->prev_style->values[prop]);
         ch->last_currentcolor = ns_style_prop_from_currentcolor(s->prev_style, prop);
@@ -683,20 +942,21 @@ observe_transition_prop(ns_anim *a, ns_anim_state *s, const ns_style *style,
         }
         return;
     }
-    ns_css_value *cur_init = cur ? NULL : initial_value_for(prop);
-    ns_css_value *last_init = ch->last ? NULL : initial_value_for(prop);
-    const ns_css_value *cur_eff = cur ? cur : cur_init;
-    const ns_css_value *last_eff = ch->last ? ch->last : last_init;
+    ns_css_value *cur_eff = value_or_initial_used(prop, cur, style);
+    ns_css_value *last_eff = value_or_initial_used(prop, ch->last, style);
     gboolean can_run = e && cur_eff && last_eff &&
                        e->duration_ms + e->delay_ms > 0 &&
                        e->duration_ms >= 0 && !should_skip_motion() &&
                        (ch->active || a->active_count < NS_ANIM_MAX_ACTIVE);
     if (can_run) {
         const ns_css_value *from = ch->active ? ch->current : last_eff;
-        ns_css_value *probe = ns_css_value_interpolate(from, cur_eff, 0.0);
+        ns_css_value *probe = ns_css_value_interpolate_prop(prop, from, cur_eff, 0.0);
         gboolean interpolable = probe != NULL;
         ns_css_value_free(probe);
-        if (interpolable && ancestor_transitions_to(a, s->node, prop, cur_eff)) {
+        if (chan_start_keyword_size(a, s, ch, style, from, cur_eff, e,
+                                    now_us)) {
+        } else if (interpolable &&
+                   ancestor_transitions_to(a, s->node, prop, cur_eff)) {
             if (ch->active) chan_cancel(a, s, ch, now_us);
         } else if (interpolable) {
             chan_start(a, s, ch, from, cur_eff, e, now_us, FALSE);
@@ -708,8 +968,8 @@ observe_transition_prop(ns_anim *a, ns_anim_state *s, const ns_style *style,
     } else if (ch->active) {
         chan_cancel(a, s, ch, now_us);
     }
-    ns_css_value_free(cur_init);
-    ns_css_value_free(last_init);
+    ns_css_value_free(cur_eff);
+    ns_css_value_free(last_eff);
     ns_css_value_free(ch->last);
     ch->last = ns_css_value_dup(cur);
     ch->last_currentcolor = cur_currentcolor;
@@ -719,8 +979,6 @@ static void
 observe_transition(ns_anim *a, ns_anim_state *s, const ns_style *style,
                    const ns_css_anim_list *tv, gint64 now_us)
 {
-    gboolean has_list = tv->n > 0;
-    s->has_transition = has_list;
     const ns_css_anim_entry *by_prop[NS_CSS_PROP_COUNT];
     memset(by_prop, 0, sizeof by_prop);
     gboolean touched[NS_CSS_PROP_COUNT];
@@ -740,6 +998,11 @@ observe_transition(ns_anim *a, ns_anim_state *s, const ns_style *style,
         if (!prop_transitionable(p)) continue;
         by_prop[p] = e;
         if (!touched[p]) { touched[p] = TRUE; g_array_append_val(order, p); }
+    }
+    if ((by_prop[NS_CSS_WIDTH] || by_prop[NS_CSS_HEIGHT]) &&
+        style_interpolates_size_keywords(style)) {
+        s->watch_size = TRUE;
+        a->size_watch_any = TRUE;
     }
     for (guint i = 0; i < order->len; i++) {
         int p = g_array_index(order, int, i);
@@ -825,9 +1088,10 @@ run_cancel(ns_anim *a, ns_anim_state *s, ns_anim_run *r)
         r->name = NULL;
     }
     r->finished = FALSE;
-    r->started = FALSE;
     r->pending = FALSE;
     r->phase = NS_ANIM_PHASE_IDLE;
+    r->scroll_driven = FALSE;
+    r->tl_progress = -1;
     if (r->values) g_hash_table_remove_all(r->values);
     if (r->partials) g_hash_table_remove_all(r->partials);
 }
@@ -841,13 +1105,54 @@ run_configure(ns_anim_run *r, const ns_css_anim_entry *e)
     r->direction = e->direction;
     r->fill = e->fill;
     r->timing = e->timing;
+    r->timeline = e->timeline;
+    r->duration_auto = e->duration_auto;
+}
+
+static void
+run_load_keyframes(ns_anim *a, ns_anim_run *r, const ns_css_anim_entry *e,
+                   const ns_style *style)
+{
+    ns_css_keyframes_resolved_free(r->kf);
+    anim_stops_free(r->stops);
+    const ns_css_keyframes *gkf = g_hash_table_lookup(a->keyframes, e->name);
+    r->kf = gkf ? ns_css_keyframes_resolve(gkf, style->vars) : NULL;
+    r->stops = anim_stops_build(r->kf ? r->kf : gkf);
+    if (r->values) g_hash_table_remove_all(r->values);
+    if (r->partials) g_hash_table_remove_all(r->partials);
+}
+
+static void
+run_start_progress(ns_anim_state *s, ns_anim_run *r)
+{
+    r->active = FALSE;
+    r->pending = FALSE;
+    r->scroll_driven = TRUE;
+    r->tl_progress = -1;
+    r->generation = ++s->run_generation;
+}
+
+static gboolean
+entry_progress_based(const ns_css_anim_entry *e)
+{
+    return e->timeline.kind == NS_CSS_TIMELINE_SCROLL ||
+           e->timeline.kind == NS_CSS_TIMELINE_NAMED;
+}
+
+static gboolean
+run_matches_entry(const ns_anim_run *r, const ns_css_anim_entry *e)
+{
+    gboolean progress = entry_progress_based(e);
+    return r->name && strcmp(r->name, e->name) == 0 &&
+           progress == r->scroll_driven;
 }
 
 static void
 run_start(ns_anim *a, ns_anim_state *s, ns_anim_run *r,
           const ns_css_anim_entry *e, const ns_style *style, gint64 now_us)
 {
-    if (!r->active) {
+    gboolean progress = entry_progress_based(e);
+    if (!r->active && !progress) {
         if (a->active_count >= NS_ANIM_MAX_ACTIVE) return;
         a->active_count++;
     }
@@ -862,20 +1167,34 @@ run_start(ns_anim *a, ns_anim_state *s, ns_anim_run *r,
     r->css_paused = e->paused;
     r->api_override = FALSE;
     r->pending = !e->paused;
-    r->started = FALSE;
     r->finished = FALSE;
     r->phase = NS_ANIM_PHASE_IDLE;
     r->iters_emitted = 0;
     r->elapsed_base_ms = -e->delay_ms;
+    r->scroll_driven = FALSE;
     r->generation = ++s->run_generation;
-    ns_css_keyframes_resolved_free(r->kf);
-    anim_stops_free(r->stops);
-    const ns_css_keyframes *gkf = g_hash_table_lookup(a->keyframes, e->name);
-    r->kf = gkf ? ns_css_keyframes_resolve(gkf, style->vars) : NULL;
-    r->stops = anim_stops_build(r->kf ? r->kf : gkf);
-    if (r->values) g_hash_table_remove_all(r->values);
+    run_load_keyframes(a, r, e, style);
+    if (progress) {
+        run_start_progress(s, r);
+        return;
+    }
     advance_run(a, r, now_us);
     run_emit_progress(a, s, r, now_us);
+}
+
+static int composite_from_name(const char *name, int fallback);
+
+static int
+composition_for(const ns_style *style, int index)
+{
+    const ns_css_value *v = style ? style->values[NS_CSS_ANIMATION_COMPOSITION] : NULL;
+    if (!v || v->kind != NS_CSS_V_KEYWORD || !v->u.keyword) return NS_ANIM_COMPOSITE_REPLACE;
+    char **items = g_strsplit(v->u.keyword, ",", -1);
+    int n = (int)g_strv_length(items);
+    int c = n > 0 ? composite_from_name(items[index % n], NS_ANIM_COMPOSITE_REPLACE)
+                  : NS_ANIM_COMPOSITE_REPLACE;
+    g_strfreev(items);
+    return c;
 }
 
 static void
@@ -907,7 +1226,8 @@ observe_animation(ns_anim *a, ns_anim_state *s, const ns_style *style,
             g_free(r->cancelled_name);
             r->cancelled_name = NULL;
         }
-        if (r->name && strcmp(r->name, e->name) == 0) {
+        r->composite = composition_for(style, i);
+        if (run_matches_entry(r, e)) {
             run_configure(r, e);
             if (e->paused != r->css_paused && !r->api_override)
                 run_set_paused(r, e->paused, now_us);
@@ -934,23 +1254,20 @@ static gboolean
 ancestor_hidden(GHashTable *styles, const ns_node *dom)
 {
     if (!styles) return FALSE;
-    for (const ns_node *p = dom->parent; p; p = p->parent) {
+    int hops = 0;
+    for (const ns_node *n = dom; n && hops++ < 4096;) {
+        if (ns_layout_node_unslotted(n)) return TRUE;
+        const ns_node *p = ns_layout_flat_parent(n);
+        if (!p) break;
         const ns_style *ps = g_hash_table_lookup(styles, p);
         if (ps && ns_display_is_none(ns_css_display_of(ps))) return TRUE;
+        n = p;
     }
     return FALSE;
 }
 
-static void
-anim_observe_one(ns_anim *a, const ns_node *dom, const ns_style *style,
-                 gint64 now_us, GHashTable *styles);
-
-void
-ns_anim_observe(ns_anim *a, const ns_node *dom,
-                const ns_style *style, gint64 now_us)
-{
-    anim_observe_one(a, dom, style, now_us, NULL);
-}
+static void anim_resolve_timelines(ns_css_anim_list *av, GHashTable *styles,
+                                   const ns_node *dom, const ns_style *style);
 
 static void
 anim_observe_one(ns_anim *a, const ns_node *dom, const ns_style *style,
@@ -959,10 +1276,12 @@ anim_observe_one(ns_anim *a, const ns_node *dom, const ns_style *style,
     if (!a || !dom || !style) return;
     if (a->now_us == 0 || g_hash_table_size(a->active) == 0) a->now_us = now_us;
     now_us = a->now_us;
+    ns_anim_state *s = g_hash_table_lookup(a->states, dom);
+    if (s && s->prev_style == style && !state_is_active(s)) return;
     ns_css_anim_list tv, av;
     ns_css_anim_effective(style, FALSE, &tv);
     ns_css_anim_effective(style, TRUE, &av);
-    ns_anim_state *s = g_hash_table_lookup(a->states, dom);
+    anim_resolve_timelines(&av, styles, dom, style);
     if (!s) {
         if (tv.n == 0 && av.n == 0) {
             ns_css_anim_list_clear(&tv);
@@ -971,7 +1290,9 @@ anim_observe_one(ns_anim *a, const ns_node *dom, const ns_style *style,
         }
         s = state_for(a, dom);
     }
-    if (ns_display_is_none(ns_css_display_of(style)) || ancestor_hidden(styles, dom)) {
+    s->unrendered = ns_display_is_none(ns_css_display_of(style)) ||
+                    ancestor_hidden(styles, dom);
+    if (s->unrendered) {
         ns_css_anim_list_clear(&tv);
         ns_css_anim_list_clear(&av);
         tv.n = 0;
@@ -1017,18 +1338,30 @@ observe_item_cmp(gconstpointer x, gconstpointer y)
     return p->depth - q->depth;
 }
 
+static void anim_scroll_bind(ns_anim *a, GHashTable *styles);
+
 void
 ns_anim_observe_all(ns_anim *a, GHashTable *styles, gint64 now_us)
 {
     if (!a || !styles) return;
-    GArray *items = g_array_sized_new(FALSE, FALSE, sizeof(ns_anim_observe_item),
-                                      g_hash_table_size(styles));
+    if (a->now_us == 0 || g_hash_table_size(a->active) == 0) a->now_us = now_us;
+    GArray *items = g_array_new(FALSE, FALSE, sizeof(ns_anim_observe_item));
     GHashTableIter it;
     gpointer key, val;
+    gboolean have_states = g_hash_table_size(a->states) > 0;
     g_hash_table_iter_init(&it, styles);
     while (g_hash_table_iter_next(&it, &key, &val)) {
+        const ns_anim_state *s = have_states
+            ? g_hash_table_lookup(a->states, key) : NULL;
+        if (s ? s->prev_style == val && !state_is_active(s)
+              : !ns_css_style_may_animate(val))
+            continue;
         ns_anim_observe_item item = { key, val, node_depth(key) };
         g_array_append_val(items, item);
+    }
+    for (guint i = 0; i < items->len; i++) {
+        ns_anim_observe_item *item = &g_array_index(items, ns_anim_observe_item, i);
+        item->style = ns_style_unshare(styles, item->node, (ns_style *)item->style);
     }
     g_array_sort(items, observe_item_cmp);
     for (guint i = 0; i < items->len; i++) {
@@ -1037,6 +1370,7 @@ ns_anim_observe_all(ns_anim *a, GHashTable *styles, gint64 now_us)
     }
     g_array_free(items, TRUE);
     ns_anim_prune(a, styles);
+    anim_scroll_bind(a, styles);
     ns_anim_apply(a, styles);
 }
 
@@ -1050,35 +1384,60 @@ style_set_value(ns_style *st, int prop, ns_css_value *v)
 }
 
 static void
-apply_propagate(GHashTable *styles, const ns_node *node, int prop,
-                const ns_css_value *base, ns_css_value *current)
+apply_propagate_pseudos(ns_style *st, int prop, const ns_css_value *base,
+                        ns_css_value *current)
 {
-    for (const ns_node *c = node->first_child; c; c = c->next_sibling) {
-        ns_style *st = g_hash_table_lookup(styles, c);
-        if (!st) continue;
-        if (st->values[prop] != base) continue;
-        style_set_value(st, prop, current);
-        apply_propagate(styles, c, prop, base, current);
-    }
+    ns_style *const pseudos[] = {
+        st->before, st->after, st->first_letter, st->first_line,
+        st->placeholder, st->selection, st->marker, st->backdrop,
+        st->file_selector_button, st->progress_value,
+        st->hidden_before, st->hidden_after,
+    };
+    for (gsize i = 0; i < G_N_ELEMENTS(pseudos); i++)
+        if (pseudos[i] && pseudos[i]->values[prop] == base)
+            style_set_value(pseudos[i], prop, current);
 }
 
 static void
+apply_propagate(GHashTable *styles, const ns_node *node, int prop,
+                const ns_css_value *base, ns_css_value *current)
+{
+    const ns_node *c = node->first_child;
+    while (c) {
+        ns_style *st = g_hash_table_lookup(styles, c);
+        gboolean inherits = st && st->values[prop] == base;
+        if (inherits) {
+            st = ns_style_unshare(styles, c, st);
+            style_set_value(st, prop, current);
+            apply_propagate_pseudos(st, prop, base, current);
+        }
+        c = ns_node_next_in_subtree(c, node, inherits);
+    }
+}
+
+static gboolean
 apply_animated_value(GHashTable *styles, ns_anim_state *s, ns_style *st,
                      int prop, ns_css_value *current)
 {
-    if (prop < 0 || prop >= NS_CSS_PROP_COUNT || !current) return;
+    if (prop < 0 || prop >= NS_CSS_PROP_COUNT || !current) return FALSE;
     ns_css_value *base = st->values[prop];
-    if (base == current) return;
+    if (base == current) return FALSE;
     if (!s->base_values)
         s->base_values = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL,
                                                (GDestroyNotify)ns_css_value_free);
     if (!g_hash_table_contains(s->base_values, GINT_TO_POINTER(prop)))
         g_hash_table_insert(s->base_values, GINT_TO_POINTER(prop),
-                            base ? ns_css_value_dup(base) : g_new0(ns_css_value, 1));
-    st->values[prop] = ns_css_value_dup(current);
-    if (base && ns_css_prop_inherits(prop))
-        apply_propagate(styles, s->node, prop, base, current);
+                            base ? ns_css_value_dup(base)
+                                 : ns_css_value_new(NS_CSS_V_KEYWORD));
+    ns_css_value *resolved = ns_css_value_dup(current);
+    ns_css_value_absolutize(resolved, prop, st);
+    st->values[prop] = resolved;
+    if (base && ns_css_prop_inherits(prop)) {
+        apply_propagate_pseudos(st, prop, base, resolved);
+        apply_propagate(styles, s->node, prop, base, resolved);
+    }
     ns_css_value_free(base);
+    return TRUE;
 }
 
 const ns_css_value *
@@ -1091,7 +1450,59 @@ ns_anim_base_value(ns_anim *a, const ns_node *node, int prop)
     return v && v->kind == 0 && !v->u.keyword ? NULL : v;
 }
 
-void
+static gboolean value_is_wide_keyword(const ns_css_value *v);
+
+static ns_css_value *
+resolve_wide_keyword(const ns_css_value *v, int prop, GHashTable *styles,
+                     const ns_node *node, const ns_css_value *under)
+{
+    if (!value_is_wide_keyword(v)) return ns_css_value_dup((ns_css_value *)v);
+    const char *k = v->u.keyword;
+    gboolean unset = strcmp(k, "unset") == 0;
+    if (strcmp(k, "inherit") == 0 || (unset && ns_css_prop_inherits(prop))) {
+        const ns_style *ps = node && node->parent
+            ? g_hash_table_lookup(styles, node->parent) : NULL;
+        if (ps && ps->values[prop]) return ns_css_value_dup(ps->values[prop]);
+    }
+    if (strcmp(k, "inherit") == 0 || strcmp(k, "initial") == 0 || unset) {
+        ns_css_value *init = initial_value_for(prop);
+        return init ? init : ns_css_value_dup((ns_css_value *)v);
+    }
+    return under ? ns_css_value_dup((ns_css_value *)under) : NULL;
+}
+
+static ns_css_value *
+resolve_stop_value(const ns_css_value *v, int prop, GHashTable *styles,
+                   const ns_node *node, const ns_css_value *under, const ns_style *st)
+{
+    if (prop == NS_CSS_COLOR && ns_css_keyword_is(v, "currentcolor")) {
+        const ns_style *ps = node && node->parent
+            ? g_hash_table_lookup(styles, node->parent) : NULL;
+        if (ps && ps->values[NS_CSS_COLOR] &&
+            !ns_css_keyword_is(ps->values[NS_CSS_COLOR], "currentcolor"))
+            return ns_css_value_dup(ps->values[NS_CSS_COLOR]);
+        return initial_value_for(NS_CSS_COLOR);
+    }
+    return currentcolor_used(prop, resolve_wide_keyword(v, prop, styles, node, under), st);
+}
+
+static gboolean
+value_needs_element(const ns_css_value *v)
+{
+    return value_is_wide_keyword(v) || ns_css_keyword_is(v, "currentcolor");
+}
+
+static ns_css_value *
+composite_onto(int prop, const ns_css_value *under, const ns_css_value *v, int composite)
+{
+    if (!v) return NULL;
+    if (composite == NS_ANIM_COMPOSITE_REPLACE || !under) return ns_css_value_dup(v);
+    ns_css_value *out = ns_css_value_composite(prop, under, v,
+                                               composite == NS_ANIM_COMPOSITE_ACCUMULATE);
+    return out ? out : ns_css_value_dup(v);
+}
+
+static void
 ns_anim_apply(ns_anim *a, GHashTable *styles)
 {
     if (!a || !styles) return;
@@ -1102,12 +1513,15 @@ ns_anim_apply(ns_anim *a, GHashTable *styles)
         ns_anim_state *s = val;
         ns_style *st = g_hash_table_lookup(styles, key);
         if (!st) continue;
+        st = ns_style_unshare(styles, key, st);
+        gboolean mutated = FALSE;
         if (s->base_values) g_hash_table_remove_all(s->base_values);
         if (s->chans)
             for (guint i = 0; i < s->chans->len; i++) {
                 ns_anim_chan *ch = s->chans->pdata[i];
                 if (ch->active && ch->current)
-                    apply_animated_value(styles, s, st, ch->prop, ch->current);
+                    mutated |= apply_animated_value(styles, s, st, ch->prop,
+                                                    ch->current);
             }
         for (int w = 0; w < 2; w++) {
             GPtrArray *runs = state_runs(s, w);
@@ -1125,13 +1539,26 @@ ns_anim_apply(ns_anim *a, GHashTable *styles)
                             ? g_hash_table_lookup(s->base_values, pk) : NULL;
                         if (base && base->kind == 0 && !base->u.keyword) base = NULL;
                         if (!base) base = st->values[prop];
-                        ns_css_value *init = base ? NULL : initial_value_for(prop);
-                        const ns_css_value *from = pa->from ? pa->from : (base ? base : init);
-                        const ns_css_value *to = pa->to ? pa->to : (base ? base : init);
+                        ns_css_value *init = value_or_initial_used(prop, base, st);
+                        const ns_css_value *under = init;
+                        ns_css_value *rfrom = pa->from
+                            ? resolve_stop_value(pa->from, prop, styles, s->node, under, st) : NULL;
+                        ns_css_value *rto = pa->to
+                            ? resolve_stop_value(pa->to, prop, styles, s->node, under, st) : NULL;
+                        ns_css_value *cfrom = composite_onto(prop, under, rfrom,
+                                                             pa->from_composite);
+                        ns_css_value *cto = composite_onto(prop, under, rto, pa->to_composite);
+                        ns_css_value_free(rfrom);
+                        ns_css_value_free(rto);
+                        const ns_css_value *from = cfrom ? cfrom : under;
+                        const ns_css_value *to = cto ? cto : under;
                         ns_css_value *out = from && to
-                            ? ns_css_value_interpolate(from, to, pa->t) : NULL;
+                            ? ns_css_value_interpolate_prop(prop, from, to, pa->t) : NULL;
+                        ns_css_value_clamp_animated(prop, out);
                         if (!out && from && to)
                             out = ns_css_value_dup(pa->t < 0.5 ? from : to);
+                        ns_css_value_free(cfrom);
+                        ns_css_value_free(cto);
                         ns_css_value_free(init);
                         if (out) g_hash_table_insert(r->values, pk, out);
                     }
@@ -1141,9 +1568,11 @@ ns_anim_apply(ns_anim *a, GHashTable *styles)
                 gpointer vk, vv;
                 g_hash_table_iter_init(&vit, r->values);
                 while (g_hash_table_iter_next(&vit, &vk, &vv))
-                    apply_animated_value(styles, s, st, GPOINTER_TO_INT(vk), vv);
+                    mutated |= apply_animated_value(styles, s, st,
+                                                    GPOINTER_TO_INT(vk), vv);
             }
         }
+        ns_css_incremental_exclude(key, mutated);
     }
 }
 
@@ -1185,13 +1614,12 @@ advance_chan(ns_anim *a, ns_anim_state *s, ns_anim_chan *ch, gint64 now_us)
     int cur = chan_phase_at(ch, elapsed);
     chan_emit_phase(a, s, ch, cur);
     if (cur == NS_ANIM_PHASE_BEFORE) {
-        if (ch->current != ch->from) {
-            ns_css_value_free(ch->current);
-            ch->current = ns_css_value_dup(ch->from);
-        }
-        return TRUE;
+        if (ch->current == ch->from) return FALSE;
+        gboolean moved = !ns_css_value_equal(ch->current, ch->from);
+        ns_css_value_free(ch->current);
+        ch->current = ns_css_value_dup(ch->from);
+        return moved;
     }
-    ch->started = TRUE;
     if (cur == NS_ANIM_PHASE_AFTER) {
         ns_css_value_free(ch->current);
         ch->current = ns_css_value_dup(ch->to);
@@ -1206,11 +1634,12 @@ advance_chan(ns_anim *a, ns_anim_state *s, ns_anim_chan *ch, gint64 now_us)
     double eased = timing_apply(ch->timing, t);
     ns_css_value *next = ch->discrete
         ? ns_css_value_dup(eased < 0.5 ? ch->from : ch->to)
-        : ns_css_value_interpolate(ch->from, ch->to, eased);
+        : ns_css_value_interpolate_prop(ch->prop, ch->from, ch->to, eased);
     if (!next) next = ns_css_value_dup(eased < 0.5 ? ch->from : ch->to);
+    gboolean moved = !ch->current || !ns_css_value_equal(ch->current, next);
     ns_css_value_free(ch->current);
     ch->current = next;
-    return TRUE;
+    return moved;
 }
 
 static const ns_css_value *
@@ -1223,6 +1652,37 @@ stop_value(const ns_anim_kf_stop *st, int prop)
         if ((int)d->prop == prop) found = d->value;
     }
     return found;
+}
+
+static int
+composite_from_name(const char *name, int fallback)
+{
+    if (!name) return fallback;
+    while (*name == ' ') name++;
+    if (g_ascii_strncasecmp(name, "add", 3) == 0) return NS_ANIM_COMPOSITE_ADD;
+    if (g_ascii_strncasecmp(name, "accumulate", 10) == 0)
+        return NS_ANIM_COMPOSITE_ACCUMULATE;
+    if (g_ascii_strncasecmp(name, "replace", 7) == 0)
+        return NS_ANIM_COMPOSITE_REPLACE;
+    return fallback;
+}
+
+static gboolean
+value_is_wide_keyword(const ns_css_value *v)
+{
+    if (!v || v->kind != NS_CSS_V_KEYWORD || !v->u.keyword) return FALSE;
+    const char *k = v->u.keyword;
+    return strcmp(k, "initial") == 0 || strcmp(k, "inherit") == 0 ||
+           strcmp(k, "unset") == 0 || strcmp(k, "revert") == 0 ||
+           strcmp(k, "revert-layer") == 0;
+}
+
+static int
+stop_composite(const ns_anim_kf_stop *st, int fallback)
+{
+    const ns_css_value *v = stop_value(st, NS_CSS_ANIMATION_COMPOSITION);
+    if (!v || v->kind != NS_CSS_V_KEYWORD) return fallback;
+    return composite_from_name(v->u.keyword, fallback);
 }
 
 static gboolean
@@ -1266,26 +1726,73 @@ run_sample_at(ns_anim_run *r, double progress)
             seen[prop] = TRUE;
             if (!prop_animatable(prop)) continue;
             const ns_anim_kf_stop *prev = NULL, *next = NULL;
+            const ns_anim_kf_stop *first = NULL, *second = NULL;
+            const ns_anim_kf_stop *penult = NULL, *last = NULL;
             for (guint k = 0; k < r->stops->len; k++) {
                 const ns_anim_kf_stop *c = &g_array_index(r->stops, ns_anim_kf_stop, k);
                 if (!stop_value(c, prop)) continue;
                 if (c->pct <= pct) prev = c;
                 if (c->pct > pct && !next) next = c;
+                if (!first) first = c;
+                else if (!second) second = c;
+                penult = last;
+                last = c;
+            }
+            if (r->is_script && pct < 0 && first && second &&
+                first->pct <= 1e-9) {
+                prev = first;
+                next = second;
+            } else if (r->is_script && pct > 100.0 && last && penult &&
+                       last->pct >= 100.0 - 1e-9) {
+                prev = penult;
+                next = last;
             }
             ns_css_value *out = NULL;
             if (prev && next && prev != next) {
                 double range = next->pct - prev->pct;
                 double t = range > 0 ? (pct - prev->pct) / range : 0;
-                if (!r->is_script) {
-                    ns_css_timing tm;
-                    if (!stop_timing(prev, &tm)) tm = r->timing;
-                    t = timing_apply(tm, t);
+                ns_css_timing tm;
+                if (stop_timing(prev, &tm)) t = timing_apply(tm, t);
+                else if (!r->is_script) t = timing_apply(r->timing, t);
+                int from_comp = stop_composite(prev, r->composite);
+                int to_comp = stop_composite(next, r->composite);
+                if (from_comp != NS_ANIM_COMPOSITE_REPLACE ||
+                    to_comp != NS_ANIM_COMPOSITE_REPLACE ||
+                    value_needs_element(stop_value(prev, prop)) ||
+                    value_needs_element(stop_value(next, prop))) {
+                    ns_anim_partial *pa = g_new0(ns_anim_partial, 1);
+                    pa->from = ns_css_value_dup(stop_value(prev, prop));
+                    pa->to = ns_css_value_dup(stop_value(next, prop));
+                    pa->t = t;
+                    pa->from_composite = from_comp;
+                    pa->to_composite = to_comp;
+                    g_hash_table_insert(r->partials, GINT_TO_POINTER(prop), pa);
+                    continue;
                 }
-                out = ns_css_value_interpolate(stop_value(prev, prop),
-                                               stop_value(next, prop), t);
+                out = ns_css_value_interpolate_prop(prop, stop_value(prev, prop),
+                                                    stop_value(next, prop), t);
+                ns_css_value_clamp_animated(prop, out);
                 if (!out)
                     out = ns_css_value_dup(t < 0.5 ? stop_value(prev, prop)
                                                    : stop_value(next, prop));
+            } else if (prev && prev->pct >= 100.0 - 1e-9 &&
+                       (stop_composite(prev, r->composite) != NS_ANIM_COMPOSITE_REPLACE ||
+                        value_needs_element(stop_value(prev, prop)))) {
+                ns_anim_partial *pa = g_new0(ns_anim_partial, 1);
+                pa->from = ns_css_value_dup(stop_value(prev, prop));
+                pa->to = ns_css_value_dup(stop_value(prev, prop));
+                pa->from_composite = pa->to_composite =
+                    stop_composite(prev, r->composite);
+                g_hash_table_insert(r->partials, GINT_TO_POINTER(prop), pa);
+            } else if (next && next->pct <= 1e-9 && !prev &&
+                       (stop_composite(next, r->composite) != NS_ANIM_COMPOSITE_REPLACE ||
+                        value_needs_element(stop_value(next, prop)))) {
+                ns_anim_partial *pa = g_new0(ns_anim_partial, 1);
+                pa->from = ns_css_value_dup(stop_value(next, prop));
+                pa->to = ns_css_value_dup(stop_value(next, prop));
+                pa->from_composite = pa->to_composite =
+                    stop_composite(next, r->composite);
+                g_hash_table_insert(r->partials, GINT_TO_POINTER(prop), pa);
             } else if (prev && prev->pct >= 100.0 - 1e-9) {
                 out = ns_css_value_dup(stop_value(prev, prop));
             } else if (next && next->pct <= 1e-9) {
@@ -1294,17 +1801,17 @@ run_sample_at(ns_anim_run *r, double progress)
                 double lo = prev ? prev->pct : 0.0;
                 double hi = next ? next->pct : 100.0;
                 double t = hi > lo ? (pct - lo) / (hi - lo) : 0;
-                if (!r->is_script && prev) {
-                    ns_css_timing tm;
-                    if (!stop_timing(prev, &tm)) tm = r->timing;
-                    t = timing_apply(tm, t);
-                } else if (!r->is_script) {
-                    t = timing_apply(r->timing, t);
-                }
+                ns_css_timing tm;
+                if (prev && stop_timing(prev, &tm)) t = timing_apply(tm, t);
+                else if (!r->is_script) t = timing_apply(r->timing, t);
                 ns_anim_partial *pa = g_new0(ns_anim_partial, 1);
                 pa->from = prev ? ns_css_value_dup(stop_value(prev, prop)) : NULL;
                 pa->to = next ? ns_css_value_dup(stop_value(next, prop)) : NULL;
                 pa->t = t;
+                pa->from_composite = prev ? stop_composite(prev, r->composite)
+                                          : NS_ANIM_COMPOSITE_REPLACE;
+                pa->to_composite = next ? stop_composite(next, r->composite)
+                                        : NS_ANIM_COMPOSITE_REPLACE;
                 g_hash_table_insert(r->partials, GINT_TO_POINTER(prop), pa);
             }
             if (out) g_hash_table_insert(r->values, GINT_TO_POINTER(prop), out);
@@ -1335,10 +1842,71 @@ run_last_iteration(const ns_anim_run *r)
 }
 
 static double
+run_end_progress(const ns_anim_run *r)
+{
+    int last = run_last_iteration(r);
+    double raw_end = isfinite(r->iterations) ? r->iterations - last : 1.0;
+    return directed_progress(last, CLAMP(raw_end, 0.0, 1.0), r->direction);
+}
+
+static double
 run_active_ms(const ns_anim_run *r)
 {
     if (!isfinite(r->iterations)) return INFINITY;
     return r->duration_ms * r->iterations;
+}
+
+static gboolean
+values_tables_equal(GHashTable *a, GHashTable *b)
+{
+    guint na = a ? g_hash_table_size(a) : 0;
+    guint nb = b ? g_hash_table_size(b) : 0;
+    if (na != nb) return FALSE;
+    if (na == 0) return TRUE;
+    GHashTableIter it;
+    gpointer key, val;
+    g_hash_table_iter_init(&it, a);
+    while (g_hash_table_iter_next(&it, &key, &val)) {
+        const ns_css_value *other = g_hash_table_lookup(b, key);
+        if (!other || !ns_css_value_equal(val, other)) return FALSE;
+    }
+    return TRUE;
+}
+
+static gboolean
+partials_tables_equal(GHashTable *a, GHashTable *b)
+{
+    guint na = a ? g_hash_table_size(a) : 0;
+    guint nb = b ? g_hash_table_size(b) : 0;
+    if (na != nb) return FALSE;
+    if (na == 0) return TRUE;
+    GHashTableIter it;
+    gpointer key, val;
+    g_hash_table_iter_init(&it, a);
+    while (g_hash_table_iter_next(&it, &key, &val)) {
+        const ns_anim_partial *p = val;
+        const ns_anim_partial *q = g_hash_table_lookup(b, key);
+        if (!q || p->t != q->t ||
+            !ns_css_value_equal(p->from, q->from) ||
+            !ns_css_value_equal(p->to, q->to))
+            return FALSE;
+    }
+    return TRUE;
+}
+
+static gboolean
+run_resample(ns_anim_run *r, double progress)
+{
+    GHashTable *old_values = r->values;
+    GHashTable *old_partials = r->partials;
+    r->values = NULL;
+    r->partials = NULL;
+    run_sample_at(r, progress);
+    gboolean moved = !values_tables_equal(old_values, r->values) ||
+                     !partials_tables_equal(old_partials, r->partials);
+    if (old_values) g_hash_table_destroy(old_values);
+    if (old_partials) g_hash_table_destroy(old_partials);
+    return moved;
 }
 
 static gboolean
@@ -1354,8 +1922,7 @@ advance_run(ns_anim *a, ns_anim_run *r, gint64 now_us)
             if (r->partials) g_hash_table_remove_all(r->partials);
             return FALSE;
         }
-        run_sample_at(r, directed_progress(0, 0.0, r->direction));
-        return TRUE;
+        return run_resample(r, directed_progress(0, 0.0, r->direction));
     }
     double active = run_active_ms(r);
     if (r->duration_ms <= 0 || (isfinite(active) && elapsed >= active)) {
@@ -1371,19 +1938,14 @@ advance_run(ns_anim *a, ns_anim_run *r, gint64 now_us)
             if (r->partials) g_hash_table_remove_all(r->partials);
             return TRUE;
         }
-        int last = run_last_iteration(r);
-        double raw_end = isfinite(r->iterations) ? r->iterations - last : 1.0;
-        if (raw_end < 0) raw_end = 0;
-        if (raw_end > 1) raw_end = 1;
-        run_sample_at(r, directed_progress(last, raw_end, r->direction));
+        run_sample_at(r, run_end_progress(r));
         return TRUE;
     }
     double iter_d = elapsed / r->duration_ms;
     if (iter_d > 1e9) iter_d = 1e9;
     int iter = (int)iter_d;
     double raw = fmod(elapsed, r->duration_ms) / r->duration_ms;
-    run_sample_at(r, directed_progress(iter, raw, r->direction));
-    return TRUE;
+    return run_resample(r, directed_progress(iter, raw, r->direction));
 }
 
 static void
@@ -1421,20 +1983,17 @@ run_emit_progress(ns_anim *a, ns_anim_state *s, ns_anim_run *r, gint64 now_us)
         if (cur == NS_ANIM_PHASE_ACTIVE) {
             anim_emit(a, s->node, "animationstart", r->name,
                       old == NS_ANIM_PHASE_AFTER ? end_el : start_el);
-            r->started = TRUE;
             r->iters_emitted = (int)MIN(el / MAX(r->duration_ms, 1e-9), 1e9);
             if (old == NS_ANIM_PHASE_AFTER) r->iters_emitted = run_last_iteration(r);
         } else if (cur == NS_ANIM_PHASE_AFTER) {
             if (old != NS_ANIM_PHASE_ACTIVE)
                 anim_emit(a, s->node, "animationstart", r->name, start_el);
             anim_emit(a, s->node, "animationend", r->name, end_el);
-            r->started = FALSE;
         } else if (cur == NS_ANIM_PHASE_BEFORE) {
             if (old == NS_ANIM_PHASE_AFTER)
                 anim_emit(a, s->node, "animationstart", r->name, end_el);
             if (old != NS_ANIM_PHASE_IDLE)
                 anim_emit(a, s->node, "animationend", r->name, 0.0);
-            r->started = FALSE;
         }
         r->phase = cur;
         return;
@@ -1463,6 +2022,7 @@ ns_anim_tick(ns_anim *a, gint64 now_us)
     g_hash_table_iter_init(&it, a->active);
     while (g_hash_table_iter_next(&it, &key, &val)) {
         ns_anim_state *s = key;
+        gboolean visible = !s->unrendered;
         if (s->chans)
             for (guint i = 0; i < s->chans->len; i++) {
                 ns_anim_chan *ch = s->chans->pdata[i];
@@ -1471,7 +2031,7 @@ ns_anim_tick(ns_anim *a, gint64 now_us)
                     ch->pending = FALSE;
                     ch->start_us = now_us;
                 }
-                if (advance_chan(a, s, ch, now_us)) any = TRUE;
+                if (advance_chan(a, s, ch, now_us) && visible) any = TRUE;
             }
         for (int w = 0; w < 2; w++) {
             GPtrArray *runs = state_runs(s, w);
@@ -1483,7 +2043,7 @@ ns_anim_tick(ns_anim *a, gint64 now_us)
                     r->pending = FALSE;
                     r->start_us = now_us;
                 }
-                if (advance_run(a, r, now_us)) any = TRUE;
+                if (advance_run(a, r, now_us) && visible) any = TRUE;
                 run_emit_progress(a, s, r, now_us);
             }
         }
@@ -1492,10 +2052,76 @@ ns_anim_tick(ns_anim *a, gint64 now_us)
     return any;
 }
 
+static gboolean
+anim_has_time_runs(const ns_anim *a)
+{
+    return a && a->active && g_hash_table_size(a->active) > 0;
+}
+
+static gint64
+unrendered_run_due_us(const ns_anim_run *r, gint64 now_us)
+{
+    if (!r->active || r->paused || !r->name) return -1;
+    if (r->pending) return now_us;
+    double end_ms = r->delay_ms + run_active_ms(r);
+    if (!isfinite(end_ms)) return -1;
+    return (gint64)ceil(r->start_us + end_ms * 1000.0);
+}
+
+static gint64
+unrendered_state_due_us(const ns_anim_state *s, gint64 now_us)
+{
+    gint64 due = -1;
+    for (int w = 0; w < 2; w++) {
+        GPtrArray *runs = state_runs(s, w);
+        if (!runs) continue;
+        for (guint i = 0; i < runs->len; i++) {
+            gint64 d = unrendered_run_due_us(runs->pdata[i], now_us);
+            if (d >= 0 && (due < 0 || d < due)) due = d;
+        }
+    }
+    return due;
+}
+
+gboolean
+ns_anim_needs_frames(const ns_anim *a)
+{
+    if (!a) return FALSE;
+    if (a->scroll_sync) return TRUE;
+    if (!anim_has_time_runs(a)) return FALSE;
+    GHashTableIter it;
+    gpointer key, val;
+    g_hash_table_iter_init(&it, a->active);
+    while (g_hash_table_iter_next(&it, &key, &val)) {
+        const ns_anim_state *s = key;
+        if (!s->unrendered) return TRUE;
+    }
+    return FALSE;
+}
+
+gint64
+ns_anim_next_due_us(const ns_anim *a, gint64 now_us)
+{
+    if (!anim_has_time_runs(a)) return -1;
+    gint64 due = -1;
+    GHashTableIter it;
+    gpointer key, val;
+    g_hash_table_iter_init(&it, a->active);
+    while (g_hash_table_iter_next(&it, &key, &val)) {
+        const ns_anim_state *s = key;
+        if (!s->unrendered) return now_us;
+        gint64 d = unrendered_state_due_us(s, now_us);
+        if (d >= 0 && (due < 0 || d < due)) due = d;
+    }
+    return due;
+}
+
 gboolean
 ns_anim_has_active(const ns_anim *a)
 {
-    return a && a->active && g_hash_table_size(a->active) > 0;
+    if (!a) return FALSE;
+    return ns_anim_needs_frames(a) ||
+           ns_anim_next_due_us(a, g_get_monotonic_time()) >= 0;
 }
 
 static gboolean
@@ -1505,8 +2131,21 @@ anim_prop_needs_relayout(int prop)
            prop != NS_CSS_COLOR && prop != NS_CSS_BACKGROUND_COLOR;
 }
 
-gboolean
-ns_anim_needs_layout(const ns_anim *a)
+static gboolean
+anim_prop_paint_only(int prop)
+{
+    return prop == NS_CSS_OPACITY || prop == NS_CSS_COLOR ||
+           prop == NS_CSS_BACKGROUND_COLOR;
+}
+
+static gboolean
+anim_prop_moves_boxes(int prop)
+{
+    return !anim_prop_paint_only(prop);
+}
+
+static gboolean
+anim_any_active_prop(const ns_anim *a, gboolean (*match)(int prop))
 {
     if (!a || !a->active) return FALSE;
     GHashTableIter it;
@@ -1514,10 +2153,11 @@ ns_anim_needs_layout(const ns_anim *a)
     g_hash_table_iter_init(&it, a->active);
     while (g_hash_table_iter_next(&it, &key, &val)) {
         const ns_anim_state *s = key;
+        if (s->unrendered) continue;
         if (s->chans)
             for (guint i = 0; i < s->chans->len; i++) {
                 const ns_anim_chan *ch = s->chans->pdata[i];
-                if (ch->active && anim_prop_needs_relayout(ch->prop))
+                if (ch->active && match(ch->prop))
                     return TRUE;
             }
         for (int w = 0; w < 2; w++) {
@@ -1530,16 +2170,464 @@ ns_anim_needs_layout(const ns_anim *a)
                 if (r->partials) {
                     g_hash_table_iter_init(&vit, r->partials);
                     while (g_hash_table_iter_next(&vit, &vk, &vv))
-                        if (anim_prop_needs_relayout(GPOINTER_TO_INT(vk))) return TRUE;
+                        if (match(GPOINTER_TO_INT(vk))) return TRUE;
                 }
                 if (!r->values) continue;
                 g_hash_table_iter_init(&vit, r->values);
                 while (g_hash_table_iter_next(&vit, &vk, &vv))
-                    if (anim_prop_needs_relayout(GPOINTER_TO_INT(vk))) return TRUE;
+                    if (match(GPOINTER_TO_INT(vk))) return TRUE;
             }
         }
     }
     return FALSE;
+}
+
+gboolean
+ns_anim_needs_layout(const ns_anim *a)
+{
+    return anim_any_active_prop(a, anim_prop_needs_relayout);
+}
+
+gboolean
+ns_anim_paint_only(const ns_anim *a)
+{
+    return anim_has_time_runs(a) &&
+           !anim_any_active_prop(a, anim_prop_moves_boxes);
+}
+
+static gboolean
+overflow_kw_container(const char *kw)
+{
+    return kw && g_ascii_strcasecmp(kw, "visible") != 0 &&
+           g_ascii_strcasecmp(kw, "clip") != 0;
+}
+
+static gboolean
+display_can_scroll(const ns_style *st)
+{
+    ns_display d = ns_css_display_of(st);
+    gboolean plain_inline = d.internal == NS_DISPLAY_INTERNAL_NONE &&
+                            d.outer == NS_DISPLAY_OUTER_INLINE &&
+                            d.inner == NS_DISPLAY_INNER_FLOW;
+    return d.box == NS_DISPLAY_BOX_NORMAL && !plain_inline;
+}
+
+static gboolean
+style_is_scroll_container(const ns_style *st)
+{
+    return st && display_can_scroll(st) &&
+           (overflow_kw_container(ns_style_overflow_keyword(st, NS_CSS_OVERFLOW_X)) ||
+            overflow_kw_container(ns_style_overflow_keyword(st, NS_CSS_OVERFLOW_Y)));
+}
+
+static gboolean
+node_is_root_element(const ns_node *n)
+{
+    return !n->parent || n->parent->kind != NS_NODE_ELEMENT;
+}
+
+static gboolean
+node_overflow_to_viewport(GHashTable *styles, const ns_node *n)
+{
+    const ns_node *root = n->parent;
+    return n->kind == NS_NODE_ELEMENT && n->name &&
+           g_ascii_strcasecmp(n->name, "body") == 0 && root &&
+           node_is_root_element(root) &&
+           !style_is_scroll_container(g_hash_table_lookup(styles, root));
+}
+
+static gboolean
+node_is_scroll_container(GHashTable *styles, const ns_node *n)
+{
+    return !node_overflow_to_viewport(styles, n) &&
+           style_is_scroll_container(g_hash_table_lookup(styles, n));
+}
+
+static int
+style_containing_kind(const ns_style *st)
+{
+    const char *kw = ns_style_keyword(st, NS_CSS_POSITION);
+    if (!kw) return 0;
+    if (g_ascii_strcasecmp(kw, "fixed") == 0) return 2;
+    return g_ascii_strcasecmp(kw, "absolute") == 0 ? 1 : 0;
+}
+
+static gboolean
+style_has_transform(const ns_style *st)
+{
+    static const ns_css_prop props[4] = {
+        NS_CSS_TRANSFORM, NS_CSS_TRANSLATE, NS_CSS_ROTATE, NS_CSS_SCALE,
+    };
+    for (int i = 0; i < 4; i++) {
+        const ns_css_value *v = st->values[props[i]];
+        if (v && v->kind == NS_CSS_V_TRANSFORM && v->u.transform->n_ops > 0)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static gboolean
+style_makes_fixed_cb(const ns_style *st)
+{
+    const ns_css_value *pv = st ? st->values[NS_CSS_PERSPECTIVE] : NULL;
+    const char *filter = ns_style_keyword(st, NS_CSS_FILTER);
+    if (!st) return FALSE;
+    return style_has_transform(st) ||
+           (pv && pv->kind == NS_CSS_V_LENGTH && pv->u.length.v > 0) ||
+           (filter && g_ascii_strcasecmp(filter, "none") != 0);
+}
+
+static gboolean
+style_contains_kind(const ns_style *st, int kind)
+{
+    const char *kw = ns_style_keyword(st, NS_CSS_POSITION);
+    gboolean positioned = kw && g_ascii_strcasecmp(kw, "static") != 0;
+    if (kind == 0) return TRUE;
+    return (kind == 1 && positioned) || style_makes_fixed_cb(st);
+}
+
+static const ns_node *
+node_root_element(const ns_node *n)
+{
+    while (!node_is_root_element(n)) n = n->parent;
+    return n;
+}
+
+static const ns_node *
+timeline_named_source(GHashTable *styles, const ns_node *n, const char *name,
+                      int *index)
+{
+    for (const ns_node *p = n; p; p = p->parent) {
+        int i = ns_css_timeline_name_index(g_hash_table_lookup(styles, p),
+                                           NS_CSS_SCROLL_TIMELINE_NAME, name);
+        if (i < 0) continue;
+        *index = i;
+        return p;
+    }
+    return NULL;
+}
+
+static const ns_node *
+timeline_nearest_source(GHashTable *styles, const ns_node *n)
+{
+    int kind = style_containing_kind(g_hash_table_lookup(styles, n));
+    const ns_node *p = n->parent;
+    while (p && !node_is_root_element(p)) {
+        const ns_style *st = g_hash_table_lookup(styles, p);
+        if (style_contains_kind(st, kind)) {
+            if (node_is_scroll_container(styles, p)) return p;
+            kind = style_containing_kind(st);
+        }
+        p = p->parent;
+    }
+    return p;
+}
+
+static gboolean
+style_declares_view_name(const ns_style *st, const char *name)
+{
+    return ns_css_timeline_name_index(st, NS_CSS_VIEW_TIMELINE_NAME, name) >= 0 ||
+           ns_css_timeline_name_index(st, NS_CSS_TIMELINE_SCOPE, name) >= 0 ||
+           ns_css_timeline_name_index(st, NS_CSS_TIMELINE_SCOPE, "all") >= 0;
+}
+
+static gboolean
+timeline_view_declared(GHashTable *styles, const ns_node *n, const char *name)
+{
+    for (const ns_node *p = n; p; p = p->parent)
+        if (style_declares_view_name(g_hash_table_lookup(styles, p), name))
+            return TRUE;
+    return FALSE;
+}
+
+static ns_css_timeline_kind
+timeline_name_kind(GHashTable *styles, const ns_node *dom, const char *name)
+{
+    int index = 0;
+    if (!styles || !name) return NS_CSS_TIMELINE_NONE;
+    if (timeline_named_source(styles, dom, name, &index))
+        return NS_CSS_TIMELINE_NAMED;
+    return timeline_view_declared(styles, dom, name) ? NS_CSS_TIMELINE_VIEW
+                                                     : NS_CSS_TIMELINE_NONE;
+}
+
+static void
+entry_resolve_timeline(ns_css_anim_entry *e, GHashTable *styles,
+                       const ns_node *dom, const ns_style *style, int index)
+{
+    if (e->timeline.kind == NS_CSS_TIMELINE_NAMED) {
+        char *name = ns_css_timeline_name_at(style, index);
+        e->timeline.kind = timeline_name_kind(styles, dom, name);
+        g_free(name);
+    }
+    e->paused |= e->timeline.kind == NS_CSS_TIMELINE_NONE;
+}
+
+static void
+anim_resolve_timelines(ns_css_anim_list *av, GHashTable *styles,
+                       const ns_node *dom, const ns_style *style)
+{
+    for (int i = 0; i < av->n; i++)
+        entry_resolve_timeline(&av->entries[i], styles, dom, style, i);
+}
+
+static const ns_node *
+timeline_source_node(GHashTable *styles, const ns_node *n, const char *name,
+                     const ns_css_timeline *t, ns_css_scroll_axis *axis)
+{
+    int index = 0;
+    *axis = t->axis;
+    if (t->kind == NS_CSS_TIMELINE_NAMED) {
+        const ns_node *src = name ? timeline_named_source(styles, n, name, &index)
+                                  : NULL;
+        if (src) *axis = ns_css_timeline_axis_at(g_hash_table_lookup(styles, src), index);
+        return src;
+    }
+    if (t->kind != NS_CSS_TIMELINE_SCROLL) return NULL;
+    if (t->scroller == NS_CSS_SCROLLER_SELF) return n;
+    if (t->scroller == NS_CSS_SCROLLER_ROOT) return node_root_element(n);
+    return timeline_nearest_source(styles, n);
+}
+
+static int
+timeline_physical_axis(const ns_style *st, ns_css_scroll_axis axis)
+{
+    gboolean vertical = ns_css_writing_mode(st) != 0;
+    if (axis == NS_CSS_SCROLL_AXIS_X) return 0;
+    if (axis == NS_CSS_SCROLL_AXIS_Y) return 1;
+    return (axis == NS_CSS_SCROLL_AXIS_BLOCK) != vertical ? 1 : 0;
+}
+
+static double
+run_scroll_progress(const ns_anim *a, const ns_anim_run *r)
+{
+    const ns_anim_scroll_pos *pos = r->tl_root
+        ? (a->viewport_known ? &a->viewport : NULL)
+        : g_hash_table_lookup(a->scroll_known, r->tl_source);
+    double max = pos ? pos->max[r->tl_axis] : 0;
+    if (!r->tl_source && !r->tl_root) return -1;
+    if (r->tl_inactive) return -1;
+    if (!pos) return 0.0;
+    if (!(max > 0)) return -1;
+    return CLAMP(pos->pos[r->tl_axis] / max, 0.0, 1.0);
+}
+
+static gboolean
+run_timeline_zero(const ns_anim_run *r)
+{
+    return r->iterations <= 0 || !isfinite(r->iterations) ||
+           (!r->duration_auto && r->duration_ms <= 0);
+}
+
+static gboolean
+run_fills_forwards(const ns_anim_run *r)
+{
+    return r->fill == NS_CSS_ANIM_FILL_FORWARDS || r->fill == NS_CSS_ANIM_FILL_BOTH;
+}
+
+static double
+run_timeline_progress(const ns_anim_run *r, double p)
+{
+    double overall = p * r->iterations;
+    if (run_timeline_zero(r) || overall >= r->iterations)
+        return run_end_progress(r);
+    int iter = (int)overall;
+    return directed_progress(iter, overall - iter, r->direction);
+}
+
+static gboolean
+run_clear_values(ns_anim_run *r)
+{
+    gboolean had = (r->values && g_hash_table_size(r->values) > 0) ||
+                   (r->partials && g_hash_table_size(r->partials) > 0);
+    if (r->values) g_hash_table_remove_all(r->values);
+    if (r->partials) g_hash_table_remove_all(r->partials);
+    return had;
+}
+
+static gboolean
+run_scroll_sample(ns_anim *a, ns_anim_run *r)
+{
+    double p = run_scroll_progress(a, r);
+    if (p == r->tl_progress) return FALSE;
+    r->tl_progress = p;
+    if (p < 0 || (run_timeline_zero(r) && !run_fills_forwards(r)))
+        return run_clear_values(r);
+    return run_resample(r, run_timeline_progress(r, p));
+}
+
+static void
+anim_scroll_lookup(ns_anim *a, const ns_node *src)
+{
+    ns_anim_scroll_pos pos = { { 0, 0 }, { 0, 0 } };
+    if (!src || g_hash_table_contains(a->scroll_known, src)) return;
+    a->scroll_fresh = TRUE;
+    if (a->scroll_lookup &&
+        a->scroll_lookup(src, pos.pos, pos.max, a->scroll_lookup_user))
+        g_hash_table_insert(a->scroll_known, (gpointer)src,
+                            g_memdup2(&pos, sizeof pos));
+}
+
+static void
+run_bind_timeline(ns_anim *a, ns_anim_run *r, GHashTable *styles,
+                  const ns_node *n)
+{
+    ns_css_scroll_axis axis = NS_CSS_SCROLL_AXIS_BLOCK;
+    char *name = ns_css_timeline_name_at(g_hash_table_lookup(styles, n), r->index);
+    const ns_node *src = timeline_source_node(styles, n, name, &r->timeline, &axis);
+    const ns_style *src_style = src ? g_hash_table_lookup(styles, src) : NULL;
+    g_free(name);
+    r->tl_root = src && node_is_root_element(src);
+    r->tl_source = src && !r->tl_root ? src : NULL;
+    r->tl_inactive = r->tl_source && !node_is_scroll_container(styles, src);
+    r->tl_axis = timeline_physical_axis(src_style, axis);
+    if (r->tl_source) g_hash_table_add(a->scroll_sources, (gpointer)r->tl_source);
+    anim_scroll_lookup(a, r->tl_source);
+    a->scroll_fresh |= r->tl_root && !a->viewport_known;
+    r->tl_progress = -2;
+    a->scroll_runs++;
+    a->scroll_root_runs += r->tl_root;
+    run_scroll_sample(a, r);
+}
+
+static void
+anim_scroll_bind(ns_anim *a, GHashTable *styles)
+{
+    GHashTableIter it;
+    gpointer key, val;
+    g_hash_table_remove_all(a->scroll_sources);
+    a->scroll_runs = 0;
+    a->scroll_root_runs = 0;
+    g_hash_table_iter_init(&it, a->states);
+    while (g_hash_table_iter_next(&it, &key, &val)) {
+        ns_anim_state *s = val;
+        for (guint i = 0; s->runs && i < s->runs->len; i++) {
+            ns_anim_run *r = s->runs->pdata[i];
+            if (r->name && r->scroll_driven)
+                run_bind_timeline(a, r, styles, key);
+        }
+    }
+    a->scroll_sync = a->scroll_runs > 0;
+}
+
+static gboolean
+run_touches_layout(const ns_anim_run *r)
+{
+    GHashTable *tables[2] = { r->values, r->partials };
+    for (int t = 0; t < 2; t++) {
+        GHashTableIter it;
+        gpointer key, val;
+        if (!tables[t]) continue;
+        g_hash_table_iter_init(&it, tables[t]);
+        while (g_hash_table_iter_next(&it, &key, &val))
+            if (anim_prop_needs_relayout(GPOINTER_TO_INT(key))) return TRUE;
+    }
+    return FALSE;
+}
+
+void
+ns_anim_set_scroll_lookup(ns_anim *a, ns_anim_scroll_lookup_cb cb, gpointer user)
+{
+    if (!a) return;
+    a->scroll_lookup = cb;
+    a->scroll_lookup_user = user;
+}
+
+gboolean
+ns_anim_is_scroll_source(const ns_anim *a, const ns_node *node)
+{
+    return a && node && g_hash_table_contains(a->scroll_sources, node);
+}
+
+gboolean
+ns_anim_scroll_uses_root(const ns_anim *a)
+{
+    return a && a->scroll_root_runs > 0;
+}
+
+gboolean
+ns_anim_scroll_has_sources(const ns_anim *a)
+{
+    return a && g_hash_table_size(a->scroll_sources) > 0;
+}
+
+gboolean
+ns_anim_scroll_fresh(const ns_anim *a)
+{
+    return a && a->scroll_fresh;
+}
+
+gboolean
+ns_anim_scroll_needs_sync(const ns_anim *a, guint epoch)
+{
+    return a && a->scroll_runs > 0 && (a->scroll_sync || epoch != a->scroll_epoch);
+}
+
+void
+ns_anim_scroll_reset(ns_anim *a, guint epoch)
+{
+    if (!a) return;
+    g_hash_table_remove_all(a->scroll_known);
+    a->viewport_known = FALSE;
+    a->scroll_epoch = epoch;
+}
+
+void
+ns_anim_note_scroll(ns_anim *a, const ns_node *node, double x, double y,
+                    double max_x, double max_y)
+{
+    if (!a) return;
+    ns_anim_scroll_pos pos = { { x, y }, { max_x, max_y } };
+    if (!node) {
+        a->viewport = pos;
+        a->viewport_known = TRUE;
+        return;
+    }
+    if (g_hash_table_contains(a->scroll_known, node)) return;
+    g_hash_table_insert(a->scroll_known, (gpointer)node,
+                        g_memdup2(&pos, sizeof pos));
+}
+
+static gboolean
+run_scroll_resample(ns_anim *a, ns_anim_run *r, gboolean *layout)
+{
+    if (!r->name || !r->scroll_driven) return FALSE;
+    gboolean before = run_touches_layout(r);
+    if (!run_scroll_sample(a, r)) return FALSE;
+    if (before || run_touches_layout(r)) *layout = TRUE;
+    return TRUE;
+}
+
+static void
+anim_scroll_mark_missing(ns_anim *a)
+{
+    GHashTableIter it;
+    gpointer key;
+    g_hash_table_iter_init(&it, a->scroll_sources);
+    while (g_hash_table_iter_next(&it, &key, NULL))
+        if (!g_hash_table_contains(a->scroll_known, key))
+            g_hash_table_insert(a->scroll_known, key,
+                                g_new0(ns_anim_scroll_pos, 1));
+}
+
+gboolean
+ns_anim_scroll_resample(ns_anim *a, gboolean *out_layout)
+{
+    GHashTableIter it;
+    gpointer key, val;
+    gboolean any = FALSE, layout = FALSE;
+    if (!a) return FALSE;
+    a->scroll_sync = FALSE;
+    a->scroll_fresh = FALSE;
+    anim_scroll_mark_missing(a);
+    g_hash_table_iter_init(&it, a->states);
+    while (g_hash_table_iter_next(&it, &key, &val)) {
+        ns_anim_state *s = val;
+        for (guint i = 0; s->runs && i < s->runs->len; i++)
+            any |= run_scroll_resample(a, s->runs->pdata[i], &layout);
+    }
+    if (out_layout) *out_layout = layout;
+    return any;
 }
 
 static const ns_css_value *
@@ -1582,9 +2670,9 @@ ns_anim_get_transform(ns_anim *a, const ns_node *dom)
     ns_anim_state *s = g_hash_table_lookup(a->states, dom);
     if (!s) return NULL;
     const ns_css_value *v = state_prop_value(s, NS_CSS_TRANSFORM);
-    if (!v || v->kind != NS_CSS_V_TRANSFORM || v->u.transform.n_ops == 0)
+    if (!v || v->kind != NS_CSS_V_TRANSFORM || v->u.transform->n_ops == 0)
         return NULL;
-    return &v->u.transform;
+    return v->u.transform;
 }
 
 gboolean
@@ -1668,7 +2756,7 @@ run_info(const ns_anim_state *s, const ns_anim_run *r, gint64 now_us,
     out->node = s->node;
     out->prop = NS_ANIM_KEYFRAME_PROP;
     out->run = r->index;
-    out->name = r->is_script ? NULL : r->name;
+    out->name = r->is_script ? NULL : g_intern_string(r->name);
     out->duration_ms = r->duration_ms;
     out->delay_ms = r->delay_ms;
     out->iterations = r->iterations;
@@ -1689,10 +2777,16 @@ run_info(const ns_anim_state *s, const ns_anim_run *r, gint64 now_us,
 }
 
 static gboolean
+run_is_live(const ns_anim_run *r)
+{
+    return r->active || r->scroll_driven;
+}
+
+static gboolean
 run_in_effect(const ns_anim_run *r)
 {
     if (!r->name) return FALSE;
-    if (r->active) return TRUE;
+    if (run_is_live(r)) return TRUE;
     return r->finished && (r->fill == NS_CSS_ANIM_FILL_FORWARDS ||
                            r->fill == NS_CSS_ANIM_FILL_BOTH);
 }
@@ -1703,6 +2797,7 @@ ns_anim_visit(ns_anim *a, const ns_node *node, ns_anim_visit_cb cb,
 {
     if (!a || !cb) return;
     gint64 now = anim_now(a);
+    GArray *infos = g_array_new(FALSE, FALSE, sizeof(ns_anim_info));
     GHashTableIter it;
     gpointer key, val;
     g_hash_table_iter_init(&it, a->states);
@@ -1717,7 +2812,7 @@ ns_anim_visit(ns_anim *a, const ns_node *node, ns_anim_visit_cb cb,
                 ns_anim_run *r = runs->pdata[i];
                 if (!run_in_effect(r)) continue;
                 run_info(s, r, now, &info);
-                cb(&info, user);
+                g_array_append_val(infos, info);
             }
         }
         if (s->chans)
@@ -1725,9 +2820,12 @@ ns_anim_visit(ns_anim *a, const ns_node *node, ns_anim_visit_cb cb,
                 ns_anim_chan *ch = s->chans->pdata[i];
                 if (!ch->active) continue;
                 chan_info(s, ch, now, &info);
-                cb(&info, user);
+                g_array_append_val(infos, info);
             }
     }
+    for (guint i = 0; i < infos->len; i++)
+        cb(&g_array_index(infos, ns_anim_info, i), user);
+    g_array_free(infos, TRUE);
 }
 
 static ns_anim_run *
@@ -1807,10 +2905,10 @@ ns_anim_script_start(ns_anim *a, const ns_node *node,
     r->fill = fill_from_name(t->fill);
     r->timing = (ns_css_timing){ .kind = NS_CSS_TIMING_LINEAR };
     if (t->easing) ns_css_timing_parse(t->easing, &r->timing);
+    r->composite = composite_from_name(t->composite, NS_ANIM_COMPOSITE_REPLACE);
     r->active = TRUE;
     r->paused = FALSE;
     r->pending = TRUE;
-    r->started = FALSE;
     r->finished = FALSE;
     r->iters_emitted = 0;
     r->elapsed_base_ms = 0;
@@ -1824,6 +2922,20 @@ ns_anim_script_start(ns_anim *a, const ns_node *node,
     return TRUE;
 }
 
+static GArray *
+anim_decls_ref(const GArray *decls)
+{
+    if (!decls) return NULL;
+    GArray *out = g_array_sized_new(FALSE, FALSE, sizeof(ns_css_decl),
+                                    decls->len);
+    for (guint i = 0; i < decls->len; i++) {
+        ns_css_decl d = g_array_index(decls, ns_css_decl, i);
+        d.value = ns_css_value_dup(d.value);
+        g_array_append_val(out, d);
+    }
+    return out;
+}
+
 void
 ns_anim_keyframes_visit(ns_anim *a, const ns_node *node, int prop,
                         ns_anim_keyframe_cb cb, gpointer user)
@@ -1833,14 +2945,23 @@ ns_anim_keyframes_visit(ns_anim *a, const ns_node *node, int prop,
     if (!s) return;
     ns_anim_run *r = run_for(s, prop);
     if (!r || !r->name || !r->stops) return;
+    GArray *stops = g_array_sized_new(FALSE, TRUE, sizeof(ns_anim_kf_stop),
+                                      r->stops->len);
+    GPtrArray *easings = g_ptr_array_new_with_free_func(g_free);
     for (guint i = 0; i < r->stops->len; i++) {
         const ns_anim_kf_stop *st = &g_array_index(r->stops, ns_anim_kf_stop, i);
         ns_css_timing tm;
         if (!stop_timing(st, &tm)) tm = r->timing;
-        char *easing = ns_css_timing_serialize(&tm);
-        cb(st->pct / 100.0, easing, st->decls, user);
-        g_free(easing);
+        ns_anim_kf_stop copy = { st->pct, anim_decls_ref(st->decls) };
+        g_array_append_val(stops, copy);
+        g_ptr_array_add(easings, ns_css_timing_serialize(&tm));
     }
+    for (guint i = 0; i < stops->len; i++) {
+        const ns_anim_kf_stop *st = &g_array_index(stops, ns_anim_kf_stop, i);
+        cb(st->pct / 100.0, g_ptr_array_index(easings, i), st->decls, user);
+    }
+    g_ptr_array_free(easings, TRUE);
+    anim_stops_free(stops);
 }
 
 gboolean
@@ -1940,7 +3061,6 @@ ns_anim_control(ns_anim *a, const ns_node *node, int prop, const char *op)
                 r->finished = FALSE;
                 r->paused = FALSE;
                 r->pending = TRUE;
-                r->started = FALSE;
                 r->start_us = now;
                 a->active_count++;
                 advance_run(a, r, now);
@@ -1979,7 +3099,6 @@ ns_anim_control(ns_anim *a, const ns_node *node, int prop, const char *op)
         ch->active = TRUE;
         ch->finished = FALSE;
         ch->paused = FALSE;
-        ch->started = FALSE;
         ch->phase = NS_ANIM_PHASE_IDLE;
         ch->start_us = now;
         ns_css_value_free(ch->current);

@@ -1,9 +1,11 @@
 /* Nordstjernen — public C embedding API implementation.
  * Copyright 2026 Andreas Røsdal
- * SPDX-License-Identifier: LicenseRef-NSL-1.0
+ * SPDX-License-Identifier: LicenseRef-NSL-1.0 OR GPL-3.0-or-later
  */
 
 #include "libnordstjernen.h"
+#include "media_os.h"
+#include "layers.h"
 
 #include <cairo.h>
 #include <gio/gio.h>
@@ -13,12 +15,14 @@
 #include <string.h>
 
 #include "anim.h"
+#include "smil.h"
 #include "bytecode_cache.h"
 #include "cache.h"
 #include "debuglog.h"
 #include "history.h"
 #include "config.h"
 #include "css.h"
+#include "datetime.h"
 #include "dom.h"
 #include "engine.h"
 #include "font.h"
@@ -27,6 +31,7 @@
 #include "image.h"
 #include "js.h"
 #include "layout.h"
+#include "mic.h"
 #include "net.h"
 #include "spellcheck.h"
 #include "paint.h"
@@ -34,11 +39,15 @@
 #include "pdf.h"
 #include "render.h"
 #include "safebrowsing.h"
+#include "safebrowsing_google.h"
 #include "security.h"
 #include "selection.h"
+#include "svg_external.h"
 #include "video.h"
 #include "camera.h"
+#include "capability.h"
 #include "webgl.h"
+#include "glctx.h"
 
 #define NS_IMAGE_RELAYOUT_BATCH 8
 
@@ -46,8 +55,11 @@ struct ns_browser {
     ns_node        *doc;
     ns_box         *layout;
     GHashTable     *styles;
+    GHashTable     *retired_styles;
+    guint64         styles_serial;
     ns_js          *js;
     ns_anim        *anim;
+    ns_smil        *smil;
     ns_image_cache *images;
     ns_video_cache *videos;
     GHashTable     *css_cache;
@@ -61,7 +73,6 @@ struct ns_browser {
     gboolean        bfcache_ok;
     double          cur_scroll_x;
     double          cur_scroll_y;
-    double          cur_scale;
     double          js_scroll_x;
     double          js_scroll_y;
     double          cur_viewport_h;
@@ -77,9 +88,15 @@ struct ns_browser {
     gint64          load_delay_deadline_us;
     GHashTable     *img_requested;
     gboolean        dirty;
+    gboolean        repaint_requested;
+    double          dppx;
     gboolean        cascade_dirty;
+    gboolean        anim_paint_dirty;
+    gboolean        scroll_pass;
+    gboolean        size_pass;
     gboolean        relaying;
     char           *pending_nav;
+    gboolean        soft_nav_pushed;
     char           *pending_download;
     char           *pending_clipboard;
     char           *pending_window_action;
@@ -91,6 +108,7 @@ struct ns_browser {
     char           *pending_post_ct;
     gsize           caret_byte;
     gsize           sel_anchor_byte;
+    const ns_node  *field_drag;
     const ns_node  *caret_blink_node;
     gsize           caret_blink_byte;
     gsize           caret_blink_anchor;
@@ -102,28 +120,57 @@ struct ns_browser {
     const ns_node  *hover_node;
     const ns_node  *open_select;
     gboolean        datalist_suppressed;
+    const ns_node  *date_picker_input;
+    int             date_picker_year;
+    int             date_picker_month;
+    const ns_node  *date_entry_input;
+    char            date_entry_digits[16];
     const ns_node  *press_node;
+    ns_node        *range_drag;
+    char           *range_drag_start;
     int             press_x;
     int             press_y;
     int             press_mods;
     gboolean        press_active;
+    int             buttons_down;
+    const ns_node  *aux_press_node;
+    int             aux_press_button;
+    int             aux_press_mods;
+    gboolean        keydown_prevented;
+    gboolean        key_text_suppressed;
     char           *search_query;
     gboolean        search_case;
     const ns_box   *search_active;
     GString        *console_buf;
     guint64         layout_sig[2];
     int             layout_osc;
+    gboolean        relayout_unforced;
     gint64          last_layout_us;
     gint64          damp_until_us;
     gboolean        damp_logged;
     gint64          hover_relayout_us;
     gint64          relayout_cost_us;
+    guint           layout_seq;
+    guint           page_size_seq;
+    int             page_size_vw;
+    double          page_size_vh;
+    int             page_size_w;
+    int             page_size_h;
+    guint           videos_noted_seq;
+    guint64         svg_external_seen;
     gboolean        hover_restyle_pending;
     ns_box         *sb_box;
     const ns_node  *sb_node;
     double          sb_grab;
     gboolean        sb_dragging;
+    ns_node        *resize_node;
+    gboolean        resize_x, resize_y;
+    gboolean        resize_calibrated;
+    double          resize_from_x, resize_from_y;
+    double          resize_from_w, resize_from_h;
+    double          resize_extra_w, resize_extra_h;
     int             security;
+    gboolean        interstitial;
     char           *remote_ip;
 };
 
@@ -131,17 +178,17 @@ struct ns_browser {
 #define NS_LAYOUT_RAPID_US (250 * 1000)
 #define NS_LAYOUT_DAMP_US (700 * 1000)
 #define NS_LAYOUT_BACKGROUND_MIN_US (16 * 1000)
+#define NS_BROWSER_DRAG_THRESHOLD_PX 8.0
 #define NS_LAYOUT_BACKGROUND_MAX_US (120 * 1000)
+#define NS_LAYOUT_TRANSFORM_CATCHUP_US (1000 * 1000)
 #define NS_CARET_BLINK_US (530 * 1000)
+#define NS_CARET_BLINK_TIMEOUT_US (10 * G_USEC_PER_SEC)
 
 static gboolean
 browser_doc_has_node(const ns_node *root, const ns_node *target)
 {
-    for (const ns_node *n = root; n; n = n->next_sibling) {
+    for (const ns_node *n = root; n; n = ns_node_next_in_subtree(n, root, TRUE))
         if (n == target) return TRUE;
-        if (n->first_child && browser_doc_has_node(n->first_child, target))
-            return TRUE;
-    }
     return FALSE;
 }
 
@@ -158,10 +205,19 @@ browser_prune_cached_nodes(ns_browser *browser)
     if (!browser || !browser->doc) return;
     if (browser->press_node && !browser_node_alive(browser, browser->press_node))
         browser->press_node = NULL;
-    if (browser->hover_node && !browser_node_alive(browser, browser->hover_node))
+    if (browser->hover_node && !browser_node_alive(browser, browser->hover_node)) {
         browser->hover_node = NULL;
+        ns_js_set_hover_node(browser->js, NULL);
+    }
+    if (browser->aux_press_node &&
+        !browser_node_alive(browser, browser->aux_press_node))
+        browser->aux_press_node = NULL;
     if (browser->open_select && !browser_node_alive(browser, browser->open_select))
         browser->open_select = NULL;
+    if (browser->range_drag && !browser_node_alive(browser, browser->range_drag)) {
+        browser->range_drag = NULL;
+        g_clear_pointer(&browser->range_drag_start, g_free);
+    }
 }
 
 static guint64
@@ -202,43 +258,10 @@ browser_damp_reset(ns_browser *b)
     b->damp_logged = FALSE;
 }
 
-typedef struct { double x, y; } browser_scroll_pos;
-
-static void
-browser_collect_scroll(const ns_box *b, GHashTable *map)
-{
-    if (!b) return;
-    if (b->dom && (b->scroll_y != 0.0 || b->scroll_x != 0.0)) {
-        browser_scroll_pos *p = g_new(browser_scroll_pos, 1);
-        p->x = b->scroll_x;
-        p->y = b->scroll_y;
-        g_hash_table_insert(map, (gpointer)b->dom, p);
-    }
-    for (const ns_box *c = b->first_child; c; c = c->next_sibling)
-        browser_collect_scroll(c, map);
-}
-
-static void
-browser_restore_scroll(ns_box *b, GHashTable *map)
-{
-    if (!b) return;
-    if (b->dom) {
-        browser_scroll_pos *p = g_hash_table_lookup(map, b->dom);
-        if (p) {
-            double maxy = b->scroll_max_y > 0 ? b->scroll_max_y : 0;
-            double maxx = b->scroll_max_x > 0 ? b->scroll_max_x : 0;
-            double y = p->y < 0 ? 0 : (p->y > maxy ? maxy : p->y);
-            double x = p->x < 0 ? 0 : (p->x > maxx ? maxx : p->x);
-            b->scroll_y = y;
-            b->scroll_x = x;
-        }
-    }
-    for (ns_box *c = b->first_child; c; c = c->next_sibling)
-        browser_restore_scroll(c, map);
-}
-
 static void browser_ensure_images(ns_browser *browser);
 static void browser_schedule_media_events(ns_browser *b);
+static void browser_relayout_scroll_pass(ns_browser *b);
+static void browser_relayout_size_pass(ns_browser *b);
 
 static void
 browser_relayout(ns_browser *b)
@@ -246,16 +269,19 @@ browser_relayout(ns_browser *b)
     if (b->relaying) { b->dirty = TRUE; return; }
     b->relaying = TRUE;
     b->cascade_dirty = FALSE;
-    if (b->js)
+    b->anim_paint_dirty = FALSE;
+    if (b->js) {
         (void)ns_js_consume_mutated(b->js);
+        ns_js_clear_transform_patched(b->js);
+    }
     b->image_arrivals_since_layout = 0;
-    GHashTable *scroll_save =
-        g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
-    browser_collect_scroll(b->layout, scroll_save);
+    GHashTable *scroll_save = ns_box_scroll_save(b->layout);
     ns_css_set_viewport((double)b->vw, b->vh);
     ns_css_set_doc_language(b->doc_language);
     if (b->js) ns_js_sync_window_metrics(b->js);
     b->search_active = NULL;
+    ns_selection_mark selection_mark;
+    ns_selection_save(b->layout, &b->selection, &selection_mark);
     ns_selection_clear(&b->selection);
     if (b->js && b->layout) ns_js_set_layout_root(b->js, NULL);
     if (b->layout) {
@@ -266,6 +292,7 @@ browser_relayout(ns_browser *b)
         b->sb_node = NULL;
         b->sb_dragging = FALSE;
     }
+    g_clear_pointer(&b->retired_styles, g_hash_table_destroy);
     if (b->js && b->styles) ns_js_set_style_table(b->js, NULL);
     if (b->styles) { g_hash_table_destroy(b->styles); b->styles = NULL; }
     browser_prune_cached_nodes(b);
@@ -273,9 +300,17 @@ browser_relayout(ns_browser *b)
     {
         const ns_node *fn = b->js ? ns_js_focused_node(b->js) : NULL;
         gboolean dl_open = !b->datalist_suppressed && fn &&
-                           ns_node_is_element_named(fn, "input") &&
+                           ns_node_is_tag(fn, NS_TAG_INPUT) &&
                            ns_element_get_attr(fn, "list") != NULL;
         ns_layout_set_datalist_open(dl_open);
+        if (b->date_picker_input != fn) b->date_picker_input = NULL;
+        ns_layout_set_date_picker(b->date_picker_input, b->date_picker_year,
+                                  b->date_picker_month);
+        if (b->date_entry_input != fn) {
+            b->date_entry_input = NULL;
+            b->date_entry_digits[0] = '\0';
+        }
+        ns_layout_set_date_entry(b->date_entry_input, b->date_entry_digits);
     }
     gint64 relayout_t0 = g_get_monotonic_time();
     b->styles = ns_engine_relayout(b->doc, b->base_url, b->vw, b->vh,
@@ -286,10 +321,11 @@ browser_relayout(ns_browser *b)
                                    b->caret_byte, b->sel_anchor_byte,
                                    &b->layout);
     b->relayout_cost_us = g_get_monotonic_time() - relayout_t0;
+    b->layout_seq++;
     b->relaying = FALSE;
-    if (g_hash_table_size(scroll_save) > 0)
-        browser_restore_scroll(b->layout, scroll_save);
-    g_hash_table_destroy(scroll_save);
+    b->styles_serial = b->js ? ns_js_mutation_serial(b->js) : 0;
+    ns_box_scroll_restore(b->layout, scroll_save);
+    ns_selection_restore(b->layout, &selection_mark, &b->selection);
     b->images_fetched = FALSE;
     b->has_deferred_lazy = FALSE;
     b->images_arrived_since_layout = FALSE;
@@ -305,12 +341,76 @@ browser_relayout(ns_browser *b)
     b->last_layout_us = now;
     guint64 sig = layout_signature(b->layout);
     if (sig == b->layout_sig[0] || sig == b->layout_sig[1]) {
-        if (rapid && b->layout_osc < G_MAXINT) b->layout_osc++;
+        if (rapid && b->relayout_unforced && b->layout_osc < G_MAXINT)
+            b->layout_osc++;
     } else {
         browser_damp_reset(b);
     }
     b->layout_sig[1] = b->layout_sig[0];
     b->layout_sig[0] = sig;
+    browser_relayout_scroll_pass(b);
+    browser_relayout_size_pass(b);
+}
+
+static gboolean
+browser_sync_scroll_timelines(ns_browser *b)
+{
+    gboolean layout = FALSE;
+    double view_h = b->cur_viewport_h > 0.0 ? b->cur_viewport_h : b->vh;
+    if (!ns_engine_anim_scroll_sync(b->anim, b->layout, b->vw, view_h, &layout))
+        return FALSE;
+    b->anim_paint_dirty = TRUE;
+    b->dirty = b->dirty || layout;
+    return TRUE;
+}
+
+static void
+browser_scrolled(ns_browser *b)
+{
+    ns_box_note_scroll();
+    browser_sync_scroll_timelines(b);
+}
+
+static void
+browser_relayout_scroll_pass(ns_browser *b)
+{
+    if (b->scroll_pass || !ns_anim_scroll_fresh(b->anim) ||
+        !browser_sync_scroll_timelines(b))
+        return;
+    b->scroll_pass = TRUE;
+    browser_relayout(b);
+    b->scroll_pass = FALSE;
+}
+
+static void
+browser_relayout_size_pass(ns_browser *b)
+{
+    if (b->size_pass || !ns_anim_resolve_pending_sizes(b->anim)) return;
+    b->size_pass = TRUE;
+    b->cascade_dirty = TRUE;
+    browser_relayout(b);
+    b->size_pass = FALSE;
+}
+
+static void
+browser_note_anim_tick(ns_browser *b)
+{
+    if (ns_anim_paint_only(b->anim))
+        b->anim_paint_dirty = TRUE;
+    else
+        b->cascade_dirty = TRUE;
+}
+
+static gboolean
+browser_tick_smil(ns_browser *b, gint64 now)
+{
+    guint64 serial = (b->js ? ns_js_mutation_serial(b->js) : 0) + b->layout_seq;
+    gboolean changed = ns_smil_tick(b->smil, serial, now);
+    ns_js_dispatch_smil_events(b->js, b->smil);
+    ns_paint_set_svg_image_clock(now);
+    if (ns_paint_svg_images_animating(now)) changed = TRUE;
+    if (changed) b->repaint_requested = TRUE;
+    return changed;
 }
 
 static gboolean
@@ -323,6 +423,14 @@ browser_mutation_relayout_due(ns_browser *b)
     if (min_gap > NS_LAYOUT_BACKGROUND_MAX_US)
         min_gap = NS_LAYOUT_BACKGROUND_MAX_US;
     return g_get_monotonic_time() - b->last_layout_us >= min_gap;
+}
+
+static gboolean
+browser_transform_catchup_due(ns_browser *b)
+{
+    return b->js && b->layout && ns_js_transform_patched(b->js) &&
+           g_get_monotonic_time() - b->last_layout_us >=
+               NS_LAYOUT_TRANSFORM_CATCHUP_US;
 }
 
 static gboolean
@@ -341,7 +449,9 @@ browser_relayout_from_mutation(ns_browser *b)
                       "(script reflow loop with no user input)");
         }
     }
+    b->relayout_unforced = TRUE;
     browser_relayout(b);
+    b->relayout_unforced = FALSE;
     return TRUE;
 }
 
@@ -362,17 +472,38 @@ box_axis_overflow_hidden(const ns_box *b, ns_css_prop axis)
 }
 
 static gboolean
+box_overflow_visible(const ns_box *b)
+{
+    if (!b || !b->style) return TRUE;
+    const ns_css_prop axes[] = { NS_CSS_OVERFLOW_X, NS_CSS_OVERFLOW_Y };
+    for (size_t i = 0; i < G_N_ELEMENTS(axes); i++) {
+        const char *kw = ns_style_keyword(b->style, axes[i]);
+        if (!kw) kw = ns_style_keyword(b->style, NS_CSS_OVERFLOW);
+        if (kw && g_ascii_strcasecmp(kw, "visible") != 0) return FALSE;
+    }
+    return TRUE;
+}
+
+static const ns_box *
+find_element_box(const ns_box *b, const char *name)
+{
+    if (!b) return NULL;
+    if (b->dom && b->dom->name && strcmp(b->dom->name, name) == 0) return b;
+    for (const ns_box *c = b->first_child; c; c = c->next_sibling) {
+        const ns_box *found = find_element_box(c, name);
+        if (found) return found;
+    }
+    return NULL;
+}
+
+static gboolean
 root_axis_overflow_hidden(const ns_box *b, ns_css_prop axis)
 {
-    if (!b) return FALSE;
-    if (b->dom && b->dom->name &&
-        (strcmp(b->dom->name, "html") == 0 ||
-         strcmp(b->dom->name, "body") == 0) &&
-        box_axis_overflow_hidden(b, axis))
-        return TRUE;
-    for (const ns_box *c = b->first_child; c; c = c->next_sibling)
-        if (root_axis_overflow_hidden(c, axis)) return TRUE;
-    return FALSE;
+    const ns_box *root = find_element_box(b, "html");
+    if (root && !box_overflow_visible(root))
+        return box_axis_overflow_hidden(root, axis);
+    const ns_box *body = find_element_box(root ? root : b, "body");
+    return box_axis_overflow_hidden(body, axis);
 }
 
 static int browser_images_outstanding(ns_browser *browser);
@@ -394,11 +525,14 @@ browser_schedule_media_events(ns_browser *b)
             g_timeout_add(0, browser_fire_media_events, b);
 }
 
+static void browser_flush(gpointer user_data);
+
 static gboolean
 browser_load_waits_for_images(gpointer user_data)
 {
     ns_browser *b = user_data;
     if (g_get_monotonic_time() >= b->load_delay_deadline_us) return FALSE;
+    if (!b->relaying) browser_flush(b);
     return b->media_events_source != 0 || b->images_arrived_since_layout ||
            browser_images_outstanding(b) > 0;
 }
@@ -436,6 +570,12 @@ browser_images_outstanding(ns_browser *browser)
     return total;
 }
 
+static char *
+browser_document_base(const ns_browser *b)
+{
+    return ns_js_base_url_for_document(b->js, b->doc, b->base_url);
+}
+
 static void
 browser_ensure_images(ns_browser *browser)
 {
@@ -448,8 +588,11 @@ browser_ensure_images(ns_browser *browser)
     double vp_h = browser->cur_viewport_h > 0.0 ? browser->cur_viewport_h
                                                 : browser->vh;
     gboolean deferred = FALSE;
+    g_autofree char *img_base = browser_document_base(browser);
     ns_engine_img_session *s =
-        ns_engine_fetch_images_start(browser->layout, browser->base_url,
+        ns_engine_fetch_images_start(browser->layout,
+                                     img_base ? img_base : browser->base_url,
+                                     browser->base_url,
                                      browser->images, browser->img_requested,
                                      browser->cur_scroll_y, vp_h, &deferred,
                                      browser_image_arrived, browser);
@@ -487,6 +630,41 @@ browser_flush(gpointer user_data)
         browser_relayout(b);
         b->dirty = FALSE;
     }
+}
+
+static void
+browser_flush_style(gpointer user_data)
+{
+    ns_browser *b = user_data;
+    if (!b || !b->js || b->relaying) return;
+    if (!b->layout || !b->styles) {
+        browser_flush(user_data);
+        return;
+    }
+    if (ns_js_consume_mutated(b->js))
+        b->dirty = TRUE;
+    if (!b->cascade_dirty && !b->anim_paint_dirty &&
+        b->styles_serial == ns_js_mutation_serial(b->js))
+        return;
+    b->relaying = TRUE;
+    ns_css_set_viewport((double)b->vw, b->vh);
+    ns_css_set_doc_language(b->doc_language);
+    GHashTable *fresh = ns_engine_restyle(b->doc, b->base_url, b->vw, b->vh,
+                                          b->images, b->anim, b->js,
+                                          b->css_cache,
+                                          ns_js_focused_node(b->js),
+                                          b->hover_node);
+    b->relaying = FALSE;
+    if (!fresh) return;
+    if (b->retired_styles)
+        g_hash_table_destroy(b->styles);
+    else
+        b->retired_styles = b->styles;
+    b->styles = fresh;
+    b->styles_serial = ns_js_mutation_serial(b->js);
+    b->cascade_dirty = FALSE;
+    b->anim_paint_dirty = FALSE;
+    b->dirty = TRUE;
 }
 
 static char *
@@ -558,7 +736,7 @@ browser_target_scroll_y(ns_browser *browser, const ns_node *target, int *out_y)
 
 static void
 browser_queue_scroll_to(ns_browser *browser, const ns_node *target,
-                        gboolean reveal)
+                        gboolean reveal, gboolean animate)
 {
     if (!browser || !target) return;
     if (reveal && browser_reveal_fragment_target(browser, (ns_node *)target))
@@ -566,6 +744,8 @@ browser_queue_scroll_to(ns_browser *browser, const ns_node *target,
     browser_flush(browser);
     int y = 0;
     if (!browser_target_scroll_y(browser, target, &y)) return;
+    if (animate && ns_js_smooth_scroll_viewport(browser->js, browser->cur_scroll_x, y))
+        return;
     browser->pending_scroll_y = y;
     browser->pending_scroll = TRUE;
     if (reveal) {
@@ -620,15 +800,15 @@ browser_js_scroll_to(const ns_node *target, gpointer user_data)
 {
     ns_browser *browser = user_data;
     if (browser) browser->scroll_anchor = NULL;
-    browser_queue_scroll_to(browser, target, FALSE);
+    browser_queue_scroll_to(browser, target, FALSE, FALSE);
 }
 
 static void
 browser_js_soft_navigate(const char *url, gboolean replace, gpointer user_data)
 {
-    (void)replace;
     ns_browser *browser = user_data;
     if (!browser || !url) return;
+    if (!replace) browser->soft_nav_pushed = TRUE;
     gboolean has_fragment = FALSE;
     g_autofree char *fragment = browser_url_fragment(url, &has_fragment);
     ns_css_set_target_fragment(has_fragment && fragment && *fragment
@@ -636,6 +816,29 @@ browser_js_soft_navigate(const char *url, gboolean replace, gpointer user_data)
     g_free(browser->base_url);
     browser->base_url = g_strdup(url);
     browser->dirty = TRUE;
+}
+
+#define NS_VIEW_SNAPSHOT_MAX_PIXELS (8.0 * 1024 * 1024)
+
+static char *
+browser_js_snapshot(gpointer user_data)
+{
+    ns_browser *b = user_data;
+    double view_h = b->cur_viewport_h > 0.0 ? b->cur_viewport_h : b->vh;
+    if (!b->layout || !(b->vw > 0) || !(view_h > 0) ||
+        b->vw * view_h > NS_VIEW_SNAPSHOT_MAX_PIXELS)
+        return NULL;
+    ns_paint_set_js(b->js);
+    ns_paint_set_anim(b->anim);
+    GByteArray *png = ns_engine_png_bytes(b->layout, b->cur_scroll_x,
+                                          b->cur_scroll_y, b->vw, view_h, 1.0,
+                                          NULL, NULL);
+    ns_paint_set_anim(NULL);
+    ns_paint_set_js(NULL);
+    if (!png) return NULL;
+    g_autofree char *encoded = g_base64_encode(png->data, png->len);
+    g_byte_array_free(png, TRUE);
+    return g_strconcat("data:image/png;base64,", encoded, NULL);
 }
 
 static void
@@ -655,7 +858,7 @@ browser_js_fragment_navigate(const char *url, gpointer user_data)
         return;
     }
     ns_node *target = ns_node_find_fragment_target(browser->doc, fragment);
-    if (target) browser_queue_scroll_to(browser, target, TRUE);
+    if (target) browser_queue_scroll_to(browser, target, TRUE, TRUE);
 }
 
 static gboolean
@@ -675,16 +878,25 @@ typedef struct settle_ctx {
 #define NS_SETTLE_QUIET_TICKS 3
 
 static gboolean
-browser_settle_quiet(ns_browser *b)
+browser_settle_quiet(ns_browser *b, gint64 deadline_us)
 {
     if (b->dirty) return FALSE;
-    if (b->anim && ns_anim_has_active(b->anim)) return FALSE;
-    if (b->js && ns_js_has_pending_work(b->js)) return FALSE;
-    if (b->js && ns_js_has_pending_animation_frame(b->js)) return FALSE;
+    if (b->js && ns_js_has_work_before(b->js, deadline_us)) return FALSE;
     if (b->images && ns_image_cache_has_pending(b->images)) return FALSE;
     if (b->videos && ns_video_cache_has_pending(b->videos)) return FALSE;
+    if (ns_svg_external_pending() > 0) return FALSE;
     if (g_main_context_pending(NULL)) return FALSE;
     return TRUE;
+}
+
+static gboolean
+settle_tick_skipped(settle_ctx *ctx, gint64 now)
+{
+    if (now >= ctx->deadline_us) {
+        g_main_loop_quit(ctx->loop);
+        return TRUE;
+    }
+    return ns_js_page_busy(ctx->b->js);
 }
 
 static gboolean
@@ -693,30 +905,34 @@ settle_tick_cb(gpointer user_data)
     settle_ctx *ctx = user_data;
     ns_browser *b = ctx->b;
     gint64 now = g_get_monotonic_time();
-    if (now >= ctx->deadline_us) {
-        g_main_loop_quit(ctx->loop);
-        return G_SOURCE_CONTINUE;
-    }
+    if (settle_tick_skipped(ctx, now)) return G_SOURCE_CONTINUE;
     if (b->images) ns_image_cache_tick(b->images, now);
     if (b->videos && b->layout) {
-        ns_video_cache_discover(b->videos, b->layout, b->doc, now);
-        ns_video_cache_note_layout(b->videos, b->layout, b->cur_scroll_x,
-                                   b->cur_scroll_y, b->cur_scale);
+        if (b->videos_noted_seq != b->layout_seq) {
+            ns_video_cache_discover(b->videos, b->layout, b->doc, now);
+            ns_video_cache_note_layout(b->videos, b->layout);
+            b->videos_noted_seq = b->layout_seq;
+        }
         ns_video_cache_tick(b->videos, now);
     }
+    browser_sync_scroll_timelines(b);
     if (b->anim && ns_anim_tick(b->anim, now)) {
-        b->cascade_dirty = TRUE;
+        browser_note_anim_tick(b);
         if (ns_anim_needs_layout(b->anim)) b->dirty = TRUE;
     }
+    browser_tick_smil(b, now);
     if (b->anim && b->js) ns_js_dispatch_anim_events(b->js, b->anim);
     if (b->js) ns_js_run_animation_frame(b->js);
     if (b->js && ns_js_consume_mutated(b->js))
         b->dirty = TRUE;
+    if (browser_transform_catchup_due(b))
+        b->dirty = TRUE;
+    browser_sync_scroll_timelines(b);
     if (b->dirty && browser_mutation_relayout_due(b)) {
         if (browser_relayout_from_mutation(b))
             b->dirty = FALSE;
     }
-    if (browser_settle_quiet(b)) {
+    if (browser_settle_quiet(b, ctx->deadline_us)) {
         if (++ctx->quiet_ticks >= NS_SETTLE_QUIET_TICKS) {
             g_main_loop_quit(ctx->loop);
             return G_SOURCE_CONTINUE;
@@ -727,22 +943,42 @@ settle_tick_cb(gpointer user_data)
     return G_SOURCE_CONTINUE;
 }
 
+#define NS_SETTLE_DRAIN_MAX 64
+
+static gboolean
+browser_settle_drained_quiet(ns_browser *b, gint64 deadline_us)
+{
+    for (int i = 0; i < NS_SETTLE_DRAIN_MAX && g_main_context_pending(NULL); i++)
+        g_main_context_iteration(NULL, FALSE);
+    if (b->js && ns_js_consume_mutated(b->js))
+        b->dirty = TRUE;
+    if (b->js && (ns_js_needs_frame_tick(b->js) || ns_js_page_busy(b->js) ||
+                  ns_js_transform_patched(b->js)))
+        return FALSE;
+    if (b->anim && (ns_anim_has_active(b->anim) || ns_anim_needs_frames(b->anim) ||
+                    ns_anim_scroll_has_sources(b->anim)))
+        return FALSE;
+    if (b->smil && ns_smil_has_active(b->smil))
+        return FALSE;
+    return browser_settle_quiet(b, deadline_us);
+}
+
 static void
 browser_settle(ns_browser *b, int settle_ms)
 {
     if (settle_ms <= 0) return;
     if (b->videos && b->layout) {
         ns_video_cache_discover(b->videos, b->layout, b->doc, g_get_monotonic_time());
-        ns_video_cache_note_layout(b->videos, b->layout, b->cur_scroll_x,
-                                   b->cur_scroll_y, b->cur_scale);
+        ns_video_cache_note_layout(b->videos, b->layout);
     }
-    if (browser_settle_quiet(b)) return;
+    gint64 deadline_us = g_get_monotonic_time() + (gint64)settle_ms * 1000;
+    if (browser_settle_quiet(b, deadline_us)) return;
+    if (browser_settle_drained_quiet(b, deadline_us)) return;
     GMainLoop *loop = g_main_loop_new(NULL, FALSE);
     settle_ctx ctx = {
         .b = b,
         .loop = loop,
-        .deadline_us = g_get_monotonic_time() +
-                       (gint64)settle_ms * 1000,
+        .deadline_us = deadline_us,
     };
     guint quit = g_timeout_add(settle_ms, settle_quit_cb, loop);
     guint tick = g_timeout_add(16, settle_tick_cb, &ctx);
@@ -768,17 +1004,69 @@ browser_js_log(const char *line, gpointer ud)
 static void browser_js_mutated(gpointer ud) { ns_browser *b = ud; if (b) b->dirty = TRUE; }
 
 static gboolean
+browser_url_is_privileged_page(const char *url)
+{
+    if (!url) return FALSE;
+    if (g_ascii_strncasecmp(url, "view-source:", 12) == 0) return TRUE;
+    return ns_net_url_is_privileged_page(url);
+}
+
+static gboolean
+browser_url_is_http(const char *url)
+{
+    return g_ascii_strncasecmp(url, "http://", 7) == 0 ||
+           g_ascii_strncasecmp(url, "https://", 8) == 0;
+}
+
+static gboolean
+browser_url_continues_interstitial(const char *url, const char *from)
+{
+    const char *rest = url + strlen(NS_UNSAFE_CONTINUE_SCHEME);
+    if (!browser_url_is_http(rest)) return FALSE;
+    g_autofree char *target_host = ns_url_host_from(rest);
+    g_autofree char *from_host = from ? ns_url_host_from(from) : NULL;
+    return target_host && from_host && *target_host &&
+           g_ascii_strcasecmp(target_host, from_host) == 0;
+}
+
+static gboolean
+browser_allows_navigation_from(const char *from, const char *url,
+                               gboolean from_interstitial)
+{
+    if (!url) return TRUE;
+    if (g_ascii_strncasecmp(url, "file:", 5) == 0)
+        return from && g_ascii_strncasecmp(from, "file:", 5) == 0;
+    if (browser_url_is_privileged_page(url))
+        return ns_net_url_is_chrome_page(from) ||
+               (from_interstitial &&
+                g_ascii_strcasecmp(url, NS_SB_BACK_URL) == 0);
+    if (g_str_has_prefix(url, NS_UNSAFE_CONTINUE_SCHEME))
+        return from_interstitial &&
+               browser_url_continues_interstitial(url, from);
+    return TRUE;
+}
+
+static gboolean
 browser_allows_navigation_url(ns_browser *b, const char *url)
 {
-    if (!url || !g_str_has_prefix(url, "file:")) return TRUE;
-    return b && b->base_url && g_str_has_prefix(b->base_url, "file:");
+    return browser_allows_navigation_from(
+        b ? b->base_url : NULL, url, b && b->interstitial);
+}
+
+static gboolean
+browser_js_popup_allowed(const char *url, const char *opener_url, gpointer ud)
+{
+    ns_browser *b = ud;
+    const char *from = opener_url ? opener_url : (b ? b->base_url : NULL);
+    return browser_allows_navigation_from(from, url, FALSE);
 }
 
 static char *
 browser_resolve_navigation(ns_browser *b, const char *href)
 {
     if (!b || !href) return NULL;
-    char *abs = ns_url_resolve(b->base_url, href);
+    g_autofree char *base = browser_document_base(b);
+    char *abs = ns_url_resolve(base ? base : b->base_url, href);
     if (!browser_allows_navigation_url(b, abs)) {
         g_free(abs);
         return NULL;
@@ -799,12 +1087,21 @@ static void browser_js_download(const char *url, const char *filename, gpointer 
 {
     ns_browser *b = ud;
     if (!b || !url || !*url) return;
-    char *abs = browser_resolve_navigation(b, url);
+    g_autofree char *base = browser_document_base(b);
+    char *abs = ns_url_resolve(base ? base : b->base_url, url);
+    const char *target = abs ? abs : url;
+    if (!browser_allows_navigation_url(b, target)) {
+        g_free(abs);
+        return;
+    }
     g_free(b->pending_download);
-    b->pending_download = g_strdup_printf("%s\t%s", abs ? abs : url,
+    b->pending_download = g_strdup_printf("%s\t%s", target,
                                           filename ? filename : "");
     g_free(abs);
 }
+
+static char *g_opener_token;
+static char *g_opener_origin;
 
 static void
 browser_js_window_action(const char *action, gpointer ud)
@@ -883,6 +1180,22 @@ browser_media_seek(const void *node, double seconds, gpointer ud)
                                     g_get_monotonic_time());
 }
 
+static ns_texture *
+browser_media_frame(const void *node, const char **out_url,
+                    const char **out_cors, gpointer ud)
+{
+    ns_browser *b = ud;
+    if (!b || !b->videos) return NULL;
+    return ns_video_cache_frame_for_node(b->videos, node, out_url, out_cors);
+}
+
+static void
+browser_js_repaint(gpointer ud)
+{
+    ns_browser *b = ud;
+    if (b) b->repaint_requested = TRUE;
+}
+
 static void
 browser_media_play(const void *node, gboolean play, gpointer ud)
 {
@@ -891,6 +1204,22 @@ browser_media_play(const void *node, gboolean play, gpointer ud)
     ns_video_cache_set_node_playing(b->videos, node, play,
                                     g_get_monotonic_time());
     if (b->js) ns_js_request_repaint(b->js);
+}
+
+static void
+browser_media_source(const void *node, const char *url, gpointer ud)
+{
+    ns_browser *b = ud;
+    if (!b || !b->videos) return;
+    ns_video_cache_set_node_source(b->videos, node, url);
+    if (b->js) ns_js_request_repaint(b->js);
+}
+
+static void
+browser_media_forget(const void *node, gpointer ud)
+{
+    ns_browser *b = ud;
+    if (b && b->videos) ns_video_cache_forget_node(b->videos, node);
 }
 
 static void
@@ -925,14 +1254,16 @@ browser_mse_data(guint stream_id, char kind, const guint8 *data, gsize len,
 }
 
 static double
-browser_mse_buffered(guint stream_id, char kind, double *start, gpointer ud)
+browser_mse_buffered(guint stream_id, char kind, int index, double *start,
+                     gpointer ud)
 {
     ns_browser *b = ud;
     if (!b || !b->videos) {
         if (start) *start = 0.0;
         return 0.0;
     }
-    return ns_video_cache_mse_buffered(b->videos, stream_id, kind, start);
+    return ns_video_cache_mse_buffered(b->videos, stream_id, kind, index,
+                                       start);
 }
 
 static gboolean
@@ -964,34 +1295,58 @@ ns_browser_take_pending_audio(ns_browser *browser)
 }
 
 int
-ns_browser_video_helper_event(ns_browser *browser, const char *token,
-                              const char *kind)
-{
-    if (!browser || !browser->videos || !kind) return 0;
-    return ns_video_cache_helper_event(browser->videos, token, kind) ? 1 : 0;
-}
-
-int
 ns_browser_init(void)
 {
     ns_config_init();
     if (ns_config_get()->harden_allocator)
         ns_security_harden_allocator();
     ns_net_init();
+    ns_net_set_early_hints_handler(ns_engine_early_hints);
+#ifndef __ANDROID__
     ns_net_set_allow_file_urls(TRUE);
+#endif
     ns_cache_init();
     ns_bytecode_cache_init();
-    ns_history_init();
     ns_font_init();
     ns_spell_init();
+    if (ns_sbg_available())
+        ns_sbg_start();
     return 0;
+}
+
+static gboolean
+browser_gpu_apis_enabled(void)
+{
+    const ns_config *cfg = ns_config_get();
+    const char *webgpu_forced = g_getenv("NS_WEBGPU_ALLOW");
+    return cfg->webgl_enabled || cfg->webgpu_enabled ||
+           (webgpu_forced && webgpu_forced[0] == '1');
 }
 
 void
 ns_browser_sandbox(const char *self_exe)
 {
+    gboolean gpu_apis = browser_gpu_apis_enabled();
+    if (!gpu_apis)
+        g_setenv("ORC_CODE", "backup", TRUE);
+    ns_os_media_preinit();
     ns_security_win32_mitigations_init(FALSE);
+    if (gpu_apis)
+        ns_security_allow_gpu_devices();
+    ns_security_runtime_dir_read_only();
+    ns_security_deny_process_exec();
+    ns_security_landlock_scope_abstract_sockets();
     ns_security_sandbox_init(self_exe);
+    if (ns_config_get()->webgl_enabled)
+        ns_gl_prepare_for_sandbox();
+    ns_security_seccomp_deny_unix_sockets();
+    ns_security_seccomp_deny_sysv_ipc();
+    if (!gpu_apis) {
+        ns_mic_preload();
+        ns_spell_init();
+        ns_security_seccomp_deny_exec_memory();
+        ns_security_seccomp_deny_memfd();
+    }
     ns_security_seccomp_init();
 }
 
@@ -1000,7 +1355,6 @@ ns_browser_shutdown(void)
 {
     ns_font_shutdown();
     ns_bytecode_cache_shutdown();
-    ns_history_shutdown();
     ns_cache_shutdown();
     ns_net_shutdown();
     ns_config_shutdown();
@@ -1023,7 +1377,7 @@ static const char *
 browser_find_meta_refresh(const ns_node *n, int depth)
 {
     if (!n || depth > 1024) return NULL;
-    if (ns_node_is_element_named(n, "meta")) {
+    if (ns_node_is_tag(n, NS_TAG_META)) {
         const char *equiv = ns_element_get_attr(n, "http-equiv");
         if (equiv && g_ascii_strcasecmp(equiv, "refresh") == 0) {
             const char *content = ns_element_get_attr(n, "content");
@@ -1059,111 +1413,36 @@ browser_arm_declarative_refresh(ns_browser *b, const char *header_value)
     b->refresh_due_us = g_get_monotonic_time() + (gint64)(seconds * 1e6);
 }
 
-static gboolean
-browser_content_type_starts(const char *content_type, const char *prefix)
+static void
+browser_collect_meta_csp(GPtrArray *out, const ns_node *node, int depth)
 {
-    return content_type && prefix &&
-        g_ascii_strncasecmp(content_type, prefix, strlen(prefix)) == 0;
-}
-
-static gboolean
-browser_content_type_is_html(const char *content_type)
-{
-    return browser_content_type_starts(content_type, "text/html") ||
-           browser_content_type_starts(content_type, "application/xhtml");
-}
-
-static gboolean
-browser_content_type_is_json(const char *content_type)
-{
-    return browser_content_type_starts(content_type, "application/json") ||
-           browser_content_type_starts(content_type, "text/json") ||
-           (content_type && strstr(content_type, "+json") != NULL);
-}
-
-static gboolean
-browser_content_type_is_xml(const char *content_type)
-{
-    if (!content_type) return FALSE;
-    if (strstr(content_type, "xhtml") || strstr(content_type, "svg"))
-        return FALSE;
-    return browser_content_type_starts(content_type, "text/xml") ||
-           browser_content_type_starts(content_type, "application/xml") ||
-           strstr(content_type, "+xml") != NULL;
-}
-
-static gboolean
-browser_content_type_is_pdf(const char *content_type)
-{
-    return browser_content_type_starts(content_type, "application/pdf") ||
-           browser_content_type_starts(content_type, "application/x-pdf");
-}
-
-static char *
-browser_text_document(const char *url, const char *text)
-{
-    char *esc_url = ns_html_escape_text(url && *url ? url : "text file");
-    char *esc_text = ns_html_escape_text(text ? text : "");
-    char *html = g_strconcat(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>",
-        esc_url,
-        "</title><style>"
-        "body{margin:0;background:#fff;color:#111}"
-        "pre{margin:0;padding:12px;font:13px/1.45 ui-monospace,"
-        "\"SF Mono\",Menlo,Consolas,monospace;white-space:pre-wrap;"
-        "overflow-wrap:anywhere}"
-        "</style></head><body><pre>",
-        esc_text,
-        "</pre></body></html>",
-        NULL);
-    g_free(esc_url);
-    g_free(esc_text);
-    return html;
+    if (depth > 1024) return;
+    for (const ns_node *c = node ? node->first_child : NULL; c;
+         c = c->next_sibling) {
+        if (c->kind == NS_NODE_ELEMENT && c->name &&
+            g_ascii_strcasecmp(c->name, "meta") == 0) {
+            const char *he = ns_element_get_attr(c, "http-equiv");
+            const char *content = ns_element_get_attr(c, "content");
+            if (he && g_ascii_strcasecmp(he, "content-security-policy") == 0 &&
+                content && *content)
+                g_ptr_array_add(out, (gpointer)content);
+        }
+        browser_collect_meta_csp(out, c, depth + 1);
+    }
 }
 
 static void
-browser_prepare_document_response(ns_response *resp)
+browser_register_early_csp(const ns_node *doc, const char *url,
+                           const char *csp_header)
 {
-    if (!resp || !resp->body || !resp->content_type)
-        return;
-    const char *final_url = resp->final_url ? resp->final_url : "";
-    char *html = NULL;
-    if (browser_content_type_starts(resp->content_type, "image/")) {
-        html = ns_html_image_document(final_url);
-    } else if (browser_content_type_is_pdf(resp->content_type)) {
-        html = ns_pdf_document_html(resp->body->data, resp->body->len,
-                                    final_url);
-    } else if (browser_content_type_is_json(resp->content_type)) {
-        char *decoded = ns_html_decode_body_full((const char *)resp->body->data,
-                                                 resp->body->len,
-                                                 resp->content_type, NULL);
-        html = ns_html_json_document(final_url, decoded,
-                                     decoded ? strlen(decoded) : 0);
-        if (!html) html = browser_text_document(final_url, decoded);
-        g_free(decoded);
-    } else if (browser_content_type_is_xml(resp->content_type)) {
-        char *decoded = ns_html_decode_body_full((const char *)resp->body->data,
-                                                 resp->body->len,
-                                                 resp->content_type, NULL);
-        html = ns_html_xml_document(final_url, decoded,
-                                    decoded ? strlen(decoded) : 0);
-        if (!html) html = browser_text_document(final_url, decoded);
-        g_free(decoded);
-    } else if (browser_content_type_starts(resp->content_type, "text/") &&
-               !browser_content_type_is_html(resp->content_type)) {
-        char *decoded = ns_html_decode_body_full((const char *)resp->body->data,
-                                                 resp->body->len,
-                                                 resp->content_type, NULL);
-        html = browser_text_document(final_url, decoded);
-        g_free(decoded);
-    }
-    if (!html)
-        return;
-    g_byte_array_set_size(resp->body, 0);
-    g_byte_array_append(resp->body, (const guint8 *)html, strlen(html));
-    g_free(html);
-    g_free(resp->content_type);
-    resp->content_type = g_strdup("text/html; charset=utf-8");
+    GPtrArray *headers = g_ptr_array_new();
+    if (csp_header && *csp_header)
+        g_ptr_array_add(headers, (gpointer)csp_header);
+    browser_collect_meta_csp(headers, doc, 0);
+    g_ptr_array_add(headers, NULL);
+    if (headers->len > 1)
+        ns_net_csp_register(doc, url, (const char *const *)headers->pdata);
+    g_ptr_array_free(headers, TRUE);
 }
 
 static void
@@ -1198,6 +1477,44 @@ headers_have_no_store(const char *raw)
 static void browser_js_form_submit(const ns_node *form, const ns_node *submitter,
                                    gpointer user_data);
 
+static char *g_pending_permissions_policy;
+static char *g_pending_connection_allowlist;
+static gboolean g_pending_untrusted_transport;
+static char *g_pending_referrer_policy;
+static gboolean g_pending_cross_origin_isolated;
+
+static const char *
+browser_find_meta_referrer(const ns_node *node, int depth)
+{
+    if (depth > 64) return NULL;
+    const char *found = NULL;
+    for (const ns_node *c = node ? node->first_child : NULL; c;
+         c = c->next_sibling) {
+        if (c->kind == NS_NODE_ELEMENT && c->name &&
+            g_ascii_strcasecmp(c->name, "meta") == 0) {
+            const char *name = ns_element_get_attr(c, "name");
+            const char *content = ns_element_get_attr(c, "content");
+            if (name && g_ascii_strcasecmp(name, "referrer") == 0 &&
+                content && *content)
+                found = content;
+        }
+        const char *nested = browser_find_meta_referrer(c, depth + 1);
+        if (nested) found = nested;
+    }
+    return found;
+}
+
+static void
+browser_register_referrer_policy(const ns_node *doc, const char *url)
+{
+    g_autofree char *header = g_steal_pointer(&g_pending_referrer_policy);
+    const char *meta = browser_find_meta_referrer(doc, 0);
+    g_autofree char *combined = g_strjoin(",", header ? header : "",
+                                          meta ? meta : "", NULL);
+    ns_net_referrer_policy_register(doc, url, combined);
+}
+
+
 static ns_browser *
 browser_build_from_doc(ns_node *doc, char *base, int viewport_width,
                        double viewport_height, int settle_ms,
@@ -1216,11 +1533,18 @@ browser_build_from_doc(ns_node *doc, char *base, int viewport_width,
     ns_css_set_target_fragment(has_fragment && fragment && *fragment
                                    ? fragment : NULL);
 
+    browser_register_early_csp(doc, url, csp_header);
+    browser_register_referrer_policy(doc, url);
+    gboolean cross_origin_isolated = g_pending_cross_origin_isolated;
+    g_pending_cross_origin_isolated = FALSE;
+    if (cross_origin_isolated)
+        ns_net_coep_register(doc, url);
     if (ns_config_get()->speculative_preload)
         ns_engine_speculative_preload(doc, base, FALSE);
 
     ns_browser *b = g_new0(ns_browser, 1);
     b->pending_scroll_x = -1;
+    b->dppx = ns_css_device_pixel_ratio();
     b->doc = doc;
     b->doc_charset = doc_charset;
     b->doc_language = doc_language;
@@ -1238,8 +1562,10 @@ browser_build_from_doc(ns_node *doc, char *base, int viewport_width,
     b->styles = ns_engine_compute_cascade(doc, base, b->css_cache, NULL);
 
     b->anim = ns_anim_new();
+    ns_engine_anim_track_layout(b->anim, &b->layout);
     ns_engine_load_keyframes(b->anim, doc, base, b->css_cache);
     ns_engine_anim_observe(b->anim, b->styles, g_get_monotonic_time());
+    b->smil = ns_smil_new(doc, g_get_monotonic_time());
 
     b->js = ns_js_new(browser_js_log, b,
                       browser_js_mutated, b,
@@ -1253,25 +1579,43 @@ browser_build_from_doc(ns_node *doc, char *base, int viewport_width,
         ns_js_set_image_cache(b->js, b->images);
         ns_js_set_anim(b->js, b->anim);
         ns_js_set_form_submit_cb(b->js, browser_js_form_submit, b);
+        ns_js_set_repaint_cb(b->js, browser_js_repaint, b);
         ns_js_set_layout_flush_cb(b->js, browser_flush, b);
+        ns_js_set_style_flush_cb(b->js, browser_flush_style);
         ns_js_set_viewport_scroll_cb(b->js, browser_js_viewport_scroll, b);
+        ns_js_set_snapshot_cb(b->js, browser_js_snapshot, b);
         ns_js_set_scroll_to_cb(b->js, browser_js_scroll_to, b);
         ns_js_set_fragment_nav_cb(b->js, browser_js_fragment_navigate, b);
         ns_js_set_soft_nav_cb(b->js, browser_js_soft_navigate, b);
+        ns_js_set_popup_allowed_cb(b->js, browser_js_popup_allowed, b);
         ns_js_set_download_cb(b->js, browser_js_download, b);
         ns_js_set_clipboard_write_cb(b->js, browser_js_clipboard_write, b);
         ns_js_set_selection_cmd_cb(b->js, browser_js_selection_cmd, b);
         ns_js_set_audio_cb(b->js, browser_js_audio, b);
         ns_js_set_media_seek_cb(b->js, browser_media_seek, b);
         ns_js_set_media_play_cb(b->js, browser_media_play, b);
+        ns_js_set_media_source_cb(b->js, browser_media_source, b);
+        ns_js_set_media_forget_cb(b->js, browser_media_forget, b);
         ns_js_set_media_muted_cb(b->js, browser_media_muted, b);
+        ns_js_set_media_frame_cb(b->js, browser_media_frame, b);
         ns_js_set_mse_cb(b->js, browser_mse_data, b);
         ns_js_set_mse_buffered_cb(b->js, browser_mse_buffered, b);
         ns_js_set_mse_remove_cb(b->js, browser_mse_remove, b);
         ns_js_set_mse_bytes_cb(b->js, browser_mse_bytes, b);
         ns_js_set_media_volume_cb(b->js, browser_media_volume, b);
         ns_js_set_window_action_cb(b->js, browser_js_window_action, b);
+        if (g_opener_token)
+            ns_js_set_opener(b->js, g_opener_token, g_opener_origin);
         ns_js_add_csp_header(b->js, csp_header);
+        ns_js_set_permissions_policy(b->js, g_pending_permissions_policy);
+        ns_js_set_cross_origin_isolated(b->js, cross_origin_isolated);
+        ns_js_set_document_charset(b->js, b->doc_charset);
+        g_clear_pointer(&g_pending_permissions_policy, g_free);
+        ns_js_set_connection_allowlist(b->js, base,
+                                       g_pending_connection_allowlist);
+        g_clear_pointer(&g_pending_connection_allowlist, g_free);
+        ns_js_set_document_sandbox(b->js, doc, csp_header,
+                                   g_pending_untrusted_transport);
         browser_apply_meta_csp(b->js, doc, 0);
         const ns_config *run_cfg = ns_config_get();
         if (!run_cfg || run_cfg->javascript_enabled)
@@ -1293,7 +1637,7 @@ browser_build_from_doc(ns_node *doc, char *base, int viewport_width,
         browser_relayout(b);
     ns_node *fragment_target = fragment && *fragment
         ? ns_node_find_fragment_target(b->doc, fragment) : NULL;
-    if (fragment_target) browser_queue_scroll_to(b, fragment_target, TRUE);
+    if (fragment_target) browser_queue_scroll_to(b, fragment_target, TRUE, FALSE);
     else if (has_fragment && (!fragment || !*fragment)) {
         b->pending_scroll_y = 0;
         b->pending_scroll = TRUE;
@@ -1302,7 +1646,88 @@ browser_build_from_doc(ns_node *doc, char *base, int viewport_width,
 }
 
 static char *g_pending_referrer;
+static char *g_pending_initiator;
 static int g_pending_user_activated = -1;
+static gboolean g_pending_reload;
+
+ns_session_storage *
+ns_session_storage_new(void)
+{
+    return (ns_session_storage *)ns_js_session_storage_area_new();
+}
+
+void
+ns_session_storage_free(ns_session_storage *storage)
+{
+    if (storage) g_hash_table_unref((GHashTable *)storage);
+}
+
+unsigned long
+ns_session_storage_generation(void)
+{
+    return (unsigned long)ns_js_session_storage_generation();
+}
+
+char *
+ns_session_storage_serialize(ns_session_storage *storage)
+{
+    GString *out = g_string_new(NULL);
+    GHashTableIter outer;
+    gpointer origin, bucket;
+    if (storage) {
+        g_hash_table_iter_init(&outer, (GHashTable *)storage);
+        while (g_hash_table_iter_next(&outer, &origin, &bucket)) {
+            char *eo = g_strescape(origin, NULL);
+            GHashTableIter inner;
+            gpointer k, v;
+            g_hash_table_iter_init(&inner, bucket);
+            while (g_hash_table_iter_next(&inner, &k, &v)) {
+                char *ek = g_strescape(k, NULL);
+                char *ev = g_strescape(v, NULL);
+                g_string_append_printf(out, "%s\t%s\t%s\n", eo, ek, ev);
+                g_free(ek);
+                g_free(ev);
+            }
+            g_free(eo);
+        }
+    }
+    char *result = strdup(out->str);
+    g_string_free(out, TRUE);
+    return result;
+}
+
+int
+ns_session_storage_load(ns_session_storage *storage, const char *text)
+{
+    if (!storage) return -1;
+    GHashTable *area = (GHashTable *)storage;
+    g_hash_table_remove_all(area);
+    char **lines = g_strsplit(text ? text : "", "\n", -1);
+    for (int i = 0; lines[i]; i++) {
+        char **f = g_strsplit(lines[i], "\t", 3);
+        if (g_strv_length(f) == 3) {
+            char *origin = g_strcompress(f[0]);
+            GHashTable *bucket = g_hash_table_lookup(area, origin);
+            if (!bucket) {
+                bucket = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                               g_free, g_free);
+                g_hash_table_replace(area, g_strdup(origin), bucket);
+            }
+            g_hash_table_replace(bucket, g_strcompress(f[1]),
+                                 g_strcompress(f[2]));
+            g_free(origin);
+        }
+        g_strfreev(f);
+    }
+    g_strfreev(lines);
+    return 0;
+}
+
+void
+ns_browser_set_next_session_storage(ns_session_storage *storage)
+{
+    ns_js_set_next_session_storage_area((GHashTable *)storage);
+}
 
 void
 ns_browser_set_next_referrer(const char *url)
@@ -1312,9 +1737,90 @@ ns_browser_set_next_referrer(const char *url)
 }
 
 void
+ns_browser_set_next_initiator(const char *url)
+{
+    g_free(g_pending_initiator);
+    g_pending_initiator = (url && *url) ? g_strdup(url) : NULL;
+}
+
+void
 ns_browser_set_next_user_activated(int user_activated)
 {
     g_pending_user_activated = user_activated ? 1 : 0;
+}
+
+void
+ns_browser_set_next_reload(int reload)
+{
+    g_pending_reload = reload != 0;
+}
+
+void
+ns_browser_set_popups_supported(int supported)
+{
+    ns_js_set_popups_supported(supported != 0);
+}
+
+void
+ns_browser_set_opener(const char *token, const char *origin)
+{
+    if (!token || !*token) return;
+    g_free(g_opener_token);
+    g_free(g_opener_origin);
+    g_opener_token = g_strdup(token);
+    g_opener_origin = g_strdup(origin ? origin : "");
+}
+
+int
+ns_browser_popup_pending(void)
+{
+    return ns_js_popup_pending() ? 1 : 0;
+}
+
+char *
+ns_browser_popup_take(void)
+{
+    char *json = ns_js_popup_take_outbox();
+    char *out = json ? strdup(json) : NULL;
+    g_free(json);
+    return out;
+}
+
+void
+ns_browser_popup_deliver(ns_browser *b, const char *json)
+{
+    if (!b || !b->js || !json) return;
+    ns_js_popup_deliver(b->js, json);
+    b->dirty = TRUE;
+}
+
+void
+ns_browser_set_webauthn_support(int flags)
+{
+    ns_js_webauthn_set_support(flags);
+}
+
+int
+ns_browser_webauthn_pending(void)
+{
+    return ns_js_webauthn_pending() ? 1 : 0;
+}
+
+char *
+ns_browser_webauthn_take(void)
+{
+    char *json = ns_js_webauthn_take_outbox();
+    char *out = json ? strdup(json) : NULL;
+    g_free(json);
+    return out;
+}
+
+void
+ns_browser_webauthn_deliver(ns_browser *b, const char *json)
+{
+    if (!b || !b->js || !json) return;
+    ns_js_webauthn_deliver(b->js, json);
+    b->dirty = TRUE;
 }
 
 void
@@ -1332,6 +1838,71 @@ ns_browser_set_reduced_motion(int reduce)
 }
 
 static ns_browser *
+browser_open_blocked(const char *url, const char *host, ns_sb_verdict verdict,
+                     int viewport_width, double viewport_height, int settle_ms)
+{
+    char *html = ns_safebrowsing_interstitial(url, host, verdict);
+    ns_node *doc = ns_html_parse(html, html ? (gssize)strlen(html) : 0);
+    g_free(html);
+    ns_browser *b = browser_build_from_doc(doc, g_strdup(url), viewport_width,
+                                           viewport_height, settle_ms, FALSE,
+                                           NULL, NULL, NULL, g_strdup("UTF-8"),
+                                           url, NULL);
+    if (b) {
+        b->interstitial = TRUE;
+        b->security = verdict == NS_SB_INSECURE_HTTP ? NS_SEC_PLAIN
+                                                     : NS_SEC_DANGEROUS;
+    }
+    return b;
+}
+
+static GMutex g_http_consent_lock;
+static GHashTable *g_http_consent_asked;
+static GHashTable *g_http_consent_given;
+
+static GHashTable *
+http_consent_set(GHashTable **set)
+{
+    if (!*set)
+        *set = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    return *set;
+}
+
+static gboolean
+http_consent_was_given(const char *host)
+{
+    g_autofree char *low = g_ascii_strdown(host, -1);
+    g_mutex_lock(&g_http_consent_lock);
+    gboolean given = g_hash_table_contains(
+        http_consent_set(&g_http_consent_given), low);
+    g_mutex_unlock(&g_http_consent_lock);
+    return given;
+}
+
+static void
+http_consent_ask(const char *host)
+{
+    g_mutex_lock(&g_http_consent_lock);
+    g_hash_table_add(http_consent_set(&g_http_consent_asked),
+                     g_ascii_strdown(host, -1));
+    g_mutex_unlock(&g_http_consent_lock);
+}
+
+static gboolean
+http_consent_take_answer(const char *host)
+{
+    g_autofree char *low = g_ascii_strdown(host, -1);
+    g_mutex_lock(&g_http_consent_lock);
+    gboolean asked = g_hash_table_remove(
+        http_consent_set(&g_http_consent_asked), low);
+    if (asked)
+        g_hash_table_add(http_consent_set(&g_http_consent_given),
+                         g_steal_pointer(&low));
+    g_mutex_unlock(&g_http_consent_lock);
+    return asked;
+}
+
+static ns_browser *
 browser_open_common(const char *url, int viewport_width, double viewport_height,
                     int settle_ms,
                     const void *body, size_t body_len, const char *content_type)
@@ -1340,16 +1911,30 @@ browser_open_common(const char *url, int viewport_width, double viewport_height,
 
     g_autofree char *referrer = g_pending_referrer;
     g_pending_referrer = NULL;
+    g_autofree char *initiator = g_pending_initiator;
+    g_pending_initiator = NULL;
     int pending_user_activated = g_pending_user_activated;
     g_pending_user_activated = -1;
+    gboolean reload = g_pending_reload;
+    g_pending_reload = FALSE;
 
     if (g_str_has_prefix(url, NS_UNSAFE_CONTINUE_SCHEME)) {
-        char *real = g_strdup(url + strlen(NS_UNSAFE_CONTINUE_SCHEME));
+        const char *rest = url;
+        while (g_str_has_prefix(rest, NS_UNSAFE_CONTINUE_SCHEME))
+            rest += strlen(NS_UNSAFE_CONTINUE_SCHEME);
+        if (!browser_url_is_http(rest)) return NULL;
+        char *real = g_strdup(rest);
         char *host = ns_url_host_from(real);
         if (host) {
-            ns_safebrowsing_allow_host(host);
+            if (!g_str_has_prefix(real, "http://") ||
+                !http_consent_take_answer(host))
+                ns_safebrowsing_allow_host(host);
             g_free(host);
         }
+        g_pending_referrer = g_steal_pointer(&referrer);
+        g_pending_initiator = g_steal_pointer(&initiator);
+        g_pending_user_activated = pending_user_activated;
+        g_pending_reload = reload;
         ns_browser *b = browser_open_common(real, viewport_width,
                                             viewport_height, settle_ms,
                                             body, body_len, content_type);
@@ -1357,17 +1942,16 @@ browser_open_common(const char *url, int viewport_width, double viewport_height,
         return b;
     }
 
-    if (!body) {
+    {
         char *host = ns_url_host_from(url);
-        if (host && ns_safebrowsing_blocked(host)) {
-            char *html = ns_safebrowsing_interstitial(url, host);
+        ns_sb_verdict verdict = host ? ns_safebrowsing_check_url(url)
+                                     : NS_SB_SAFE;
+        if (verdict != NS_SB_SAFE) {
+            ns_browser *b = browser_open_blocked(url, host, verdict,
+                                                 viewport_width,
+                                                 viewport_height, settle_ms);
             g_free(host);
-            ns_node *doc = ns_html_parse(html, html ? (gssize)strlen(html) : 0);
-            g_free(html);
-            return browser_build_from_doc(doc, g_strdup(url), viewport_width,
-                                          viewport_height, settle_ms, FALSE,
-                                          NULL, NULL, NULL, g_strdup("UTF-8"),
-                                          url, NULL);
+            return b;
         }
         g_free(host);
     }
@@ -1384,25 +1968,66 @@ browser_open_common(const char *url, int viewport_width, double viewport_height,
     GError *err = NULL;
     ns_response *resp = NULL;
     gboolean user_activated = pending_user_activated >= 0
-        ? pending_user_activated != 0 : referrer == NULL;
+        ? pending_user_activated != 0 : referrer == NULL && initiator == NULL;
     if (https_url) {
-        resp = ns_engine_navigate_blocking(https_url, referrer,
-                                           user_activated, &err);
+        resp = reload ? ns_engine_reload_blocking(https_url, referrer, &err)
+                      : ns_engine_navigate_blocking(https_url, referrer,
+                                                    initiator,
+                                                    user_activated, &err);
         if (resp && !resp->error && resp->body) {
             fetch_url = https_url;
         } else {
+            g_autofree char *host = ns_url_host_from(fetch_url);
+            gboolean ask = host && !http_consent_was_given(host) &&
+                ns_net_http_fallback_needs_consent(
+                    fetch_url, resp ? resp->error : NULL);
             if (resp) ns_response_free(resp);
             resp = NULL;
             g_clear_error(&err);
+            if (ask) {
+                http_consent_ask(host);
+                ns_browser *b = browser_open_blocked(fetch_url, host,
+                                                     NS_SB_INSECURE_HTTP,
+                                                     viewport_width,
+                                                     viewport_height,
+                                                     settle_ms);
+                g_free(file_url);
+                g_free(stripped_url);
+                g_free(https_url);
+                return b;
+            }
         }
     }
-    if (!resp)
-        resp = body
-            ? ns_engine_navigate_post_blocking(
-                  fetch_url, referrer, body, body_len, content_type,
-                  user_activated, &err)
-            : ns_engine_navigate_blocking(fetch_url, referrer,
-                                          user_activated, &err);
+    if (!resp && body)
+        resp = ns_engine_navigate_post_blocking(fetch_url, referrer,
+                                                initiator, body,
+                                                body_len, content_type,
+                                                user_activated, &err);
+    else if (!resp && reload)
+        resp = ns_engine_reload_blocking(fetch_url, referrer, &err);
+    else if (!resp)
+        resp = ns_engine_navigate_blocking(fetch_url, referrer, initiator,
+                                           user_activated, &err);
+    char *landed_host = resp && resp->final_url
+        ? ns_url_host_from(resp->final_url) : NULL;
+    ns_sb_verdict landed_verdict = landed_host
+        ? ns_safebrowsing_check_url(resp->final_url) : NS_SB_SAFE;
+    if (landed_verdict != NS_SB_SAFE) {
+        char *landed = g_strdup(resp->final_url);
+        ns_response_free(resp);
+        g_clear_error(&err);
+        g_free(file_url);
+        g_free(stripped_url);
+        g_free(https_url);
+        ns_browser *b = browser_open_blocked(landed, landed_host,
+                                             landed_verdict,
+                                             viewport_width, viewport_height,
+                                             settle_ms);
+        g_free(landed);
+        g_free(landed_host);
+        return b;
+    }
+    g_free(landed_host);
     if (resp && !body && (resp->error || resp->status >= 400) &&
         (!resp->body || resp->body->len == 0)) {
         gboolean tls_failure = resp->error &&
@@ -1451,26 +2076,40 @@ browser_open_common(const char *url, int viewport_width, double viewport_height,
         !headers_have_no_store(resp->raw_headers);
     char *refresh_hdr = g_strdup(resp->refresh);
     char *doc_language = g_strdup(resp->content_language);
-    char *csp_header = g_strdup(resp->csp_header);
     g_free(file_url);
     g_free(stripped_url);
     g_free(https_url);
-    browser_prepare_document_response(resp);
+    ns_html_prepare_document_response(resp);
+    char *csp_header = g_strdup(resp->csp_header);
+    g_free(g_pending_permissions_policy);
+    g_pending_permissions_policy =
+        ns_net_raw_header_values(resp->raw_headers, "Permissions-Policy");
+    g_free(g_pending_connection_allowlist);
+    g_pending_connection_allowlist =
+        ns_net_raw_header_values(resp->raw_headers, "Connection-Allowlist");
+    g_pending_cross_origin_isolated =
+        ns_net_document_cross_origin_isolated(
+            resp->final_url ? resp->final_url : url, resp->raw_headers);
+    g_free(g_pending_referrer_policy);
+    g_pending_referrer_policy =
+        ns_net_raw_header_values(resp->raw_headers, "Referrer-Policy");
 
     char *doc_charset = NULL;
-    char *decoded = ns_html_decode_body_full((const char *)resp->body->data,
-                                             resp->body->len,
-                                             resp->content_type,
-                                             &doc_charset);
     const ns_config *parse_cfg = ns_config_get();
     gboolean scripting_on = !parse_cfg || parse_cfg->javascript_enabled;
-    ns_node *doc = scripting_on
-        ? ns_html_parse(decoded ? decoded : "",
-                        decoded ? (gssize)strlen(decoded) : 0)
-        : ns_html_parse_with_scripting(decoded ? decoded : "",
-                                       decoded ? (gssize)strlen(decoded) : 0,
-                                       FALSE);
-    g_free(decoded);
+    ns_node *doc = ns_html_take_loaded_document(resp, scripting_on);
+    if (doc) {
+        doc_charset = g_strdup("UTF-8");
+    } else {
+        gsize decoded_len = 0;
+        char *decoded = ns_html_decode_body_len(
+            (const char *)resp->body->data, resp->body->len,
+            resp->content_type, &doc_charset, &decoded_len);
+        doc = ns_parse_document_for_type(
+            decoded ? decoded : "", decoded ? (gssize)decoded_len : 0,
+            resp->content_type, scripting_on);
+        g_free(decoded);
+    }
     int sec = resp->security;
     if (sec == NS_SEC_NONE) {
         const char *u = resp->final_url ? resp->final_url : fetch_url;
@@ -1480,26 +2119,17 @@ browser_open_common(const char *url, int viewport_width, double viewport_height,
             sec = NS_SEC_PLAIN;
     }
     char *ip = g_strdup(resp->remote_ip);
-    ns_js_navigation_timing navigation_timing = {
-        .origin_us = resp->request_start_us,
-        .origin_real_ms = resp->request_start_real_ms,
-        .domain_lookup_start_ms = 0,
-        .domain_lookup_end_ms = resp->domain_lookup_ms,
-        .connect_start_ms = resp->domain_lookup_ms,
-        .connect_end_ms = resp->connect_ms,
-        .secure_connection_start_ms = resp->connect_ms < resp->tls_ms
-            ? resp->connect_ms : 0,
-        .request_start_ms = resp->pretransfer_ms,
-        .response_start_ms = resp->response_start_ms,
-        .response_end_ms = resp->response_end_ms,
-    };
+    ns_js_navigation_timing navigation_timing =
+        ns_engine_navigation_timing(resp);
     ns_response_free(resp);
 
+    g_pending_untrusted_transport = sec == NS_SEC_INVALID;
     ns_browser *b = browser_build_from_doc(doc, base, viewport_width,
                                            viewport_height, settle_ms,
                                            bfcache_ok, refresh_hdr, doc_language,
                                            csp_header, doc_charset, url,
                                            &navigation_timing);
+    g_pending_untrusted_transport = FALSE;
     if (b) {
         b->security = sec;
         b->remote_ip = ip;
@@ -1525,15 +2155,6 @@ ns_browser_open_viewport(const char *url, int viewport_width,
 }
 
 ns_browser *
-ns_browser_open_post(const char *url, int viewport_width, int settle_ms,
-                     const void *body, size_t body_len,
-                     const char *content_type)
-{
-    return browser_open_common(url, viewport_width, 0.0, settle_ms,
-                               body, body_len, content_type);
-}
-
-ns_browser *
 ns_browser_open_post_viewport(const char *url, int viewport_width,
                               double viewport_height, int settle_ms,
                               const void *body, size_t body_len,
@@ -1541,6 +2162,29 @@ ns_browser_open_post_viewport(const char *url, int viewport_width,
 {
     return browser_open_common(url, viewport_width, viewport_height, settle_ms,
                                body, body_len, content_type);
+}
+
+ns_browser *
+ns_browser_open_html(const char *html, const char *base_url,
+                     int viewport_width, double viewport_height,
+                     int settle_ms)
+{
+    if (!html) return NULL;
+    g_clear_pointer(&g_pending_referrer, g_free);
+    g_clear_pointer(&g_pending_initiator, g_free);
+    g_pending_user_activated = -1;
+    g_pending_reload = FALSE;
+    const char *url = base_url && *base_url ? base_url : "about:blank";
+    g_autofree char *valid = g_utf8_validate(html, -1, NULL)
+        ? NULL : g_utf8_make_valid(html, -1);
+    const char *text = valid ? valid : html;
+    const ns_config *cfg = ns_config_get();
+    ns_node *doc = ns_html_parse_with_scripting(
+        text, (gssize)strlen(text), !cfg || cfg->javascript_enabled);
+    return browser_build_from_doc(doc, g_strdup(url), viewport_width,
+                                  viewport_height, settle_ms, FALSE,
+                                  NULL, NULL, NULL, g_strdup("UTF-8"),
+                                  url, NULL);
 }
 
 char *
@@ -1686,6 +2330,168 @@ ns_browser_render_image(ns_browser *browser, const char *path)
     return rc;
 }
 
+unsigned char *
+ns_browser_render_png(ns_browser *browser, double x, double y, double width,
+                      double height, double scale, size_t *out_len,
+                      int *out_width, int *out_height)
+{
+    if (out_len) *out_len = 0;
+    if (!browser || !browser->layout || !out_len) return NULL;
+    int page_w = 0, page_h = 0;
+    if (ns_browser_page_size(browser, &page_w, &page_h) != 0) return NULL;
+    if (!(x > 0)) x = 0;
+    if (!(y > 0)) y = 0;
+    if (!(width > 0)) width = (double)page_w - x;
+    if (!(height > 0)) height = (double)page_h - y;
+    if (!(width > 0) || !(height > 0)) return NULL;
+
+    browser_wait_images(browser);
+
+    ns_paint_set_js(browser->js);
+    ns_paint_set_anim(browser->anim);
+    GByteArray *png = ns_engine_png_bytes(browser->layout, x, y, width, height,
+                                          scale, out_width, out_height);
+    ns_paint_set_anim(NULL);
+    ns_paint_set_js(NULL);
+    if (!png) return NULL;
+
+    unsigned char *out = malloc(png->len ? png->len : 1);
+    if (out) {
+        memcpy(out, png->data, png->len);
+        *out_len = png->len;
+    }
+    g_byte_array_free(png, TRUE);
+    return out;
+}
+
+void
+ns_pdf_options_init(ns_pdf_options *options)
+{
+    if (!options) return;
+    memset(options, 0, sizeof *options);
+    options->margin_top = -1;
+    options->margin_right = -1;
+    options->margin_bottom = -1;
+    options->margin_left = -1;
+    options->scale = 1.0;
+}
+
+static void
+browser_pdf_setup(const ns_pdf_options *o, ns_print_setup *setup)
+{
+    ns_print_setup_default(setup);
+    if (o->width > 1 && o->height > 1) {
+        setup->width = o->width;
+        setup->height = o->height;
+    }
+    if (o->landscape && setup->height > setup->width) {
+        double w = setup->width;
+        setup->width = setup->height;
+        setup->height = w;
+    }
+    if (o->margin_top >= 0) setup->margin_top = o->margin_top;
+    if (o->margin_right >= 0) setup->margin_right = o->margin_right;
+    if (o->margin_bottom >= 0) setup->margin_bottom = o->margin_bottom;
+    if (o->margin_left >= 0) setup->margin_left = o->margin_left;
+}
+
+static gboolean
+browser_pdf_layout(ns_browser *browser, const ns_print_setup *setup,
+                   double scale)
+{
+    double w = (setup->width - setup->margin_left - setup->margin_right) / scale;
+    double h = (setup->height - setup->margin_top - setup->margin_bottom) / scale;
+    if (!(w >= 1) || !(h >= 1)) return FALSE;
+    gboolean changed = (int)w != browser->vw || h != browser->vh;
+    browser->vw = (int)w;
+    browser->vh = h;
+    return changed;
+}
+
+static void
+browser_pdf_lay_out(ns_browser *browser, const ns_pdf_options *o,
+                    ns_print_setup *setup, double scale)
+{
+    if (!o->screen_media) ns_css_set_print_media(TRUE);
+    browser_pdf_layout(browser, setup, scale);
+    browser_relayout(browser);
+    const ns_css_page_rule *rule =
+        o->ignore_css_page_size ? NULL : ns_render_page_rule();
+    if (rule) {
+        ns_print_setup_apply_page_rule(setup, rule);
+        if (browser_pdf_layout(browser, setup, scale))
+            browser_relayout(browser);
+    }
+    browser_wait_images(browser);
+}
+
+static unsigned char *
+browser_take_bytes(GByteArray *bytes, size_t *out_len)
+{
+    if (!bytes) return NULL;
+    unsigned char *out = malloc(bytes->len ? bytes->len : 1);
+    if (out) {
+        memcpy(out, bytes->data, bytes->len);
+        *out_len = bytes->len;
+    }
+    g_byte_array_free(bytes, TRUE);
+    return out;
+}
+
+unsigned char *
+ns_browser_render_pdf(ns_browser *browser, const ns_pdf_options *options,
+                      size_t *out_len, int *out_pages)
+{
+    if (out_len) *out_len = 0;
+    if (out_pages) *out_pages = 0;
+    if (!browser || !browser->doc || !out_len) return NULL;
+    ns_pdf_options defaults;
+    ns_pdf_options_init(&defaults);
+    const ns_pdf_options *o = options ? options : &defaults;
+    double scale = o->scale >= 0.1 && o->scale <= 10 ? o->scale : 1.0;
+
+    free(ns_browser_eval(browser, "window.dispatchEvent(new Event('beforeprint'))"));
+    browser_wait_images(browser);
+
+    ns_print_setup setup;
+    browser_pdf_setup(o, &setup);
+    int saved_vw = browser->vw;
+    double saved_vh = browser->vh;
+
+    browser_pdf_lay_out(browser, o, &setup, scale);
+
+    char *title = o->title ? NULL : ns_browser_title(browser);
+    char *url = ns_browser_url(browser);
+    ns_engine_pdf job = {
+        .content_scale = scale,
+        .title = o->title ? o->title : title,
+        .author = o->author,
+        .creation_date = o->creation_date,
+        .url = url,
+        .page_ranges = o->page_ranges,
+        .header = { o->header_left, o->header_center, o->header_right },
+        .footer = { o->footer_left, o->footer_center, o->footer_right },
+    };
+    GByteArray *pdf = NULL;
+    if (browser->layout) {
+        ns_paint_set_js(browser->js);
+        ns_paint_set_anim(browser->anim);
+        pdf = ns_engine_pdf_bytes(browser->layout, &setup, &job, out_pages);
+        ns_paint_set_anim(NULL);
+        ns_paint_set_js(NULL);
+    }
+    free(title);
+    free(url);
+
+    ns_css_set_print_media(FALSE);
+    browser->vw = saved_vw;
+    browser->vh = saved_vh;
+    browser_relayout(browser);
+    free(ns_browser_eval(browser, "window.dispatchEvent(new Event('afterprint'))"));
+
+    return browser_take_bytes(pdf, out_len);
+}
+
 GPtrArray *
 ns_browser_print_pages(ns_browser *browser, ns_print_setup *out_setup)
 {
@@ -1730,6 +2536,125 @@ ns_browser_print_pages(ns_browser *browser, ns_print_setup *out_setup)
     return pages;
 }
 
+static gboolean
+box_style_moves_on_screen(const ns_style *st)
+{
+    if (!st) return FALSE;
+    const char *pos = ns_style_keyword(st, NS_CSS_POSITION);
+    if (pos && (g_ascii_strcasecmp(pos, "fixed") == 0 ||
+                g_ascii_strcasecmp(pos, "sticky") == 0))
+        return TRUE;
+    const ns_css_prop moving[] = { NS_CSS_TRANSFORM, NS_CSS_TRANSLATE,
+                                   NS_CSS_ROTATE, NS_CSS_SCALE };
+    for (size_t i = 0; i < G_N_ELEMENTS(moving); i++) {
+        const ns_css_value *v = st->values[moving[i]];
+        if (v && !ns_css_keyword_is(v, "none")) return TRUE;
+    }
+    return FALSE;
+}
+
+static gboolean
+box_page_position_uncertain(const ns_box *b)
+{
+    for (const ns_box *a = b; a; a = a->parent) {
+        if (a->parent && a->scrolls) return TRUE;
+        if (ns_box_is_fixed(a) || box_style_moves_on_screen(a->style))
+            return TRUE;
+    }
+    return FALSE;
+}
+
+typedef struct {
+    GHashTable *advanced;
+    GHashTable *found;
+    ns_js      *js;
+    double      x0, y0, x1, y1;
+    gboolean    visible;
+} image_onscreen_scan;
+
+static void
+image_onscreen_note(image_onscreen_scan *scan, const ns_box *b,
+                    const void *img)
+{
+    if (!img || !g_hash_table_contains(scan->advanced, img)) return;
+    g_hash_table_add(scan->found, (gpointer)img);
+    if (box_page_position_uncertain(b)) {
+        scan->visible = TRUE;
+        return;
+    }
+    double x = b->x + b->margin.left, y = b->y + b->margin.top;
+    double w = b->content_width + b->padding.left + b->padding.right +
+               b->border.left + b->border.right;
+    double h = b->content_height + b->padding.top + b->padding.bottom +
+               b->border.top + b->border.bottom;
+    if (x <= scan->x1 && x + w >= scan->x0 && y <= scan->y1 && y + h >= scan->y0)
+        scan->visible = TRUE;
+}
+
+static void
+image_onscreen_note_list(image_onscreen_scan *scan, const ns_box *b,
+                         const GPtrArray *images)
+{
+    if (!images) return;
+    for (guint i = 0; i < images->len && !scan->visible; i++)
+        image_onscreen_note(scan, b, g_ptr_array_index(images, i));
+}
+
+static void
+image_onscreen_walk(image_onscreen_scan *scan, const ns_box *b, int depth)
+{
+    if (!b || scan->visible || depth > 4096) return;
+    if (b->dom && scan->js && ns_node_is_tag(b->dom, NS_TAG_IMG))
+        image_onscreen_note(scan, b, ns_js_image_for_node(scan->js, b->dom));
+    const ns_box_media *m = b->media;
+    if (m) {
+        image_onscreen_note(scan, b, m->image);
+        image_onscreen_note(scan, b, m->bg_image);
+        image_onscreen_note(scan, b, m->marker_image);
+        image_onscreen_note(scan, b, m->border_image);
+        image_onscreen_note(scan, b, m->mask_image);
+        image_onscreen_note_list(scan, b, m->bg_layer_images);
+        image_onscreen_note_list(scan, b, m->svg_images);
+    }
+    for (const ns_box *c = b->first_child; c; c = c->next_sibling)
+        image_onscreen_walk(scan, c, depth + 1);
+    if (b->inline_atomics)
+        for (guint i = 0; i < b->inline_atomics->len; i++)
+            image_onscreen_walk(scan,
+                g_array_index(b->inline_atomics, ns_inline_atomic, i).box,
+                depth + 1);
+}
+
+static gboolean
+browser_advanced_images_onscreen(ns_browser *b, GHashTable *advanced)
+{
+    if (g_hash_table_size(advanced) == 0) return FALSE;
+    if (!b->layout) return TRUE;
+    double view_h = b->cur_viewport_h > 0.0 ? b->cur_viewport_h : b->vh;
+    image_onscreen_scan scan = {
+        .advanced = advanced,
+        .found = g_hash_table_new(g_direct_hash, g_direct_equal),
+        .js = b->js,
+        .x0 = b->cur_scroll_x - b->vw, .x1 = b->cur_scroll_x + 2.0 * b->vw,
+        .y0 = b->cur_scroll_y - view_h, .y1 = b->cur_scroll_y + 2.0 * view_h,
+    };
+    image_onscreen_walk(&scan, b->layout, 0);
+    gboolean visible = scan.visible ||
+        g_hash_table_size(scan.found) < g_hash_table_size(advanced);
+    g_hash_table_destroy(scan.found);
+    return visible;
+}
+
+static gboolean
+browser_tick_images(ns_browser *b, gint64 now)
+{
+    GHashTable *advanced = g_hash_table_new(g_direct_hash, g_direct_equal);
+    gboolean changed = ns_image_cache_tick_frames(b->images, now, advanced) &&
+                       browser_advanced_images_onscreen(b, advanced);
+    g_hash_table_destroy(advanced);
+    return changed;
+}
+
 int
 ns_browser_tick(ns_browser *browser, int budget_ms)
 {
@@ -1769,18 +2694,20 @@ ns_browser_tick(ns_browser *browser, int budget_ms)
             changed = TRUE;
         }
     }
+    changed |= browser_sync_scroll_timelines(browser);
     for (;;) {
         gint64 now = g_get_monotonic_time();
-        if (browser->images && ns_image_cache_tick(browser->images, now)) {
+        if (browser->images && browser_tick_images(browser, now)) {
             changed = TRUE;
             other_changed = TRUE;
         }
         if (browser->videos && browser->layout) {
-            ns_video_cache_discover(browser->videos, browser->layout, browser->doc, now);
-            ns_video_cache_note_layout(browser->videos, browser->layout,
-                                       browser->cur_scroll_x,
-                                       browser->cur_scroll_y,
-                                       browser->cur_scale);
+            if (browser->videos_noted_seq != browser->layout_seq) {
+                ns_video_cache_discover(browser->videos, browser->layout,
+                                        browser->doc, now);
+                ns_video_cache_note_layout(browser->videos, browser->layout);
+                browser->videos_noted_seq = browser->layout_seq;
+            }
             if (ns_video_cache_tick(browser->videos, now)) {
                 changed = TRUE;
                 video_changed = TRUE;
@@ -1789,8 +2716,12 @@ ns_browser_tick(ns_browser *browser, int budget_ms)
         if (browser->anim && ns_anim_tick(browser->anim, now)) {
             changed = TRUE;
             other_changed = TRUE;
-            browser->cascade_dirty = TRUE;
+            browser_note_anim_tick(browser);
             if (ns_anim_needs_layout(browser->anim)) browser->dirty = TRUE;
+        }
+        if (browser_tick_smil(browser, now)) {
+            changed = TRUE;
+            other_changed = TRUE;
         }
         if (browser->anim && browser->js)
             ns_js_dispatch_anim_events(browser->js, browser->anim);
@@ -1798,6 +2729,7 @@ ns_browser_tick(ns_browser *browser, int budget_ms)
             changed = TRUE;
             other_changed = TRUE;
         }
+        ns_js_hold_animation_frames(browser->js, TRUE);
 
         gboolean did_iter = FALSE;
         int it = 0;
@@ -1811,7 +2743,16 @@ ns_browser_tick(ns_browser *browser, int budget_ms)
         if (++guard >= 4096) break;
         if (g_get_monotonic_time() >= deadline) break;
     }
+    ns_js_hold_animation_frames(browser->js, FALSE);
+    if (browser->svg_external_seen != ns_svg_external_generation()) {
+        browser->svg_external_seen = ns_svg_external_generation();
+        changed = TRUE;
+        other_changed = TRUE;
+    }
+    changed |= browser_sync_scroll_timelines(browser);
     if (browser->js && ns_js_consume_mutated(browser->js))
+        browser->dirty = TRUE;
+    if (browser_transform_catchup_due(browser))
         browser->dirty = TRUE;
     if (browser->dirty && browser_mutation_relayout_due(browser)) {
         if (browser_relayout_from_mutation(browser)) {
@@ -1821,15 +2762,16 @@ ns_browser_tick(ns_browser *browser, int budget_ms)
             if (browser->videos && browser->layout) {
                 ns_video_cache_discover(browser->videos, browser->layout,
                                         browser->doc, g_get_monotonic_time());
-                ns_video_cache_note_layout(browser->videos, browser->layout,
-                                           browser->cur_scroll_x,
-                                           browser->cur_scroll_y,
-                                           browser->cur_scale);
+                ns_video_cache_note_layout(browser->videos, browser->layout);
             }
         }
     }
     browser_follow_scroll_anchor(browser);
     if (browser->pending_scroll) changed = TRUE;
+    if (browser->repaint_requested) {
+        browser->repaint_requested = FALSE;
+        changed = TRUE;
+    }
     (void)video_changed;
     (void)other_changed;
     if (!changed && browser->videos &&
@@ -1844,6 +2786,7 @@ ns_browser_animating(ns_browser *browser)
     if (!browser) return 0;
     if (browser->dirty) return 1;
     if (browser->hover_restyle_pending) return 1;
+    if (browser->repaint_requested) return 1;
     if (browser->refresh_due_us || browser->refresh_url) return 1;
     if (browser_images_outstanding(browser) > 0) return 1;
     if (browser->js && ns_js_has_pending_animation_frame(browser->js))
@@ -1852,11 +2795,77 @@ ns_browser_animating(ns_browser *browser)
         return 1;
     if (browser->anim && ns_anim_has_active(browser->anim))
         return 1;
+    if (ns_smil_has_active(browser->smil))
+        return 1;
+    if (ns_paint_svg_images_animating(g_get_monotonic_time()))
+        return 1;
     if (browser->images && ns_image_cache_animating(browser->images))
         return 1;
     if (browser->videos && ns_video_cache_animating(browser->videos))
         return 1;
+    if (ns_svg_external_pending() > 0)
+        return 1;
     return 0;
+}
+
+static gboolean
+browser_needs_frame_tick(ns_browser *browser)
+{
+    return browser->dirty || browser->hover_restyle_pending ||
+           browser->repaint_requested ||
+           (browser->refresh_url && !browser->refresh_due_us) ||
+           browser_images_outstanding(browser) > 0 ||
+           (browser->js && ns_js_needs_frame_tick(browser->js)) ||
+           (browser->anim && ns_anim_needs_frames(browser->anim)) ||
+           ns_smil_has_active(browser->smil) ||
+           ns_paint_svg_images_animating(g_get_monotonic_time()) ||
+           (browser->videos && ns_video_cache_animating(browser->videos)) ||
+           ns_svg_external_pending() > 0;
+}
+
+static int
+browser_main_context_timeout_ms(void)
+{
+    GMainContext *ctx = g_main_context_default();
+    if (!g_main_context_acquire(ctx)) return 0;
+    int max_priority = G_PRIORITY_DEFAULT;
+    int timeout = 0;
+    if (!g_main_context_prepare(ctx, &max_priority)) {
+        GPollFD fds[32];
+        g_main_context_query(ctx, max_priority, &timeout, fds,
+                             G_N_ELEMENTS(fds));
+    }
+    g_main_context_release(ctx);
+    return timeout;
+}
+
+static gint64
+browser_earliest(gint64 a, gint64 b)
+{
+    if (a < 0) return b;
+    if (b < 0) return a;
+    return a < b ? a : b;
+}
+
+int
+ns_browser_wake_ms(ns_browser *browser)
+{
+    if (!browser || !ns_browser_animating(browser)) return -1;
+    if (browser_needs_frame_tick(browser)) return 0;
+    gint64 now = g_get_monotonic_time();
+    gint64 due = browser->refresh_due_us > 0 ? browser->refresh_due_us : -1;
+    if (browser->images)
+        due = browser_earliest(due,
+                               ns_image_cache_next_frame_us(browser->images,
+                                                            now));
+    if (browser->anim)
+        due = browser_earliest(due, ns_anim_next_due_us(browser->anim, now));
+    int timeout = browser_main_context_timeout_ms();
+    if (timeout >= 0)
+        due = browser_earliest(due, now + (gint64)timeout * 1000);
+    if (due <= now) return 0;
+    gint64 ms = (due - now + 999) / 1000;
+    return ms > G_MAXINT ? G_MAXINT : (int)ms;
 }
 
 int
@@ -1878,10 +2887,18 @@ ns_browser_set_viewport(ns_browser *browser, int css_width, double css_height)
 }
 
 int
-ns_browser_set_viewport_width(ns_browser *browser, int css_width)
+ns_browser_set_device_pixel_ratio(ns_browser *browser, double dppx)
 {
-    return ns_browser_set_viewport(browser, css_width,
-                                   (double)css_width * 0.75);
+    if (!(dppx > 0)) return -1;
+    ns_css_set_device_pixel_ratio(dppx);
+    if (!browser || !browser->doc || browser->dppx == dppx) return 0;
+    browser->dppx = dppx;
+    if (browser->js) {
+        ns_js_sync_window_metrics(browser->js);
+        ns_js_reeval_media_queries(browser->js);
+    }
+    browser_relayout(browser);
+    return 1;
 }
 
 void
@@ -1895,6 +2912,13 @@ int
 ns_browser_page_size(ns_browser *browser, int *out_width, int *out_height)
 {
     if (!browser || !browser->layout) return -1;
+    if (browser->page_size_seq == browser->layout_seq &&
+        browser->page_size_vw == browser->vw &&
+        browser->page_size_vh == browser->vh) {
+        if (out_width)  *out_width  = browser->page_size_w;
+        if (out_height) *out_height = browser->page_size_h;
+        return 0;
+    }
     gboolean hide_x = root_axis_overflow_hidden(browser->layout,
                                                 NS_CSS_OVERFLOW_X);
     gboolean hide_y = root_axis_overflow_hidden(browser->layout,
@@ -1905,9 +2929,14 @@ ns_browser_page_size(ns_browser *browser, int *out_width, int *out_height)
     if (!hide_y)
         bottom = ns_box_max_bottom(browser->layout, bottom);
     if (!(bottom > 0)) bottom = 0;
-    if (out_width)  *out_width  = (int)w;
     int ypad = (!hide_y && bottom > browser->vh + 0.5) ? 32 : 0;
-    if (out_height) *out_height = (int)bottom + ypad;
+    browser->page_size_seq = browser->layout_seq;
+    browser->page_size_vw = browser->vw;
+    browser->page_size_vh = browser->vh;
+    browser->page_size_w = (int)w;
+    browser->page_size_h = (int)bottom + ypad;
+    if (out_width)  *out_width  = browser->page_size_w;
+    if (out_height) *out_height = browser->page_size_h;
     return 0;
 }
 
@@ -1922,17 +2951,13 @@ ns_browser_render_rgba(ns_browser *browser, int scroll_x, int scroll_y,
 
     browser->cur_scroll_x = (double)scroll_x;
     browser->cur_scroll_y = (double)scroll_y;
-    browser->cur_scale = scale;
     browser->cur_viewport_h = (double)height / scale;
     browser_ensure_images(browser);
     if (browser->videos && browser->layout) {
         gint64 now = g_get_monotonic_time();
         ns_video_cache_discover(browser->videos, browser->layout,
                                 browser->doc, now);
-        ns_video_cache_note_layout(browser->videos, browser->layout,
-                                   browser->cur_scroll_x,
-                                   browser->cur_scroll_y,
-                                   browser->cur_scale);
+        ns_video_cache_note_layout(browser->videos, browser->layout);
     }
 
     cairo_surface_t *surf =
@@ -1959,7 +2984,6 @@ ns_browser_render_rgba(ns_browser *browser, int scroll_x, int scroll_y,
                                 &browser->selection);
     else
         ns_paint(cr, browser->layout, highlight);
-    ns_video_cache_flush_composites(browser->videos, g_get_monotonic_time());
     ns_paint_set_search(FALSE, NULL);
     ns_paint_set_anim(NULL);
     ns_paint_set_js(NULL);
@@ -2028,6 +3052,92 @@ ns_browser_snap_document(ns_browser *browser, double viewport_w,
     return 1;
 }
 
+static void
+browser_note_viewport(ns_browser *browser, int scroll_x, int scroll_y,
+                      int height, double scale)
+{
+    browser->cur_scroll_x = (double)scroll_x;
+    browser->cur_scroll_y = (double)scroll_y;
+    browser->cur_viewport_h = (double)height / scale;
+    ns_box_set_hit_viewport(browser->cur_scroll_x, browser->cur_scroll_y);
+    browser_sync_scroll_timelines(browser);
+    browser_ensure_images(browser);
+    if (browser->videos && browser->layout) {
+        gint64 now = g_get_monotonic_time();
+        ns_video_cache_discover(browser->videos, browser->layout,
+                                browser->doc, now);
+        ns_video_cache_note_layout(browser->videos, browser->layout);
+    }
+}
+
+static cairo_t *
+browser_paint_context(unsigned char *out, int width, int height, int stride,
+                      double scale)
+{
+    cairo_surface_t *surf =
+        cairo_image_surface_create_for_data(out, CAIRO_FORMAT_ARGB32,
+                                            width, height, stride);
+    if (cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS) {
+        cairo_surface_destroy(surf);
+        return NULL;
+    }
+    cairo_t *cr = cairo_create(surf);
+    cairo_surface_destroy(surf);
+    cairo_set_tolerance(cr, scale > 0 ? 0.5 / scale : 0.5);
+    cairo_set_antialias(cr, CAIRO_ANTIALIAS_FAST);
+    cairo_rectangle(cr, 0, 0, width, height);
+    cairo_clip(cr);
+    return cr;
+}
+
+static void
+browser_paint_context_done(cairo_t *cr)
+{
+    cairo_surface_t *surf = cairo_surface_reference(cairo_get_target(cr));
+    cairo_destroy(cr);
+    cairo_surface_flush(surf);
+    cairo_surface_destroy(surf);
+}
+
+static void
+browser_paint_begin(ns_browser *browser)
+{
+    ns_paint_set_js(browser->js);
+    ns_paint_set_anim(browser->anim);
+    ns_paint_set_search(browser->search_case, browser->search_active);
+    ns_paint_set_caret_visible(browser->caret_paint_visible);
+}
+
+static void
+browser_paint_end(void)
+{
+    ns_paint_set_caret_visible(TRUE);
+    ns_paint_set_search(FALSE, NULL);
+    ns_paint_set_anim(NULL);
+    ns_paint_set_js(NULL);
+}
+
+static const ns_selection *
+browser_paint_selection(ns_browser *browser)
+{
+    return ns_selection_has_range(&browser->selection) ? &browser->selection
+                                                       : NULL;
+}
+
+static void
+browser_dump_frame(cairo_surface_t *surf)
+{
+    const char *dump_dir = g_getenv("NS_FRAME_DUMP");
+    if (!dump_dir) return;
+    static int frame_no;
+    if (frame_no % 30 == 0) {
+        char *path = g_strdup_printf("%s/frame-%05d.png", dump_dir, frame_no);
+        cairo_surface_write_to_png(surf, path);
+        g_free(path);
+    }
+    frame_no++;
+}
+
 int
 ns_browser_render_argb32(ns_browser *browser, int scroll_x, int scroll_y,
                          int width, int height, double scale,
@@ -2037,75 +3147,383 @@ ns_browser_render_argb32(ns_browser *browser, int scroll_x, int scroll_y,
     if (width <= 0 || height <= 0 || stride < width * 4) return -1;
     if (!(scale > 0)) scale = 1.0;
 
-    browser->cur_scroll_x = (double)scroll_x;
-    browser->cur_scroll_y = (double)scroll_y;
-    browser->cur_scale = scale;
-    browser->cur_viewport_h = (double)height / scale;
-    ns_box_set_hit_viewport(browser->cur_scroll_x, browser->cur_scroll_y);
-    browser_ensure_images(browser);
-    if (browser->videos && browser->layout) {
-        gint64 now = g_get_monotonic_time();
-        ns_video_cache_discover(browser->videos, browser->layout,
-                                browser->doc, now);
-        ns_video_cache_note_layout(browser->videos, browser->layout,
-                                   browser->cur_scroll_x,
-                                   browser->cur_scroll_y,
-                                   browser->cur_scale);
-    }
-
-    cairo_surface_t *surf =
-        cairo_image_surface_create_for_data(out, CAIRO_FORMAT_ARGB32,
-                                            width, height, stride);
-    if (cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS) {
-        cairo_surface_destroy(surf);
-        return -1;
-    }
-    cairo_t *cr = cairo_create(surf);
-    cairo_set_tolerance(cr, scale > 0 ? 0.5 / scale : 0.5);
-    cairo_set_antialias(cr, CAIRO_ANTIALIAS_FAST);
-    cairo_rectangle(cr, 0, 0, width, height);
-    cairo_clip(cr);
+    browser_note_viewport(browser, scroll_x, scroll_y, height, scale);
+    cairo_t *cr = browser_paint_context(out, width, height, stride, scale);
+    if (!cr) return -1;
     cairo_scale(cr, scale, scale);
     cairo_translate(cr, -(double)scroll_x, -(double)scroll_y);
 
-
-
-    ns_paint_set_js(browser->js);
-    ns_paint_set_anim(browser->anim);
-    ns_paint_set_search(browser->search_case, browser->search_active);
-    ns_paint_set_caret_visible(browser->caret_paint_visible);
-    const char *highlight = browser->search_query;
+    browser_paint_begin(browser);
     gint64 paint_t0 = g_get_monotonic_time();
-    if (ns_selection_has_range(&browser->selection))
-        ns_paint_with_selection(cr, browser->layout, highlight,
-                                &browser->selection);
+    const ns_selection *sel = browser_paint_selection(browser);
+    if (sel)
+        ns_paint_with_selection(cr, browser->layout, browser->search_query,
+                                sel);
     else
-        ns_paint(cr, browser->layout, highlight);
-    ns_video_cache_flush_composites(browser->videos, g_get_monotonic_time());
+        ns_paint(cr, browser->layout, browser->search_query);
     if (g_getenv("NS_PROFILE"))
         g_printerr("[profile] paint %6.1fms %dx%d\n",
                    (double)(g_get_monotonic_time() - paint_t0) / 1000.0,
                    width, height);
-    ns_paint_set_caret_visible(TRUE);
-    ns_paint_set_search(FALSE, NULL);
-    ns_paint_set_anim(NULL);
-    ns_paint_set_js(NULL);
+    browser_paint_end();
 
-    cairo_destroy(cr);
-    cairo_surface_flush(surf);
-    const char *dump_dir = g_getenv("NS_FRAME_DUMP");
-    if (dump_dir) {
-        static int frame_no;
-        if (frame_no % 30 == 0) {
-            char *path = g_strdup_printf("%s/frame-%05d.png",
-                                         dump_dir, frame_no);
-            cairo_surface_write_to_png(surf, path);
-            g_free(path);
-        }
-        frame_no++;
-    }
+    cairo_surface_t *surf = cairo_surface_reference(cairo_get_target(cr));
+    browser_paint_context_done(cr);
+    browser_dump_frame(surf);
     cairo_surface_destroy(surf);
     return 0;
+}
+
+void
+ns_browser_note_viewport(ns_browser *browser, int scroll_x, int scroll_y,
+                         int height, double scale)
+{
+    if (!browser || !browser->layout) return;
+    browser_note_viewport(browser, scroll_x, scroll_y, height,
+                          scale > 0 ? scale : 1.0);
+}
+
+int
+ns_browser_layers_prepare(ns_browser *browser, int scroll_x, int scroll_y,
+                          int width, int height, double scale,
+                          ns_paint_layer_plan *plan)
+{
+    if (!browser || !browser->layout || !plan || width <= 0 || height <= 0)
+        return -1;
+    if (!(scale > 0)) scale = 1.0;
+    browser_note_viewport(browser, scroll_x, scroll_y, height, scale);
+    unsigned char *row = g_malloc((size_t)width * 4u);
+    cairo_t *cr = browser_paint_context(row, width, 1, width * 4, scale);
+    if (!cr) {
+        g_free(row);
+        return -1;
+    }
+    cairo_scale(cr, scale, scale);
+    cairo_translate(cr, -(double)scroll_x, -(double)scroll_y);
+    browser_paint_begin(browser);
+    ns_paint_plan_layers(cr, browser->layout, plan);
+    browser_paint_end();
+    browser_paint_context_done(cr);
+    g_free(row);
+    return plan->dynamic ? -1 : 0;
+}
+
+typedef struct doc_tile_paint {
+    unsigned char *const *bufs;
+    cairo_t             **upper;
+    gboolean             *used;
+    int                   width, height, stride;
+    int                   scroll_x, tile_y;
+    double                scale;
+} doc_tile_paint;
+
+static void
+doc_tile_transform(cairo_t *cr, const doc_tile_paint *p)
+{
+    cairo_translate(cr, 0, -(double)p->tile_y);
+    cairo_scale(cr, p->scale, p->scale);
+    cairo_translate(cr, -(double)p->scroll_x, 0);
+}
+
+static cairo_t *
+doc_tile_upper(int index, gpointer data)
+{
+    doc_tile_paint *p = data;
+    if (p->upper[index]) return p->upper[index];
+    memset(p->bufs[index + 1], 0, (size_t)p->stride * (size_t)p->height);
+    p->upper[index] = browser_paint_context(p->bufs[index + 1], p->width,
+                                            p->height, p->stride, p->scale);
+    if (p->upper[index]) doc_tile_transform(p->upper[index], p);
+    p->used[index] = p->upper[index] != NULL;
+    return p->upper[index];
+}
+
+static gboolean
+layer_target_ok(const ns_browser *browser, const ns_paint_layer_plan *plan,
+                int width, int height, int stride)
+{
+    return browser && browser->layout && plan && width > 0 && height > 0 &&
+           stride >= width * 4;
+}
+
+int
+ns_browser_render_doc_tile(ns_browser *browser,
+                           const ns_paint_layer_plan *plan, int scroll_x,
+                           int tile_y, int width, int height, double scale,
+                           unsigned char *const *bufs, int stride,
+                           gboolean *upper_used)
+{
+    if (!bufs || !layer_target_ok(browser, plan, width, height, stride))
+        return -1;
+    if (!(scale > 0)) scale = 1.0;
+    int n_upper = (int)plan->vp->len;
+    doc_tile_paint p = { bufs, g_new0(cairo_t *, MAX(n_upper, 1)),
+                         upper_used, width, height, stride, scroll_x, tile_y,
+                         scale };
+    for (int i = 0; i < n_upper; i++) upper_used[i] = FALSE;
+    cairo_t *cr = browser_paint_context(bufs[0], width, height, stride,
+                                        scale);
+    if (!cr) {
+        g_free(p.upper);
+        return -1;
+    }
+    doc_tile_transform(cr, &p);
+    browser_paint_begin(browser);
+    ns_paint_set_video_layer(ns_video_cache_layer_gen(browser->videos),
+                             (double)tile_y);
+    gboolean ok = ns_paint_doc_layers(cr, doc_tile_upper, &p, browser->layout,
+                                      browser->search_query,
+                                      browser_paint_selection(browser), plan);
+    ns_paint_set_video_layer(0, 0);
+    browser_paint_end();
+    for (int i = 0; i < n_upper; i++)
+        if (p.upper[i]) browser_paint_context_done(p.upper[i]);
+    g_free(p.upper);
+    browser_paint_context_done(cr);
+    return ok ? 0 : -2;
+}
+
+void
+ns_browser_set_video_layer_gen(ns_browser *browser, guint gen)
+{
+    if (browser) ns_video_cache_set_layer_gen(browser->videos, gen);
+}
+
+gboolean
+ns_browser_video_layer_frames_pending(ns_browser *browser)
+{
+    return browser && ns_video_cache_layer_frames_pending(browser->videos);
+}
+
+typedef struct video_layer_visit {
+    void   (*fn)(const ns_video_layer *layer, gpointer data);
+    gpointer data;
+} video_layer_visit;
+
+static void
+video_layer_visit_one(ns_video *v, gpointer data)
+{
+    video_layer_visit *visit = data;
+    ns_video_layer layer = { .id = v->seq, .x = v->layer_x, .y = v->layer_y,
+                             .w = v->layer_w, .h = v->layer_h,
+                             .slot = v->layer_slot,
+                             .sent_serial = &v->layer_sent_serial };
+    layer.n_frames = ns_video_layer_frames(v, layer.frames,
+                                           NS_VIDEO_LAYER_FRAMES);
+    if (layer.n_frames > 0) visit->fn(&layer, visit->data);
+}
+
+void
+ns_browser_foreach_video_layer(ns_browser *browser,
+                               void (*fn)(const ns_video_layer *layer,
+                                          gpointer data),
+                               gpointer data)
+{
+    if (!browser || !fn) return;
+    video_layer_visit visit = { fn, data };
+    ns_video_cache_foreach_layered(browser->videos, video_layer_visit_one,
+                                   &visit);
+}
+
+static const ns_paint_vp_capture *
+plan_capture(const ns_paint_layer_plan *plan, int index)
+{
+    if (!plan || index < 0 || index >= (int)plan->vp->len) return NULL;
+    return &g_array_index(plan->vp, ns_paint_vp_capture, index);
+}
+
+static double
+browser_viewport_css_h(const ns_browser *browser)
+{
+    return browser->cur_viewport_h > 0 ? browser->cur_viewport_h
+                                       : browser->vh;
+}
+
+static int
+fixed_layer_info(const ns_box *box, double vh, ns_vp_layer_info *out)
+{
+    gboolean exact = ns_box_subtree_extent_y(box, &out->top, &out->bottom);
+    out->top = exact ? MAX(out->top - NS_VP_LAYER_PAD, 0) : 0;
+    out->bottom = exact ? MIN(out->bottom + NS_VP_LAYER_PAD, vh) : vh;
+    if (out->bottom <= out->top) out->top = out->bottom = 0;
+    return 0;
+}
+
+static int
+sticky_layer_info(const ns_browser *browser, const ns_box *box, double vh,
+                  ns_vp_layer_info *out)
+{
+    gboolean exact = ns_box_subtree_extent_y(box, &out->top, &out->bottom);
+    if (!ns_box_sticky_y_model(box, vh, &out->sticky)) return -1;
+    double dx = 0, dy = 0;
+    ns_box_sticky_offset(box, browser->cur_scroll_x, browser->cur_scroll_y,
+                         browser->cur_scroll_x + browser->vw,
+                         browser->cur_scroll_y + vh, &dx, &dy);
+    out->x_offset = dx;
+    double pad = exact ? NS_VP_LAYER_PAD : vh / 2;
+    out->top -= pad;
+    out->bottom += pad;
+    return out->bottom - out->top <= vh * 4 ? 0 : -1;
+}
+
+int
+ns_browser_vp_layer_info(ns_browser *browser, const ns_paint_layer_plan *plan,
+                         int index, ns_vp_layer_info *out)
+{
+    memset(out, 0, sizeof *out);
+    const ns_paint_vp_capture *cap = plan_capture(plan, index);
+    if (!browser || !browser->layout || !cap) return -1;
+    out->kind = cap->kind;
+    double vh = browser_viewport_css_h(browser);
+    return cap->kind == NS_PAINT_VP_STICKY
+        ? sticky_layer_info(browser, cap->box, vh, out)
+        : fixed_layer_info(cap->box, vh, out);
+}
+
+int
+ns_browser_render_vp_layer(ns_browser *browser,
+                           const ns_paint_layer_plan *plan, int index,
+                           int scroll_x, int scroll_y, int origin_y,
+                           int width, int height, double scale,
+                           unsigned char *out, int stride)
+{
+    const ns_paint_vp_capture *cap = plan_capture(plan, index);
+    if (!out || !cap || !layer_target_ok(browser, plan, width, height, stride))
+        return -1;
+    if (!(scale > 0)) scale = 1.0;
+    memset(out, 0, (size_t)stride * (size_t)height);
+    cairo_t *cr = browser_paint_context(out, width, height, stride, scale);
+    if (!cr) return -1;
+    cairo_translate(cr, 0, -(double)origin_y);
+    cairo_scale(cr, scale, scale);
+    if (cap->kind == NS_PAINT_VP_STICKY)
+        cairo_translate(cr, -(double)scroll_x, 0);
+    else
+        cairo_translate(cr, -(double)scroll_x, -(double)scroll_y);
+    browser_paint_begin(browser);
+    ns_paint_vp_layer(cr, browser->layout, cap, scroll_x, scroll_y,
+                      browser->search_query, browser_paint_selection(browser));
+    browser_paint_end();
+    browser_paint_context_done(cr);
+    return 0;
+}
+
+static gboolean
+box_under_fixed(const ns_box *b)
+{
+    for (const ns_box *a = b; a; a = a->parent)
+        if (ns_box_is_fixed(a)) return TRUE;
+    return FALSE;
+}
+
+typedef struct scroller_walk {
+    double vx, vy;
+    GString *out;
+    int left;
+    ns_js *js;
+    int wheel_left;
+} scroller_walk;
+
+static void
+scroller_rect_emit(const ns_box *b, double ox, double oy, scroller_walk *w)
+{
+    gboolean fixed = box_under_fixed(b);
+    double x = b->x + b->margin.left + b->border.left + ox;
+    double y = b->y + b->margin.top + b->border.top + oy;
+    double bw = b->content_width + b->padding.left + b->padding.right;
+    double bh = b->content_height + b->padding.top + b->padding.bottom;
+    if (fixed) {
+        x -= w->vx;
+        y -= w->vy;
+    }
+    if (!(bw > 0 && bh > 0 && isfinite(x) && isfinite(y))) return;
+    int axes = (b->scroll_max_x > 0 ? 1 : 0) | (b->scroll_max_y > 0 ? 2 : 0);
+    g_string_append_printf(w->out, "sr %d %d %d %d %d %d\n", (int)floor(x),
+                           (int)floor(y), (int)ceil(bw), (int)ceil(bh), axes,
+                           fixed ? 1 : 0);
+    w->left--;
+}
+
+static void
+wheel_rect_emit(const ns_box *b, double ox, double oy, scroller_walk *w)
+{
+    gboolean fixed = box_under_fixed(b);
+    double x = b->x + b->margin.left + ox;
+    double y = b->y + b->margin.top + oy;
+    double bw = b->content_width + b->padding.left + b->padding.right +
+                b->border.left + b->border.right;
+    double bh = b->content_height + b->padding.top + b->padding.bottom +
+                b->border.top + b->border.bottom;
+    if (fixed) {
+        x -= w->vx;
+        y -= w->vy;
+    }
+    if (!(bw > 0 && bh > 0 && isfinite(x) && isfinite(y))) return;
+    g_string_append_printf(w->out, "wr %d %d %d %d %d\n", (int)floor(x),
+                           (int)floor(y), (int)ceil(bw), (int)ceil(bh),
+                           fixed ? 1 : 0);
+    w->wheel_left--;
+}
+
+static void
+scroller_rects_walk(const ns_box *b, double ox, double oy, scroller_walk *w)
+{
+    if (!b || w->left <= 0) return;
+    double hx = 0, hy = 0;
+    ns_box_hit_offset(b, &hx, &hy);
+    ox += hx;
+    oy += hy;
+    if (b->scrolls && (b->scroll_max_x > 0 || b->scroll_max_y > 0))
+        scroller_rect_emit(b, ox, oy, w);
+    if (w->wheel_left > 0 && b->dom && ns_js_node_blocks_wheel(w->js, b->dom))
+        wheel_rect_emit(b, ox, oy, w);
+    double cx = ox - b->scroll_x, cy = oy - b->scroll_y;
+    for (const ns_box *c = b->first_child; c; c = c->next_sibling)
+        scroller_rects_walk(c, cx, cy, w);
+}
+
+void
+ns_browser_scroller_rects(ns_browser *browser, GString *out, int max_rects)
+{
+    if (!browser || !browser->layout || !out) return;
+    gboolean wheel_all = ns_js_document_blocks_wheel(browser->js);
+    scroller_walk w = { browser->cur_scroll_x, browser->cur_scroll_y, out,
+                        max_rects, browser->js, wheel_all ? 0 : max_rects };
+    scroller_rects_walk(browser->layout, 0, 0, &w);
+    if (w.left <= 0)
+        g_string_append(out, "sr-all\n");
+    if (wheel_all || w.wheel_left <= 0)
+        g_string_append(out, "wr-all\n");
+}
+
+int
+ns_browser_wheel_event(ns_browser *browser, int x, int y, int dx, int dy,
+                       int mods, int *out_changed)
+{
+    if (out_changed) *out_changed = 0;
+    if (!browser || !browser->layout || !browser->js) return 0;
+    const ns_node *node = ns_box_hit_node(browser->layout, (double)x, (double)y);
+    if (!node) return 0;
+    gboolean prevented = FALSE;
+    ns_js_dispatch_wheel(browser->js, node,
+                         (double)x - browser->cur_scroll_x,
+                         (double)y - browser->cur_scroll_y,
+                         (double)x, (double)y, (double)dx, (double)dy,
+                         (mods & 1) != 0, (mods & 2) != 0, (mods & 4) != 0,
+                         (mods & 8) != 0, &prevented);
+    if (ns_js_consume_mutated(browser->js)) {
+        browser_relayout(browser);
+        browser->dirty = FALSE;
+        if (out_changed) *out_changed = 1;
+    }
+    return prevented ? 1 : 0;
+}
+
+gboolean
+ns_browser_canvas_color(ns_browser *browser, double rgba_out[4])
+{
+    return browser && browser->layout &&
+           ns_paint_canvas_color(browser->layout, rgba_out);
 }
 
 static const ns_node *browser_hit_node(ns_browser *browser, int x, int y);
@@ -2113,12 +3531,12 @@ static const ns_node *browser_hit_node(ns_browser *browser, int x, int y);
 static gboolean
 browser_node_is_hyperlink(const ns_node *n)
 {
-    return ns_node_is_element_named(n, "a") ||
-           ns_node_is_element_named(n, "area");
+    return ns_node_is_tag(n, NS_TAG_A) ||
+           ns_node_is_tag(n, NS_TAG_AREA);
 }
 
-char *
-ns_browser_link_at(ns_browser *browser, int x, int y)
+static char *
+browser_link_near(ns_browser *browser, int x, int y, int probes)
 {
     if (!browser || !browser->layout) return NULL;
 
@@ -2128,7 +3546,7 @@ ns_browser_link_at(ns_browser *browser, int x, int y)
         { 0, -kR }, { 0, kR }, { -kR, 0 }, { kR, 0 },
         { -kR, -kR }, { kR, -kR }, { -kR, kR }, { kR, kR },
     };
-    for (int i = 0; i < (int)(sizeof probe / sizeof probe[0]); i++) {
+    for (int i = 0; i < probes; i++) {
         int px = x + probe[i][0], py = y + probe[i][1];
         const char *href = ns_box_hit_link(browser->layout,
                                            (double)px, (double)py);
@@ -2141,6 +3559,18 @@ ns_browser_link_at(ns_browser *browser, int x, int y)
         if (href && *href) return browser_resolve_navigation(browser, href);
     }
     return NULL;
+}
+
+char *
+ns_browser_link_at(ns_browser *browser, int x, int y)
+{
+    return browser_link_near(browser, x, y, 9);
+}
+
+char *
+ns_browser_link_under(ns_browser *browser, int x, int y)
+{
+    return browser_link_near(browser, x, y, 1);
 }
 
 char *
@@ -2195,6 +3625,80 @@ ns_browser_cursor_at(ns_browser *browser, int x, int y)
     return NULL;
 }
 
+static gsize
+browser_utf8_boundary(const char *s, gsize off)
+{
+    gsize len = s ? strlen(s) : 0;
+    if (off >= len)
+        return len;
+    while (off > 0 && (((unsigned char)s[off] & 0xc0) == 0x80))
+        off--;
+    return off;
+}
+
+static ns_node *
+browser_focused_field(ns_browser *b)
+{
+    const ns_node *f = b->js ? ns_js_focused_node(b->js) : NULL;
+    return ns_node_is_editable(f) ? (ns_node *)f : NULL;
+}
+
+static gboolean
+browser_field_writable(const ns_node *field)
+{
+    if (!ns_node_is_editable(field)) return FALSE;
+    if (ns_node_is_contenteditable_host(field)) return TRUE;
+    return !ns_element_get_attr(field, "readonly") &&
+           !ns_element_get_attr(field, "disabled");
+}
+
+static gboolean
+browser_field_copyable(const ns_node *field)
+{
+    if (!ns_node_is_tag(field, NS_TAG_INPUT)) return TRUE;
+    const char *type = ns_element_get_attr(field, "type");
+    return !type || g_ascii_strcasecmp(type, "password") != 0;
+}
+
+static gboolean
+browser_field_selection(ns_browser *b, const ns_node *field, gsize *lo,
+                        gsize *hi)
+{
+    const char *cur = ns_node_editable_value(field);
+    gsize caret = browser_utf8_boundary(cur, b->caret_byte);
+    gsize anchor = browser_utf8_boundary(cur, b->sel_anchor_byte);
+    *lo = MIN(caret, anchor);
+    *hi = MAX(caret, anchor);
+    return *lo < *hi;
+}
+
+static char *
+browser_field_selected_text(ns_browser *b, const ns_node *field)
+{
+    gsize lo, hi;
+    if (!browser_field_selection(b, field, &lo, &hi) ||
+        !browser_field_copyable(field))
+        return NULL;
+    return g_strndup(ns_node_editable_value(field) + lo, hi - lo);
+}
+
+static int
+browser_field_edit_state(ns_browser *b, const ns_node *field)
+{
+    gsize lo, hi;
+    int state = NS_BROWSER_EDIT_FIELD;
+    if (browser_field_writable(field))
+        state |= NS_BROWSER_EDIT_WRITABLE;
+    if (browser_field_selection(b, field, &lo, &hi) &&
+        browser_field_copyable(field))
+        state |= NS_BROWSER_EDIT_SELECTION;
+    return state;
+}
+
+static void browser_input_replace(ns_browser *b, ns_node *node, gsize del_start,
+                                  gsize del_end, const char *insert,
+                                  const char *input_type);
+
 static void
 browser_sync_js_selection(ns_browser *browser)
 {
@@ -2213,10 +3717,249 @@ browser_sync_js_selection(ns_browser *browser)
     g_free(text);
 }
 
+static void
+browser_field_select_all(ns_browser *b, const ns_node *field)
+{
+    b->sel_anchor_byte = 0;
+    b->caret_byte = strlen(ns_node_editable_value(field));
+    browser_relayout(b);
+    b->dirty = FALSE;
+}
+
+static gboolean
+browser_takes_typed_text(const ns_node *n)
+{
+    if (!n || n->kind != NS_NODE_ELEMENT) return FALSE;
+    if (ns_node_is_tag(n, NS_TAG_TEXTAREA) ||
+        ns_node_is_contenteditable_host(n))
+        return TRUE;
+    if (!ns_node_is_tag(n, NS_TAG_INPUT)) return FALSE;
+    static const char *const untyped[] = {
+        "button", "submit", "reset", "image", "checkbox", "radio", "file",
+        "hidden", "range", "color",
+    };
+    const char *type = ns_element_get_attr(n, "type");
+    if (type)
+        for (guint i = 0; i < G_N_ELEMENTS(untyped); i++)
+            if (g_ascii_strcasecmp(type, untyped[i]) == 0) return FALSE;
+    return TRUE;
+}
+
+static const ns_node *
+browser_editable_at(ns_browser *b, int x, int y)
+{
+    if (!b->layout) return NULL;
+    for (const ns_node *n = browser_hit_node(b, x, y); n; n = n->parent)
+        if (ns_node_is_editable(n) || ns_node_is_contenteditable_host(n))
+            return n;
+    const ns_node *form = ns_box_hit_form_dom(b->layout, (double)x, (double)y);
+    return ns_node_is_editable(form) ? form : NULL;
+}
+
+static void
+browser_sync_field_selection(ns_browser *b)
+{
+    const ns_node *field = b->js ? ns_js_focused_node(b->js) : NULL;
+    if (field && ns_node_is_contenteditable_host(field))
+        ns_js_set_editable_selection(b->js, field, b->sel_anchor_byte,
+                                     b->caret_byte, FALSE);
+    else if (field && ns_node_editable_value(field))
+        ns_js_set_text_control_selection(b->js, field, b->sel_anchor_byte,
+                                         b->caret_byte);
+}
+
+static void
+browser_adopt_page_selection(ns_browser *b)
+{
+    const ns_node *field = b->js ? ns_js_focused_node(b->js) : NULL;
+    gsize anchor = 0, caret = 0;
+    if (!field || !ns_js_get_editable_selection(b->js, field, &anchor, &caret))
+        return;
+    if (anchor == b->sel_anchor_byte && caret == b->caret_byte) return;
+    b->sel_anchor_byte = anchor;
+    b->caret_byte = caret;
+    b->dirty = TRUE;
+}
+
+static int
+browser_word_class(gunichar c)
+{
+    if (c == '\n' || c == '\r') return 0;
+    if (g_unichar_isalnum(c) || c == '_') return 1;
+    if (g_unichar_isspace(c)) return 2;
+    return 3;
+}
+
+static void
+browser_field_select_word(ns_browser *b, const ns_node *field, gsize at)
+{
+    const char *v = ns_node_editable_value(field);
+    gsize len = strlen(v);
+    if (at > len) at = len;
+    if (at == len && at > 0)
+        at = (gsize)(g_utf8_prev_char(v + at) - v);
+    b->sel_anchor_byte = b->caret_byte = at;
+    if (at >= len) return;
+    int cls = browser_word_class(g_utf8_get_char(v + at));
+    gsize lo = at;
+    gsize hi = (gsize)(g_utf8_next_char(v + at) - v);
+    while (lo > 0) {
+        const char *prev = g_utf8_prev_char(v + lo);
+        if (browser_word_class(g_utf8_get_char(prev)) != cls) break;
+        lo = (gsize)(prev - v);
+    }
+    while (hi < len && browser_word_class(g_utf8_get_char(v + hi)) == cls)
+        hi = (gsize)(g_utf8_next_char(v + hi) - v);
+    b->sel_anchor_byte = lo;
+    b->caret_byte = hi;
+}
+
+static gboolean
+browser_field_gesture(ns_browser *b, int kind, int x, int y)
+{
+    const ns_node *focused = b->js ? ns_js_focused_node(b->js) : NULL;
+    if (!focused || !ns_node_editable_value(focused)) return FALSE;
+    const ns_node *field = kind == 1 && b->field_drag == focused
+        ? focused : browser_editable_at(b, x, y);
+    gsize offset = 0;
+    if (field != focused ||
+        !ns_box_field_value_offset_at(b->layout, field, (double)x, (double)y,
+                                      &offset))
+        return FALSE;
+    switch (kind) {
+    case 0:
+        b->field_drag = field;
+        b->sel_anchor_byte = b->caret_byte = offset;
+        break;
+    case 1:
+        b->caret_byte = offset;
+        break;
+    case 5:
+        browser_field_select_word(b, field, offset);
+        break;
+    case 6:
+        b->sel_anchor_byte = 0;
+        b->caret_byte = strlen(ns_node_editable_value(field));
+        break;
+    default:
+        return FALSE;
+    }
+    ns_selection_clear(&b->selection);
+    browser_sync_js_selection(b);
+    browser_sync_field_selection(b);
+    browser_relayout(b);
+    b->dirty = FALSE;
+    return TRUE;
+}
+
+static char *
+browser_field_cut(ns_browser *b, ns_node *field)
+{
+    gsize lo, hi;
+    char *text = browser_field_writable(field)
+               ? browser_field_selected_text(b, field) : NULL;
+    if (!text) return NULL;
+    browser_field_selection(b, field, &lo, &hi);
+    browser_input_replace(b, field, lo, hi, NULL, "deleteByCut");
+    browser_relayout(b);
+    b->dirty = FALSE;
+    return text;
+}
+
+static char *
+browser_copy_text(ns_browser *b)
+{
+    ns_node *field = browser_focused_field(b);
+    gsize lo, hi;
+    if (field && browser_field_selection(b, field, &lo, &hi))
+        return browser_field_selected_text(b, field);
+    return ns_selection_collect_text(b->layout, &b->selection);
+}
+
+static gboolean
+browser_node_is_range(const ns_node *n)
+{
+    if (!ns_node_is_tag(n, NS_TAG_INPUT)) return FALSE;
+    const char *type = ns_element_get_attr(n, "type");
+    return type && g_ascii_strcasecmp(type, "range") == 0 &&
+           !ns_element_get_attr(n, "disabled");
+}
+
+static double
+browser_range_attr(const ns_node *n, const char *name, double fallback)
+{
+    const char *v = ns_element_get_attr(n, name);
+    if (!v || !*v) return fallback;
+    char *end = NULL;
+    double d = g_ascii_strtod(v, &end);
+    return end && end != v && isfinite(d) ? d : fallback;
+}
+
+static void
+browser_range_set_from_x(ns_browser *b, ns_node *n, int x)
+{
+    double rx, ry, rw, rh;
+    if (!ns_box_inline_rect_for_dom(b->layout, n, &rx, &ry, &rw, &rh))
+        return;
+    double lo = browser_range_attr(n, "min", 0);
+    double hi = browser_range_attr(n, "max", 100);
+    if (hi < lo) hi = lo;
+    double knob = 16.0;
+    double track = rw - 4.0 - knob;
+    double frac = track > 0 ? ((double)x - (rx + 2.0 + knob / 2.0)) / track
+                            : 0.5;
+    frac = CLAMP(frac, 0.0, 1.0);
+    double v = lo + frac * (hi - lo);
+    const char *step_attr = ns_element_get_attr(n, "step");
+    gboolean any = step_attr && g_ascii_strcasecmp(step_attr, "any") == 0;
+    double step = any ? 0 : browser_range_attr(n, "step", 1);
+    if (step > 0) {
+        v = lo + round((v - lo) / step) * step;
+        while (v > hi + 1e-9) v -= step;
+        if (v < lo) v = lo;
+    }
+    char buf[G_ASCII_DTOSTR_BUF_SIZE];
+    g_ascii_formatd(buf, sizeof buf, "%.10g", v);
+    if (g_strcmp0(ns_node_editable_value(n), buf) == 0) return;
+    ns_js_set_editable_value(b->js, n, buf);
+    if (b->js) {
+        ns_js_dispatch_event(b->js, n, "input", NULL);
+        (void)ns_js_consume_mutated(b->js);
+    }
+    b->dirty = TRUE;
+}
+
+static void
+browser_range_drag_end(ns_browser *b)
+{
+    ns_node *n = b->range_drag;
+    b->range_drag = NULL;
+    if (n && b->js &&
+        g_strcmp0(ns_node_editable_value(n), b->range_drag_start) != 0) {
+        ns_js_dispatch_event(b->js, n, "change", NULL);
+        if (ns_js_consume_mutated(b->js)) b->dirty = TRUE;
+    }
+    g_clear_pointer(&b->range_drag_start, g_free);
+}
+
 char *
 ns_browser_select(ns_browser *browser, int kind, int x, int y)
 {
     if (!browser || !browser->layout) return NULL;
+    if (kind == 1 && ns_js_drag_active(browser->js)) return NULL;
+    if (browser->range_drag && kind == 1) {
+        browser_range_set_from_x(browser, browser->range_drag, x);
+        if (browser->dirty) {
+            browser_relayout(browser);
+            browser->dirty = FALSE;
+        }
+        return NULL;
+    }
+    if (kind == 0 || kind == 2) browser->field_drag = NULL;
+    if ((kind == 0 || kind == 1 || kind == 5 || kind == 6) &&
+        browser_field_gesture(browser, kind, x, y))
+        return NULL;
+    ns_node *field = browser_focused_field(browser);
     switch (kind) {
     case 0: ns_selection_anchor_at(&browser->selection, browser->layout,
                                    (double)x, (double)y); break;
@@ -2224,10 +3967,14 @@ ns_browser_select(ns_browser *browser, int kind, int x, int y)
                                    (double)x, (double)y);
             browser->selection_dragged = TRUE; break;
     case 2: ns_selection_clear(&browser->selection); break;
-    case 3: ns_selection_select_all(&browser->selection, browser->layout);
+    case 3: if (field) {
+                browser_field_select_all(browser, field);
+                return NULL;
+            }
+            ns_selection_select_all(&browser->selection, browser->layout);
             break;
-    case 4: return ns_selection_collect_text(browser->layout,
-                                             &browser->selection);
+    case 4: return browser_copy_text(browser);
+    case 7: return field ? browser_field_cut(browser, field) : NULL;
     case 5: ns_selection_select_word_at(&browser->selection, browser->layout,
                                         (double)x, (double)y);
             browser->selection_dragged = TRUE; break;
@@ -2240,51 +3987,142 @@ ns_browser_select(ns_browser *browser, int kind, int x, int y)
     return NULL;
 }
 
+static int
+browser_button_bit(int button)
+{
+    switch (button) {
+    case 0:  return 1;
+    case 1:  return 4;
+    case 2:  return 2;
+    case 3:  return 8;
+    case 4:  return 16;
+    default: return 0;
+    }
+}
+
+static void
+browser_mouse_dispatch(ns_browser *b, const ns_node *target, const char *type,
+                       int x, int y, int button, int detail, int mods,
+                       const ns_node *related, gboolean *prevented)
+{
+    ns_js_dispatch_mouse_event_detail(b->js, target, type,
+                                      (double)x - b->cur_scroll_x,
+                                      (double)y - b->cur_scroll_y,
+                                      (double)x, (double)y, button,
+                                      b->buttons_down, detail,
+                                      (mods & 1) != 0, (mods & 2) != 0,
+                                      (mods & 4) != 0, (mods & 8) != 0,
+                                      related, prevented);
+}
+
 static void
 browser_hover_dispatch(ns_browser *b, const ns_node *target, int x, int y,
                        const char *ptr_type, const char *mouse_type,
-                       const ns_node *related)
+                       const ns_node *related, int mods)
 {
     if (!b->js || !target) return;
-    ns_js_dispatch_mouse_event(b->js, target, ptr_type,
-                               (double)x - b->cur_scroll_x,
-                               (double)y - b->cur_scroll_y,
-                               (double)x, (double)y, 0, 0,
-                               FALSE, FALSE, FALSE, FALSE, related, NULL);
-    ns_js_dispatch_mouse_event(b->js, target, mouse_type,
-                               (double)x - b->cur_scroll_x,
-                               (double)y - b->cur_scroll_y,
-                               (double)x, (double)y, 0, 0,
-                               FALSE, FALSE, FALSE, FALSE, related, NULL);
+    browser_mouse_dispatch(b, target, ptr_type, x, y, 0, -1, mods, related,
+                           NULL);
+    browser_mouse_dispatch(b, target, mouse_type, x, y, 0, -1, mods, related,
+                           NULL);
+}
+
+static void
+browser_hover_boundaries(ns_browser *b, const ns_node *prev,
+                         const ns_node *node, int x, int y, int mods)
+{
+    static const struct {
+        gboolean leaving;
+        const char *type;
+    } order[] = {
+        { TRUE,  "pointerout" },  { TRUE,  "pointerleave" },
+        { FALSE, "pointerover" }, { FALSE, "pointerenter" },
+        { TRUE,  "mouseout" },    { TRUE,  "mouseleave" },
+        { FALSE, "mouseover" },   { FALSE, "mouseenter" },
+    };
+    for (gsize i = 0; i < G_N_ELEMENTS(order); i++) {
+        const ns_node *target = order[i].leaving ? prev : node;
+        const ns_node *related = order[i].leaving ? node : prev;
+        if (b->js && target)
+            browser_mouse_dispatch(b, target, order[i].type, x, y, 0, -1,
+                                   mods, related, NULL);
+    }
 }
 
 int
 ns_browser_hover(ns_browser *browser, int x, int y)
 {
+    return ns_browser_hover_full(browser, x, y, 0, -1);
+}
+
+int
+ns_browser_hover_locked(ns_browser *browser, int x, int y, int mods,
+                        int buttons, int dx, int dy)
+{
+    if (!browser || !browser->js)
+        return ns_browser_hover_full(browser, x, y, mods, buttons);
+    ns_js_set_locked_movement(browser->js, TRUE, dx, dy);
+    int changed = ns_browser_hover_full(browser, x, y, mods, buttons);
+    ns_js_set_locked_movement(browser->js, FALSE, 0, 0);
+    return changed;
+}
+
+int
+ns_browser_pointer_locked(ns_browser *browser)
+{
+    return browser && browser->js && ns_js_pointer_locked(browser->js);
+}
+
+int
+ns_browser_hover_full(ns_browser *browser, int x, int y, int mods,
+                      int buttons)
+{
     if (!browser || !browser->layout) return -1;
+    if (buttons >= 0) browser->buttons_down = buttons;
 
     const ns_node *node = browser_hit_node(browser, x, y);
+    if (browser->js) node = ns_js_pointer_event_target(browser->js, node);
 
     browser_prune_cached_nodes(browser);
+    if (browser->js && (browser->buttons_down & browser_button_bit(0)) &&
+        ns_js_drag_pointer_move(browser->js, node, x, y)) {
+        if (ns_selection_has_range(&browser->selection)) {
+            ns_selection_clear(&browser->selection);
+            browser_sync_js_selection(browser);
+            browser->dirty = TRUE;
+        }
+        browser->selection_dragged = FALSE;
+        if (ns_js_consume_mutated(browser->js)) browser->dirty = TRUE;
+        if (!browser->dirty) return 0;
+        browser_relayout(browser);
+        browser->dirty = FALSE;
+        return 1;
+    }
+    if (browser->range_drag) {
+        browser_range_set_from_x(browser, browser->range_drag, x);
+        if (browser->dirty) {
+            browser_relayout(browser);
+            browser->dirty = FALSE;
+            return 1;
+        }
+    }
     const ns_node *prev = browser->hover_node;
     gboolean changed = node != prev;
     browser->hover_node = node;
+    ns_js_set_hover_node(browser->js, node);
 
     gboolean dirty = FALSE;
     if (browser->js) {
-        if (changed) {
-            browser_hover_dispatch(browser, prev, x, y, "pointerout",
-                                   "mouseout", node);
-            browser_hover_dispatch(browser, prev, x, y, "pointerleave",
-                                   "mouseleave", node);
-            browser_hover_dispatch(browser, node, x, y, "pointerover",
-                                   "mouseover", prev);
-            browser_hover_dispatch(browser, node, x, y, "pointerenter",
-                                   "mouseenter", prev);
-        }
+        gboolean was_dirty = browser->dirty;
+        if (node && ns_js_wants_pointer_rawupdate(browser->js, node))
+            browser_mouse_dispatch(browser, node, "pointerrawupdate", x, y, 0,
+                                   -1, mods, NULL, NULL);
+        if (changed)
+            browser_hover_boundaries(browser, prev, node, x, y, mods);
         browser_hover_dispatch(browser, node, x, y, "pointermove",
-                               "mousemove", NULL);
+                               "mousemove", NULL, mods);
         if (ns_js_consume_mutated(browser->js)) dirty = TRUE;
+        if (browser->dirty && !was_dirty) dirty = TRUE;
     }
 
     gboolean hover_restyle = changed && ns_render_page_uses_hover() &&
@@ -2310,9 +4148,33 @@ ns_browser_hover(ns_browser *browser, int x, int y)
     return 0;
 }
 
+static gboolean
+box_contains_overscroll(const ns_box *box, int prop)
+{
+    const ns_css_value *v = box->style ? box->style->values[prop] : NULL;
+    return ns_css_keyword_is(v, "contain") || ns_css_keyword_is(v, "none");
+}
+
+static gboolean
+box_swallows_overscroll(const ns_box *box, int dx, int dy)
+{
+    if (dy != 0 && box_contains_overscroll(box, NS_CSS_OVERSCROLL_BEHAVIOR_Y))
+        return TRUE;
+    return dx != 0 && dy == 0 &&
+           box_contains_overscroll(box, NS_CSS_OVERSCROLL_BEHAVIOR_X);
+}
+
 int
 ns_browser_scroll_at(ns_browser *browser, int x, int y, int dx, int dy)
 {
+    return ns_browser_scroll_at_full(browser, x, y, dx, dy, NULL);
+}
+
+int
+ns_browser_scroll_at_full(ns_browser *browser, int x, int y, int dx, int dy,
+                          int *out_snapped)
+{
+    if (out_snapped) *out_snapped = 0;
     if (!browser || !browser->layout) return 0;
 
     ns_box *box = ns_box_hit_scrollable(browser->layout, (double)x, (double)y);
@@ -2334,11 +4196,16 @@ ns_browser_scroll_at(ns_browser *browser, int x, int y, int dx, int dy)
     }
 
     if (consumed) {
+        double moved_x = box->scroll_x, moved_y = box->scroll_y;
         ns_box_scroll_snap_from(box, prev_x, prev_y);
+        if (out_snapped)
+            *out_snapped = box->scroll_x != moved_x ||
+                           box->scroll_y != moved_y;
         if (browser->js && box->dom)
             ns_js_dispatch_event(browser->js, box->dom, "scroll", NULL);
+        browser_scrolled(browser);
     }
-    return consumed;
+    return consumed || box_swallows_overscroll(box, dx, dy);
 }
 
 static gboolean
@@ -2378,10 +4245,130 @@ box_find_scrollable_by_dom(ns_box *root, const ns_node *node)
     return NULL;
 }
 
+#define NS_RESIZE_GRIP_PX 16.0
+#define NS_RESIZE_MIN_PX 16.0
+
+static gboolean
+browser_node_border_rect(ns_browser *browser, const ns_node *node,
+                         double *x, double *y, double *w, double *h)
+{
+    const ns_box *box = browser_box_for_node(browser->layout, node);
+    if (!box)
+        return ns_box_inline_rect_for_dom(browser->layout, node, x, y, w, h);
+    *x = box->x + box->margin.left;
+    *y = box->y + box->margin.top;
+    *w = box->content_width + box->padding.left + box->padding.right +
+         box->border.left + box->border.right;
+    *h = box->content_height + box->padding.top + box->padding.bottom +
+         box->border.top + box->border.bottom;
+    return TRUE;
+}
+
+static gboolean
+browser_node_resize_axes(ns_browser *browser, const ns_node *node,
+                         gboolean *horizontal, gboolean *vertical)
+{
+    const ns_style *s = browser->styles
+        ? g_hash_table_lookup(browser->styles, node) : NULL;
+    const ns_css_value *v = s ? s->values[NS_CSS_RESIZE] : NULL;
+    if (!v || ns_css_keyword_is(v, "none")) return FALSE;
+    if (!ns_node_is_tag(node, NS_TAG_TEXTAREA) &&
+        ns_css_keyword_is(s->values[NS_CSS_OVERFLOW_X], "visible") &&
+        ns_css_keyword_is(s->values[NS_CSS_OVERFLOW_Y], "visible"))
+        return FALSE;
+    gboolean both = ns_css_keyword_is(v, "both");
+    *horizontal = both || ns_css_keyword_is(v, "horizontal") ||
+                  ns_css_keyword_is(v, "inline");
+    *vertical = both || ns_css_keyword_is(v, "vertical") ||
+                ns_css_keyword_is(v, "block");
+    return *horizontal || *vertical;
+}
+
+static gboolean
+browser_resize_press(ns_browser *browser, int x, int y)
+{
+    for (const ns_node *n = browser_hit_node(browser, x, y); n; n = n->parent) {
+        gboolean horizontal = FALSE, vertical = FALSE;
+        double rx, ry, rw, rh;
+        if (n->kind != NS_NODE_ELEMENT ||
+            !browser_node_resize_axes(browser, n, &horizontal, &vertical) ||
+            !browser_node_border_rect(browser, n, &rx, &ry, &rw, &rh))
+            continue;
+        if (x < rx + rw - NS_RESIZE_GRIP_PX || x > rx + rw ||
+            y < ry + rh - NS_RESIZE_GRIP_PX || y > ry + rh)
+            continue;
+        browser->resize_node = (ns_node *)n;
+        browser->resize_x = horizontal;
+        browser->resize_y = vertical;
+        browser->resize_calibrated = FALSE;
+        browser->resize_from_x = x;
+        browser->resize_from_y = y;
+        browser->resize_from_w = rw;
+        browser->resize_from_h = rh;
+        browser->resize_extra_w = browser->resize_extra_h = 0;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static void
+browser_resize_apply(ns_browser *browser, double border_w, double border_h)
+{
+    ns_node *node = browser->resize_node;
+    const char *old = ns_element_get_attr(node, "style");
+    g_auto(GStrv) decls = g_strsplit(old ? old : "", ";", -1);
+    g_autoptr(GString) style = g_string_new(NULL);
+    for (int i = 0; decls[i]; i++) {
+        g_autofree char *decl = g_strstrip(g_strdup(decls[i]));
+        if (!*decl) continue;
+        if (browser->resize_x && g_ascii_strncasecmp(decl, "width", 5) == 0 &&
+            strchr(": \t", decl[5]))
+            continue;
+        if (browser->resize_y && g_ascii_strncasecmp(decl, "height", 6) == 0 &&
+            strchr(": \t", decl[6]))
+            continue;
+        g_string_append_printf(style, "%s; ", decl);
+    }
+    char num[G_ASCII_DTOSTR_BUF_SIZE];
+    if (browser->resize_x)
+        g_string_append_printf(style, "width: %spx; ",
+            g_ascii_formatd(num, sizeof num, "%.0f",
+                            MAX(border_w - browser->resize_extra_w, 1.0)));
+    if (browser->resize_y)
+        g_string_append_printf(style, "height: %spx; ",
+            g_ascii_formatd(num, sizeof num, "%.0f",
+                            MAX(border_h - browser->resize_extra_h, 1.0)));
+    ns_element_set_attr(node, "style", style->str);
+    node->flags |= NS_NODE_STYLE_ATTR_TRUSTED;
+    browser->dirty = TRUE;
+}
+
+static int
+browser_resize_drag(ns_browser *browser, int x, int y)
+{
+    double w = MAX(browser->resize_from_w + x - browser->resize_from_x,
+                   NS_RESIZE_MIN_PX);
+    double h = MAX(browser->resize_from_h + y - browser->resize_from_y,
+                   NS_RESIZE_MIN_PX);
+    browser_resize_apply(browser, w, h);
+    if (browser->resize_calibrated) return 1;
+    browser_flush(browser);
+    double rx, ry, rw, rh;
+    if (browser_node_border_rect(browser, browser->resize_node,
+                                 &rx, &ry, &rw, &rh)) {
+        browser->resize_extra_w = rw - w;
+        browser->resize_extra_h = rh - h;
+        browser_resize_apply(browser, w, h);
+    }
+    browser->resize_calibrated = TRUE;
+    return 1;
+}
+
 int
 ns_browser_scrollbar_press(ns_browser *browser, int x, int y)
 {
     if (!browser || !browser->layout) return 0;
+    if (browser_resize_press(browser, x, y)) return 1;
     double lx = 0, ly = 0;
     ns_box *box = ns_box_hit_scrollbar(browser->layout, (double)x, (double)y,
                                        &lx, &ly);
@@ -2392,6 +4379,7 @@ ns_browser_scrollbar_press(ns_browser *browser, int x, int y)
     if (lx < tx - 3.0 || lx > tx + tw + 3.0 || ly < ty || ly > ty + th)
         return 0;
 
+    const ns_node *box_dom = box->dom;
     double grab;
     if (ly >= thy && ly <= thy + thh) {
         grab = ly - thy;
@@ -2402,13 +4390,16 @@ ns_browser_scrollbar_press(ns_browser *browser, int x, int y)
         if (ns < 0) ns = 0;
         if (ns > box->scroll_max_y) ns = box->scroll_max_y;
         box->scroll_y = ns;
-        if (box->dom && browser->js)
-            ns_js_dispatch_event(browser->js, box->dom, "scroll", NULL);
+        browser_scrolled(browser);
+        if (box_dom && browser->js) {
+            ns_js_dispatch_event(browser->js, box_dom, "scroll", NULL);
+            box = box_find_scrollable_by_dom(browser->layout, box_dom);
+        }
     }
 
     browser->sb_dragging = TRUE;
     browser->sb_box = box;
-    browser->sb_node = box->dom;
+    browser->sb_node = box_dom;
     browser->sb_grab = grab;
     return 1;
 }
@@ -2416,7 +4407,8 @@ ns_browser_scrollbar_press(ns_browser *browser, int x, int y)
 int
 ns_browser_scrollbar_drag(ns_browser *browser, int x, int y)
 {
-    (void)x;
+    if (browser && browser->resize_node)
+        return browser_resize_drag(browser, x, y);
     if (!browser || !browser->sb_dragging) return 0;
     ns_box *box = browser->sb_box;
     if (browser->sb_node)
@@ -2437,6 +4429,7 @@ ns_browser_scrollbar_drag(ns_browser *browser, int x, int y)
     if (ns > box->scroll_max_y) ns = box->scroll_max_y;
     if (ns == box->scroll_y) return 0;
     box->scroll_y = ns;
+    browser_scrolled(browser);
     if (box->dom && browser->js)
         ns_js_dispatch_event(browser->js, box->dom, "scroll", NULL);
     return 1;
@@ -2449,6 +4442,7 @@ ns_browser_scrollbar_release(ns_browser *browser)
     browser->sb_dragging = FALSE;
     browser->sb_box = NULL;
     browser->sb_node = NULL;
+    browser->resize_node = NULL;
 }
 
 int
@@ -2509,34 +4503,87 @@ ns_browser_console_drain(ns_browser *browser)
     return out;
 }
 
+static void
+browser_settle_eval(ns_browser *browser)
+{
+    if (ns_js_run_animation_frame(browser->js)) browser->dirty = TRUE;
+    if (ns_js_consume_mutated(browser->js)) browser->dirty = TRUE;
+    if (browser->dirty) {
+        browser_relayout(browser);
+        browser->dirty = FALSE;
+    }
+}
+
 char *
 ns_browser_eval(ns_browser *browser, const char *src)
 {
     if (!browser || !browser->js || !src) return NULL;
     browser_damp_reset(browser);
     char *res = ns_js_eval_source(browser->js, src, "devtools-console");
-    if (ns_js_run_animation_frame(browser->js)) browser->dirty = TRUE;
-    if (ns_js_consume_mutated(browser->js)) browser->dirty = TRUE;
-    if (browser->dirty) {
-        browser_relayout(browser);
-        browser->dirty = FALSE;
-    }
+    browser_settle_eval(browser);
     return res;
 }
 
-int
-ns_browser_contextmenu(ns_browser *browser, int x, int y)
+void
+ns_browser_extension_action(ns_browser *browser, const char *ext_id)
 {
+    if (!browser || !browser->js) return;
+    browser_damp_reset(browser);
+    ns_js_extension_action(browser->js, ext_id);
+    browser_settle_eval(browser);
+}
+
+char *
+ns_browser_remote_call(ns_browser *browser, const char *request)
+{
+    if (!browser || !browser->js || !request) return NULL;
+    browser_damp_reset(browser);
+    char *res = ns_js_remote_call(browser->js, request);
+    browser_settle_eval(browser);
+    return res;
+}
+
+char *
+ns_browser_webdriver_call(ns_browser *browser, const char *request)
+{
+    if (!browser || !browser->js || !request) return NULL;
+    browser_damp_reset(browser);
+    char *res = ns_js_webdriver_call(browser->js, request);
+    browser_settle_eval(browser);
+    return res;
+}
+
+static int
+browser_context_field(ns_browser *browser, int x, int y)
+{
+    const ns_node *field = browser_editable_at(browser, x, y);
+    if (!field) return 0;
+    if (ns_js_focused_node(browser->js) != field) {
+        ns_js_set_focus(browser->js, field);
+        browser->dirty = TRUE;
+        if (ns_js_focused_node(browser->js) != field) return 0;
+        browser->caret_byte = strlen(ns_node_editable_value(field));
+        browser->sel_anchor_byte = browser->caret_byte;
+    }
+    return browser_field_edit_state(browser, field);
+}
+
+int
+ns_browser_contextmenu_full(ns_browser *browser, int x, int y, int *out_edit)
+{
+    if (out_edit) *out_edit = 0;
     if (!browser || !browser->layout || !browser->js) return 0;
     const ns_node *node = browser_hit_node(browser, x, y);
     if (!node) return 0;
     gboolean prevented = FALSE;
-    ns_js_dispatch_mouse_event(browser->js, node, "contextmenu",
-                               (double)x - browser->cur_scroll_x,
-                               (double)y - browser->cur_scroll_y,
-                               (double)x, (double)y,
-                               2, 0, FALSE, FALSE, FALSE, FALSE, NULL,
-                               &prevented);
+    browser_mouse_dispatch(browser, node, "contextmenu", x, y, 2, -1,
+                           browser->aux_press_mods, NULL, &prevented);
+    if (ns_js_consume_mutated(browser->js)) browser->dirty = TRUE;
+    if (browser->dirty) {
+        browser_relayout(browser);
+        browser->dirty = FALSE;
+    }
+    int edit = prevented ? 0 : browser_context_field(browser, x, y);
     if (ns_js_consume_mutated(browser->js)) browser->dirty = TRUE;
     if (ns_js_run_animation_frame(browser->js)) browser->dirty = TRUE;
     if (ns_js_consume_mutated(browser->js)) browser->dirty = TRUE;
@@ -2544,7 +4591,25 @@ ns_browser_contextmenu(ns_browser *browser, int x, int y)
         browser_relayout(browser);
         browser->dirty = FALSE;
     }
+    if (out_edit) *out_edit = edit;
     return prevented ? 1 : 0;
+}
+
+int
+ns_browser_audio_feedback(ns_browser *browser, const char *line)
+{
+    if (!browser || !browser->js) return 0;
+    if (ns_video_cache_audio_feedback(browser->videos, line,
+                                      g_get_monotonic_time())) {
+        if (!ns_js_consume_mutated(browser->js)) return 0;
+        browser->dirty = TRUE;
+        browser->repaint_requested = TRUE;
+        return 1;
+    }
+    ns_js_audio_feedback(browser->js, line);
+    if (ns_js_consume_mutated(browser->js)) browser->dirty = TRUE;
+    browser->repaint_requested = TRUE;
+    return 1;
 }
 
 char *
@@ -2564,8 +4629,8 @@ ns_browser_media_at(ns_browser *browser, int x, int y, int *out_is_video,
             b->dom && b->dom->kind == NS_NODE_ELEMENT &&
             (ns_element_get_attr(b->dom, NS_MEDIA_SRC_ATTR) != NULL ||
              ns_element_get_attr(b->dom, NS_MEDIA_STREAM_ATTR) != NULL);
-        if (b->dom && (ns_node_is_element_named(b->dom, "video") ||
-                       ns_node_is_element_named(b->dom, "audio") ||
+        if (b->dom && (ns_node_is_tag(b->dom, NS_TAG_VIDEO) ||
+                       ns_node_is_tag(b->dom, NS_TAG_AUDIO) ||
                        has_media_url || has_internal_video)) {
             media = b;
             break;
@@ -2589,7 +4654,7 @@ ns_browser_media_at(ns_browser *browser, int x, int y, int *out_is_video,
     }
 
     gboolean is_video =
-        ns_node_is_element_named(media->dom, "video") ||
+        ns_node_is_tag(media->dom, NS_TAG_VIDEO) ||
         (media->media && media->media->video_src) ||
         (media->dom->kind == NS_NODE_ELEMENT &&
          (ns_element_get_attr(media->dom, NS_MEDIA_SRC_ATTR) != NULL ||
@@ -2608,8 +4673,9 @@ ns_browser_media_at(ns_browser *browser, int x, int y, int *out_is_video,
     }
     if ((!msrc || !*msrc) && media->dom->kind == NS_NODE_ELEMENT)
         msrc = ns_element_get_attr(media->dom, NS_MEDIA_SRC_ATTR);
-    char *abs = (!force_stream && msrc) ? ns_url_resolve(browser->base_url, msrc)
-                                        : NULL;
+    g_autofree char *base = browser_document_base(browser);
+    char *abs = (!force_stream && msrc)
+        ? ns_url_resolve(base ? base : browser->base_url, msrc) : NULL;
     gboolean stream = force_stream || !abs || g_str_has_prefix(abs, "blob:") ||
                       g_str_has_prefix(abs, "data:");
     if (!stream && is_video && abs && ns_video_url_is_inline(abs)) {
@@ -2710,72 +4776,115 @@ ns_browser_take_post(ns_browser *browser, size_t *out_len, char **out_ct)
     return body;
 }
 
-static void
-browser_perform_form_navigation(ns_browser *b, const ns_node *form,
-                                const ns_node *clicked)
+static gboolean
+browser_legacy_form_submission(ns_browser *b, const ns_node *form,
+                               const ns_node *clicked,
+                               ns_js_form_submission *sub)
 {
-    if (!b || !form || !b->doc) return;
+    memset(sub, 0, sizeof *sub);
     gboolean from_text = clicked && ns_node_is_text_input(clicked);
-
     const char *method = ns_element_get_attr(form, "method");
     const char *formmethod = (clicked && !from_text)
                              ? ns_element_get_attr(clicked, "formmethod") : NULL;
     if (formmethod && *formmethod) method = formmethod;
-    gboolean is_post = method && g_ascii_strcasecmp(method, "post") == 0;
-
+    sub->is_post = method && g_ascii_strcasecmp(method, "post") == 0;
     const char *action = ns_element_get_attr(form, "action");
     const char *formaction = (clicked && !from_text)
                              ? ns_element_get_attr(clicked, "formaction") : NULL;
-    if (formaction && *formaction) action = formaction;
-    char *abs_action = (action && *action) ? ns_url_resolve(b->base_url, action)
-                                           : g_strdup(b->base_url);
-    if (!abs_action) return;
-    if (!browser_allows_navigation_url(b, abs_action)) {
-        g_free(abs_action);
-        return;
-    }
-    if (b->js && !ns_js_csp_form_action_allowed(b->js, abs_action)) {
-        g_free(abs_action);
+    sub->action = g_strdup(formaction && *formaction ? formaction : action);
+    const char *target = ns_element_get_attr(form, "target");
+    const char *formtarget = (clicked && !from_text)
+                             ? ns_element_get_attr(clicked, "formtarget") : NULL;
+    sub->target = g_strdup(formtarget && *formtarget ? formtarget : target);
+    GString *pairs = g_string_new(NULL);
+    gboolean first = TRUE;
+    ns_form_set_submission_charset(b->doc_charset);
+    ns_form_collect_inputs(form, b->doc, b->doc, pairs, &first, clicked);
+    ns_form_set_submission_charset(NULL);
+    sub->body_len = pairs->len;
+    sub->body = g_string_free(pairs, FALSE);
+    sub->content_type = g_strdup("application/x-www-form-urlencoded");
+    return TRUE;
+}
+
+static void
+browser_perform_form_navigation(ns_browser *b, const ns_node *form,
+                                const ns_node *clicked,
+                                gboolean user_activated)
+{
+    if (!b || !form || !b->doc) return;
+    gboolean from_text = clicked && ns_node_is_text_input(clicked);
+    const char *method = ns_element_get_attr(form, "method");
+    const char *formmethod = (clicked && !from_text)
+                             ? ns_element_get_attr(clicked, "formmethod") : NULL;
+    if (formmethod && *formmethod) method = formmethod;
+    if (method && g_ascii_strcasecmp(method, "dialog") == 0) {
+        if (b->js && ns_js_form_dialog_submit(b->js, form, clicked))
+            b->dirty = TRUE;
         return;
     }
 
-    const char *accept_charset = ns_element_get_attr(form, "accept-charset");
-    ns_form_set_submission_charset(
-        (accept_charset && *accept_charset) ? accept_charset
-                                            : b->doc_charset);
+    ns_js_form_submission sub;
+    gboolean prepared = b->js
+        ? ns_js_form_prepare_submission(b->js, form, clicked, &sub)
+        : browser_legacy_form_submission(b, form, clicked, &sub);
+    if (!prepared || sub.is_dialog) {
+        ns_js_form_submission_clear(&sub);
+        return;
+    }
+    if (b->js && !ns_js_sandbox_allows_form_navigation(b->js, form, sub.target,
+                                                       user_activated)) {
+        ns_js_form_submission_clear(&sub);
+        return;
+    }
+    const char *frame_url = b->js ? ns_js_node_frame_url(b->js, form) : NULL;
+    g_autofree char *base = frame_url ? NULL : browser_document_base(b);
+    const char *doc_url = frame_url ? frame_url : b->base_url;
+    const char *resolve_base = base ? base : doc_url;
+    if (!resolve_base || g_str_has_prefix(resolve_base, "about:"))
+        resolve_base = b->base_url;
+    char *abs_action = (sub.action && *sub.action)
+        ? ns_url_resolve(resolve_base, sub.action)
+        : g_strdup(doc_url);
+    if (!abs_action || !browser_allows_navigation_url(b, abs_action) ||
+        (b->js && !ns_js_csp_form_action_allowed(b->js, form, abs_action))) {
+        g_free(abs_action);
+        ns_js_form_submission_clear(&sub);
+        return;
+    }
 
-    if (is_post) {
-        GString *body = g_string_new(NULL);
-        gboolean first = TRUE;
-        ns_form_collect_inputs(form, b->doc, b->doc, body, &first, clicked);
-        ns_form_set_submission_charset(NULL);
+    if (sub.is_post) {
+        if (b->js && ns_js_form_submit_into_frame(b->js, form, sub.target,
+                                                  abs_action, sub.body,
+                                                  sub.body_len,
+                                                  sub.content_type)) {
+            sub.body = NULL;
+            g_free(abs_action);
+            ns_js_form_submission_clear(&sub);
+            b->dirty = TRUE;
+            return;
+        }
         g_free(b->pending_post_body);
         g_free(b->pending_post_ct);
-        b->pending_post_len = body->len;
-        b->pending_post_body = g_string_free(body, FALSE);
-        b->pending_post_ct = g_strdup("application/x-www-form-urlencoded");
+        b->pending_post_len = sub.body_len;
+        b->pending_post_body = g_steal_pointer(&sub.body);
+        b->pending_post_ct = g_steal_pointer(&sub.content_type);
         g_free(b->pending_nav);
         b->pending_nav = abs_action;
+        ns_js_form_submission_clear(&sub);
         return;
     }
 
-    GString *query = g_string_new(NULL);
-    gboolean first = TRUE;
-    ns_form_collect_inputs(form, b->doc, b->doc, query, &first, clicked);
-    ns_form_set_submission_charset(NULL);
-
-    char *frag = strchr(abs_action, '#');
-    if (frag) *frag = '\0';
-    char *full;
-    if (query->len == 0) {
-        full = g_strdup(abs_action);
-    } else {
-        full = strchr(abs_action, '?')
-            ? g_strdup_printf("%s&%s", abs_action, query->str)
-            : g_strdup_printf("%s?%s", abs_action, query->str);
-    }
-    g_string_free(query, TRUE);
+    char *full = ns_js_form_get_action_url(abs_action, sub.body);
     g_free(abs_action);
+    if (b->js && ns_js_form_submit_into_frame(b->js, form, sub.target, full,
+                                              NULL, 0, NULL)) {
+        g_free(full);
+        ns_js_form_submission_clear(&sub);
+        b->dirty = TRUE;
+        return;
+    }
+    ns_js_form_submission_clear(&sub);
     g_free(b->pending_nav);
     b->pending_nav = full;
 }
@@ -2786,7 +4895,8 @@ browser_js_form_submit(const ns_node *form, const ns_node *submitter,
 {
     ns_browser *b = user_data;
     if (!b || !form) return;
-    browser_perform_form_navigation(b, form, submitter ? submitter : form);
+    browser_perform_form_navigation(b, form, submitter ? submitter : form,
+                                    FALSE);
 }
 
 static void
@@ -2794,11 +4904,18 @@ browser_submit_form(ns_browser *b, const ns_node *clicked)
 {
     if (!clicked || !b->doc) return;
     gboolean from_text = ns_node_is_text_input(clicked);
-    gboolean from_form = ns_node_is_element_named(clicked, "form");
+    gboolean from_form = ns_node_is_tag(clicked, NS_TAG_FORM);
     if (!from_text && !from_form && !ns_form_is_submit_trigger(clicked))
         return;
     const ns_node *form = from_form ? clicked : ns_form_owner(clicked, b->doc);
     if (!form) return;
+    if (from_text) {
+        const ns_node *def = ns_form_default_button(form, b->doc);
+        if (def) {
+            if (ns_element_effectively_disabled(def)) return;
+            clicked = def;
+        }
+    }
 
     if (!ns_element_get_attr(form, "novalidate") &&
         !ns_element_get_attr(clicked, "formnovalidate")) {
@@ -2816,7 +4933,7 @@ browser_submit_form(ns_browser *b, const ns_node *clicked)
         if (prevented) return;
     }
 
-    browser_perform_form_navigation(b, form, clicked);
+    browser_perform_form_navigation(b, form, clicked, TRUE);
 }
 
 static const ns_node *
@@ -2825,10 +4942,61 @@ browser_hit_node(ns_browser *browser, int x, int y)
     return ns_box_hit_node(browser->layout, (double)x, (double)y);
 }
 
+static char *
+browser_finish_pointer_input(ns_browser *browser, int *out_changed)
+{
+    if (browser->js) {
+        if (ns_js_run_animation_frame(browser->js)) browser->dirty = TRUE;
+        if (ns_js_consume_mutated(browser->js)) browser->dirty = TRUE;
+    }
+    if (browser->dirty) {
+        browser_relayout(browser);
+        browser->dirty = FALSE;
+        if (out_changed) *out_changed = 1;
+    }
+    char *nav = browser->pending_nav;
+    browser->pending_nav = NULL;
+    return nav;
+}
+
+static char *
+browser_press_aux(ns_browser *browser, int x, int y, int mods, int button,
+                  int clicks)
+{
+    ns_js_note_pointer_input(browser->js, TRUE);
+    browser_damp_reset(browser);
+    g_clear_pointer(&browser->pending_nav, g_free);
+    const ns_node *node = browser_hit_node(browser, x, y);
+    if (browser->js) node = ns_js_pointer_event_target(browser->js, node);
+    gboolean first = browser->buttons_down == 0;
+    browser->buttons_down |= browser_button_bit(button);
+    browser->aux_press_node = node;
+    browser->aux_press_button = button;
+    browser->aux_press_mods = mods;
+    if (browser->js && node) {
+        if (first)
+            browser_mouse_dispatch(browser, node, "pointerdown", x, y, button,
+                                   -1, mods, NULL, NULL);
+        browser_mouse_dispatch(browser, node, "mousedown", x, y, button,
+                               clicks, mods, NULL, NULL);
+        if (ns_js_consume_mutated(browser->js)) browser->dirty = TRUE;
+    }
+    return browser_finish_pointer_input(browser, NULL);
+}
+
 char *
 ns_browser_press(ns_browser *browser, int x, int y, int mods)
 {
+    return ns_browser_press_full(browser, x, y, mods, 0, 1);
+}
+
+char *
+ns_browser_press_full(ns_browser *browser, int x, int y, int mods, int button,
+                      int clicks)
+{
     if (!browser || !browser->layout) return NULL;
+    if (button != 0)
+        return browser_press_aux(browser, x, y, mods, button, clicks);
     ns_js_note_pointer_input(browser->js, TRUE);
     browser_damp_reset(browser);
     g_clear_pointer(&browser->pending_nav, g_free);
@@ -2853,37 +5021,60 @@ ns_browser_press(ns_browser *browser, int x, int y, int mods)
         browser->dirty = FALSE;
     }
 
-    if (browser->js && node) {
-        gboolean sh = (mods & 1) != 0, ct = (mods & 2) != 0;
-        gboolean al = (mods & 4) != 0, me = (mods & 8) != 0;
-        ns_js_dispatch_mouse_event(browser->js, node, "pointerdown",
-                                   (double)x - browser->cur_scroll_x,
-                                   (double)y - browser->cur_scroll_y,
-                                   (double)x, (double)y,
-                                   0, 1, sh, ct, al, me, NULL, NULL);
-        ns_js_dispatch_mouse_event(browser->js, node, "mousedown",
-                                   (double)x - browser->cur_scroll_x,
-                                   (double)y - browser->cur_scroll_y,
-                                   (double)x, (double)y,
-                                   0, 1, sh, ct, al, me, NULL, NULL);
+    gboolean first = browser->buttons_down == 0;
+    browser->buttons_down |= browser_button_bit(0);
+    const ns_node *target = browser->js
+        ? ns_js_pointer_event_target(browser->js, node) : node;
+    gboolean mousedown_prevented = FALSE;
+    if (browser->js && target) {
+        if (first)
+            browser_mouse_dispatch(browser, target, "pointerdown", x, y, 0,
+                                   -1, mods, NULL, NULL);
+        browser_mouse_dispatch(browser, target, "mousedown", x, y, 0,
+                               clicks, mods, NULL, &mousedown_prevented);
         if (ns_js_consume_mutated(browser->js)) browser->dirty = TRUE;
+        if (!mousedown_prevented && clicks < 2)
+            ns_js_drag_pointer_down(browser->js, target, x, y,
+                                    NS_BROWSER_DRAG_THRESHOLD_PX);
     }
 
     gboolean in_datalist = FALSE;
     for (const ns_node *a = node; a; a = a->parent)
-        if (ns_node_is_element_named(a, "datalist")) { in_datalist = TRUE; break; }
-    if (browser->js && !in_datalist) {
+        if (ns_node_is_tag(a, NS_TAG_DATALIST)) { in_datalist = TRUE; break; }
+    if (browser->js && !in_datalist && !mousedown_prevented) {
         const ns_node *focus = NULL;
         for (const ns_node *a = node; a; a = a->parent)
             if (ns_node_is_focusable(a)) { focus = a; break; }
+        const ns_node *focused_before = ns_js_focused_node(browser->js);
         ns_js_focus_from_pointer(browser->js, node);
-        const char *val = focus ? ns_node_editable_value(focus) : NULL;
-        browser->caret_byte = val ? strlen(val) : 0;
-        browser->sel_anchor_byte = browser->caret_byte;
+        const ns_node *field = browser_editable_at(browser, x, y);
+        gsize offset = 0;
+        if (field && field == ns_js_focused_node(browser->js) &&
+            ns_box_field_value_offset_at(browser->layout, field, (double)x,
+                                         (double)y, &offset)) {
+            browser->caret_byte = offset;
+            if (!(mods & 1) || field != focused_before)
+                browser->sel_anchor_byte = offset;
+            browser_sync_field_selection(browser);
+        } else {
+            const char *val = focus ? ns_node_editable_value(focus) : NULL;
+            browser->caret_byte = val ? strlen(val) : 0;
+            browser->sel_anchor_byte = browser->caret_byte;
+        }
         browser->datalist_suppressed =
-            !(focus && ns_node_is_element_named(focus, "input") &&
+            !(focus && ns_node_is_tag(focus, NS_TAG_INPUT) &&
               ns_element_get_attr(focus, "list") != NULL);
         if (ns_js_consume_mutated(browser->js)) browser->dirty = TRUE;
+    }
+
+    browser_range_drag_end(browser);
+    const ns_node *range = ns_box_hit_form_dom(browser->layout, (double)x,
+                                               (double)y);
+    if (browser_node_is_range(range)) {
+        browser->range_drag = (ns_node *)range;
+        browser->range_drag_start =
+            g_strdup(ns_node_editable_value(browser->range_drag));
+        browser_range_set_from_x(browser, browser->range_drag, x);
     }
 
     if (browser->js) {
@@ -2903,39 +5094,160 @@ ns_browser_press(ns_browser *browser, int x, int y, int mods)
 static gboolean
 ns_is_dropdown_select(const ns_node *n)
 {
-    if (!ns_node_is_element_named(n, "select")) return FALSE;
+    if (!ns_node_is_tag(n, NS_TAG_SELECT)) return FALSE;
     if (ns_element_get_attr(n, "multiple")) return FALSE;
     const char *sz = ns_element_get_attr(n, "size");
     if (sz && atoi(sz) > 1) return FALSE;
     return TRUE;
 }
 
-static void browser_input_replace(ns_browser *b, ns_node *node, gsize del_start,
-                                  gsize del_end, const char *insert);
-
 static gboolean
 browser_datalist_click(ns_browser *browser, const ns_node *node)
 {
     const ns_node *option = NULL, *dl = NULL;
     for (const ns_node *a = node; a; a = a->parent) {
-        if (!option && ns_node_is_element_named(a, "option")) option = a;
-        if (ns_node_is_element_named(a, "datalist")) { dl = a; break; }
-        if (ns_node_is_element_named(a, "select")) return FALSE;
+        if (!option && ns_node_is_tag(a, NS_TAG_OPTION)) option = a;
+        if (ns_node_is_tag(a, NS_TAG_DATALIST)) { dl = a; break; }
+        if (ns_node_is_tag(a, NS_TAG_SELECT)) return FALSE;
     }
     if (!option || !dl || !browser->js) return FALSE;
     ns_node *inp = (ns_node *)ns_js_focused_node(browser->js);
-    if (!inp || !ns_node_is_element_named(inp, "input")) return FALSE;
+    if (!inp || !ns_node_is_tag(inp, NS_TAG_INPUT)) return FALSE;
     const char *ov = ns_element_get_attr(option, "value");
     char *val = (ov && *ov) ? g_strdup(ov) : ns_option_label_dup(option);
     const char *cur = ns_node_editable_value(inp);
     browser_input_replace(browser, inp, 0, cur ? strlen(cur) : 0,
-                          val ? val : "");
-    gboolean p = FALSE;
-    ns_js_dispatch_event(browser->js, inp, "change", &p);
+                          val ? val : "", "insertReplacementText");
+    ns_js_commit_change(browser->js, inp);
     ns_js_consume_mutated(browser->js);
     g_free(val);
     browser->datalist_suppressed = TRUE;
     browser->dirty = TRUE;
+    return TRUE;
+}
+
+static gboolean
+browser_input_takes_date_picker(const ns_node *node)
+{
+    const char *type = node && ns_node_is_tag(node, NS_TAG_INPUT)
+        ? ns_element_get_attr(node, "type") : NULL;
+    return type && g_ascii_strcasecmp(type, "date") == 0 &&
+           !ns_element_effectively_disabled(node) &&
+           !ns_element_get_attr(node, "readonly");
+}
+
+static void
+browser_date_picker_open(ns_browser *browser, const ns_node *input)
+{
+    int year = 0, month = 0, day = 0;
+    const char *value = ns_input_used_value(input);
+    if (!value || sscanf(value, "%d-%d-%d", &year, &month, &day) != 3 ||
+        !g_date_valid_dmy((GDateDay)day, (GDateMonth)month, (GDateYear)year)) {
+        GDateTime *now = g_date_time_new_now_local();
+        year = g_date_time_get_year(now);
+        month = g_date_time_get_month(now);
+        g_date_time_unref(now);
+    }
+    browser->date_picker_input = input;
+    browser->date_picker_year = year;
+    browser->date_picker_month = month;
+}
+
+static void
+browser_date_picker_turn_page(ns_browser *browser, int months)
+{
+    int index = browser->date_picker_year * 12 + browser->date_picker_month -
+                1 + months;
+    if (index < 12 || index >= 10000 * 12) return;
+    browser->date_picker_year = index / 12;
+    browser->date_picker_month = index % 12 + 1;
+}
+
+static gboolean
+browser_date_picker_click(ns_browser *browser, const ns_node *node,
+                          int x, int y)
+{
+    if (!browser_input_takes_date_picker(node)) return FALSE;
+    int code = browser->date_picker_input == node && browser->layout
+        ? ns_layout_date_picker_hit(browser->layout, (double)x, (double)y, node)
+        : 0;
+    browser->dirty = TRUE;
+    if (code == 0) {
+        if (browser->date_picker_input == node)
+            browser->date_picker_input = NULL;
+        else
+            browser_date_picker_open(browser, node);
+        return FALSE;
+    }
+    if (code == NS_DATE_PICKER_PREVIOUS || code == NS_DATE_PICKER_NEXT) {
+        browser_date_picker_turn_page(browser,
+                                      code == NS_DATE_PICKER_NEXT ? 1 : -1);
+        return TRUE;
+    }
+    char iso[16];
+    g_snprintf(iso, sizeof iso, "%04d-%02d-%02d", code / 10000,
+               code / 100 % 100, code % 100);
+    ns_node *input = (ns_node *)node;
+    const char *current = ns_node_editable_value(input);
+    browser_input_replace(browser, input, 0, current ? strlen(current) : 0,
+                          iso, "insertReplacementText");
+    if (browser->js) {
+        ns_js_commit_change(browser->js, input);
+        ns_js_consume_mutated(browser->js);
+    }
+    browser->date_picker_input = NULL;
+    return TRUE;
+}
+
+static void
+browser_date_entry_type(ns_browser *b, ns_node *input, const char *text)
+{
+    if (b->date_entry_input != input) {
+        b->date_entry_input = input;
+        b->date_entry_digits[0] = '\0';
+    }
+    char **langs = ns_net_navigator_languages();
+    for (const char *p = text; *p; p++)
+        if (g_ascii_isdigit(*p) || g_ascii_ispunct(*p) || *p == ' ')
+            ns_dt_date_entry_push(b->date_entry_digits,
+                                  sizeof b->date_entry_digits, *p, langs[0]);
+    char iso[16];
+    if (ns_dt_date_entry_iso(b->date_entry_digits, langs[0], iso, sizeof iso)) {
+        const char *current = ns_node_editable_value(input);
+        browser_input_replace(b, input, 0, current ? strlen(current) : 0,
+                              iso, "insertText");
+        if (b->js) {
+            ns_js_commit_change(b->js, input);
+            ns_js_consume_mutated(b->js);
+        }
+        b->date_entry_digits[0] = '\0';
+    } else if (strlen(b->date_entry_digits) >= 8) {
+        b->date_entry_digits[0] = '\0';
+    }
+    g_strfreev(langs);
+    b->date_picker_input = NULL;
+    b->dirty = TRUE;
+}
+
+static gboolean
+browser_date_entry_key(ns_browser *b, ns_node *input, const char *key)
+{
+    if (!key || (strcmp(key, "Backspace") != 0 && strcmp(key, "Delete") != 0))
+        return FALSE;
+    gsize n = b->date_entry_input == input ? strlen(b->date_entry_digits) : 0;
+    if (n > 0) {
+        b->date_entry_digits[n - 1] = '\0';
+    } else {
+        const char *current = ns_node_editable_value(input);
+        if (current && *current) {
+            browser_input_replace(b, input, 0, strlen(current), NULL,
+                                  "deleteContentBackward");
+            if (b->js) {
+                ns_js_commit_change(b->js, input);
+                ns_js_consume_mutated(b->js);
+            }
+        }
+    }
     return TRUE;
 }
 
@@ -2945,8 +5257,8 @@ browser_dropdown_click(ns_browser *browser, const ns_node *node)
     if (browser_datalist_click(browser, node)) return TRUE;
     const ns_node *option = NULL, *select = NULL;
     for (const ns_node *a = node; a; a = a->parent) {
-        if (!option && ns_node_is_element_named(a, "option")) option = a;
-        if (ns_node_is_element_named(a, "select")) { select = a; break; }
+        if (!option && ns_node_is_tag(a, NS_TAG_OPTION)) option = a;
+        if (ns_node_is_tag(a, NS_TAG_SELECT)) { select = a; break; }
     }
     if (select && option && !ns_is_dropdown_select(select) &&
         !ns_element_get_attr(select, "disabled")) {
@@ -2985,60 +5297,188 @@ browser_dropdown_click(ns_browser *browser, const ns_node *node)
     return FALSE;
 }
 
+static const ns_node *
+browser_common_ancestor(const ns_node *a, const ns_node *b)
+{
+    for (const ns_node *x = a; x; x = x->parent)
+        for (const ns_node *y = b; y; y = y->parent)
+            if (x == y) return x;
+    return NULL;
+}
+
 char *
 ns_browser_release_click(ns_browser *browser, int *out_changed)
 {
-    if (out_changed) *out_changed = 0;
     if (!browser) {
         if (out_changed) *out_changed = -1;
         return NULL;
     }
+    return ns_browser_release_click_at(browser, browser->press_x,
+                                       browser->press_y, out_changed);
+}
+
+char *
+ns_browser_release_click_at(ns_browser *browser, int x, int y,
+                            int *out_changed)
+{
+    return ns_browser_release_full(browser, x, y, 0, 1, out_changed, NULL);
+}
+
+static const char *
+browser_link_href(ns_browser *browser, const ns_node *node, int x, int y,
+                  const char **out_download)
+{
+    *out_download = NULL;
+    for (const ns_node *a = node; a; a = a->parent) {
+        if (!browser_node_is_hyperlink(a)) continue;
+        const char *h = ns_element_get_attr(a, "href");
+        if (h && *h) {
+            *out_download = ns_element_get_attr(a, "download");
+            return h;
+        }
+    }
+    return browser->layout
+        ? ns_box_hit_link(browser->layout, (double)x, (double)y) : NULL;
+}
+
+static char *
+browser_release_aux(ns_browser *browser, int x, int y, int button, int clicks,
+                    int *out_changed, int *out_newtab)
+{
+    browser_damp_reset(browser);
+    g_clear_pointer(&browser->pending_nav, g_free);
+    browser_prune_cached_nodes(browser);
+    int bit = browser_button_bit(button);
+    gboolean held = (browser->buttons_down & bit) != 0;
+    browser->buttons_down &= ~bit;
+    const ns_node *hit = browser->layout ? browser_hit_node(browser, x, y)
+                                         : NULL;
+    const ns_node *up = browser->js
+        ? ns_js_pointer_event_target(browser->js, hit) : hit;
+    const ns_node *press = browser->aux_press_button == button
+        ? browser->aux_press_node : NULL;
+    if (press) browser->aux_press_node = NULL;
+    int mods = browser->aux_press_mods;
+    gboolean prevented = FALSE;
+    if (browser->js && up) {
+        if (!browser->buttons_down)
+            browser_mouse_dispatch(browser, up, "pointerup", x, y, button, -1,
+                                   mods, NULL, NULL);
+        browser_mouse_dispatch(browser, up, "mouseup", x, y, button, clicks,
+                               mods, NULL, NULL);
+    }
+    const ns_node *node = held && press && up
+        ? browser_common_ancestor(press, up) : NULL;
+    if (browser->js && node)
+        browser_mouse_dispatch(browser, node, "auxclick", x, y, button, clicks,
+                               mods, NULL, &prevented);
+    if (browser->js && !browser->buttons_down)
+        ns_js_release_pointer_capture(browser->js);
+    if (browser->js && ns_js_consume_mutated(browser->js))
+        browser->dirty = TRUE;
+    if (!prevented && node && button == 1 && !browser->pending_nav) {
+        const char *download = NULL;
+        const char *href = browser_link_href(browser, node, x, y, &download);
+        if (href && *href && !download &&
+            ns_js_sandbox_allows_top_navigation(browser->js, node, TRUE)) {
+            browser->pending_nav = browser_resolve_navigation(browser, href);
+            if (out_newtab && browser->pending_nav) *out_newtab = 1;
+        }
+    }
+    return browser_finish_pointer_input(browser, out_changed);
+}
+
+char *
+ns_browser_release_full(ns_browser *browser, int x, int y, int button,
+                        int clicks, int *out_changed, int *out_newtab)
+{
+    if (out_changed) *out_changed = 0;
+    if (out_newtab) *out_newtab = 0;
+    if (!browser) {
+        if (out_changed) *out_changed = -1;
+        return NULL;
+    }
+    if (button != 0)
+        return browser_release_aux(browser, x, y, button, clicks, out_changed,
+                                   out_newtab);
     browser_damp_reset(browser);
     g_clear_pointer(&browser->pending_nav, g_free);
 
     browser_prune_cached_nodes(browser);
-    const ns_node *node = browser->press_active ? browser->press_node : NULL;
-    int x = browser->press_x;
-    int y = browser->press_y;
+    const ns_node *press = browser->press_active ? browser->press_node : NULL;
+    const ns_node *up = press;
+    if (press && browser->layout &&
+        (x != browser->press_x || y != browser->press_y)) {
+        const ns_node *hit = browser_hit_node(browser, x, y);
+        if (hit) up = hit;
+    }
+    if (browser->js)
+        up = ns_js_pointer_event_target(browser->js, up);
+    const ns_node *node = up == press ? press
+                                      : browser_common_ancestor(press, up);
     int mods = browser->press_mods;
     browser->press_node = NULL;
     browser->press_active = FALSE;
+    browser->buttons_down &= ~browser_button_bit(0);
+    if (browser->js && ns_js_drag_pointer_up(browser->js, up, x, y)) {
+        browser->selection_dragged = FALSE;
+        ns_css_set_active_node(NULL);
+        if (!browser->buttons_down)
+            ns_js_release_pointer_capture(browser->js);
+        if (ns_js_consume_mutated(browser->js)) browser->dirty = TRUE;
+        if (browser->dirty) {
+            browser_relayout(browser);
+            browser->dirty = FALSE;
+            if (out_changed) *out_changed = 1;
+        }
+        return NULL;
+    }
 
-    gboolean drag_selected = browser->selection_dragged &&
-                             ns_selection_has_range(&browser->selection);
+    gboolean selected = browser->selection_dragged &&
+                        ns_selection_has_range(&browser->selection);
+    gboolean drag_selected = selected && clicks < 2;
     browser->selection_dragged = FALSE;
+    browser_range_drag_end(browser);
 
     gboolean prevented = FALSE;
+    gboolean newtab = FALSE;
+    if (browser->js && up) {
+        if (!browser->buttons_down)
+            browser_mouse_dispatch(browser, up, "pointerup", x, y, 0, -1,
+                                   mods, NULL, NULL);
+        browser_mouse_dispatch(browser, up, "mouseup", x, y, 0, clicks, mods,
+                               NULL, NULL);
+    }
     if (browser->js && node) {
-        gboolean sh = (mods & 1) != 0, ct = (mods & 2) != 0;
-        gboolean al = (mods & 4) != 0, me = (mods & 8) != 0;
-        ns_js_dispatch_mouse_event(browser->js, node, "pointerup",
-                                   (double)x - browser->cur_scroll_x,
-                                   (double)y - browser->cur_scroll_y,
-                                   (double)x, (double)y,
-                                   0, 0, sh, ct, al, me, NULL, NULL);
-        ns_js_dispatch_mouse_event(browser->js, node, "mouseup",
-                                   (double)x - browser->cur_scroll_x,
-                                   (double)y - browser->cur_scroll_y,
-                                   (double)x, (double)y,
-                                   0, 0, sh, ct, al, me, NULL, NULL);
-        if (!drag_selected)
-            ns_js_dispatch_mouse_event(browser->js, node, "click",
-                                       (double)x - browser->cur_scroll_x,
-                                       (double)y - browser->cur_scroll_y,
-                                       (double)x, (double)y,
-                                       0, 0, sh, ct, al, me, NULL, &prevented);
+        if (!drag_selected) {
+            browser_mouse_dispatch(browser, node, "click", x, y, 0, clicks,
+                                   mods, NULL, &prevented);
+            if (clicks == 2)
+                browser_mouse_dispatch(browser, node, "dblclick", x, y, 0,
+                                       clicks, mods, NULL, NULL);
+        }
         if (ns_js_consume_mutated(browser->js)) browser->dirty = TRUE;
     }
-    if (drag_selected) prevented = TRUE;
+    if (browser->js && !browser->buttons_down)
+        ns_js_release_pointer_capture(browser->js);
+    if (selected) prevented = TRUE;
 
     gboolean select_consumed =
-        !prevented && node && browser_dropdown_click(browser, node);
+        !prevented && node &&
+        (browser_date_picker_click(browser, node, x, y) ||
+         browser_dropdown_click(browser, node));
 
     if (!select_consumed) {
+    const ns_node *focused_before = ns_js_focused_node(browser->js);
     if (!prevented && browser->js && node &&
         ns_js_click_activate(browser->js, node))
         browser->dirty = TRUE;
+    const ns_node *focused_now = ns_js_focused_node(browser->js);
+    if (focused_now != focused_before && ns_node_is_editable(focused_now)) {
+        browser->caret_byte = strlen(ns_node_editable_value(focused_now));
+        browser->sel_anchor_byte = browser->caret_byte;
+        browser->dirty = TRUE;
+    }
 
     if (!prevented && node && browser->js &&
         ns_js_activate_summary(browser->js, node)) {
@@ -3054,17 +5494,15 @@ ns_browser_release_click(ns_browser *browser, int *out_changed)
             if (ns_js_consume_mutated(browser->js)) browser->dirty = TRUE;
         }
     } else if (!prevented && !browser->pending_nav) {
-        const char *href = NULL;
-        for (const ns_node *a = node; a && !href; a = a->parent) {
-            if (browser_node_is_hyperlink(a)) {
-                const char *h = ns_element_get_attr(a, "href");
-                if (h && *h) href = h;
-            }
-        }
-        if (!href)
-            href = ns_box_hit_link(browser->layout, (double)x, (double)y);
-        if (href && *href)
+        const char *download = NULL;
+        const char *href = browser_link_href(browser, node, x, y, &download);
+        if (href && *href && download)
+            browser_js_download(href, download, browser);
+        else if (href && *href &&
+                 ns_js_sandbox_allows_top_navigation(browser->js, node, TRUE)) {
             browser->pending_nav = browser_resolve_navigation(browser, href);
+            newtab = (mods & (2 | 8)) != 0;
+        }
     }
     }
 
@@ -3072,18 +5510,8 @@ ns_browser_release_click(ns_browser *browser, int *out_changed)
     if (prev && ns_render_page_uses_active())
         browser->dirty = TRUE;
 
-    if (browser->js) {
-        if (ns_js_run_animation_frame(browser->js)) browser->dirty = TRUE;
-        if (ns_js_consume_mutated(browser->js)) browser->dirty = TRUE;
-    }
-    if (browser->dirty) {
-        browser_relayout(browser);
-        browser->dirty = FALSE;
-        if (out_changed) *out_changed = 1;
-    }
-
-    char *nav = browser->pending_nav;
-    browser->pending_nav = NULL;
+    char *nav = browser_finish_pointer_input(browser, out_changed);
+    if (out_newtab && newtab && nav) *out_newtab = 1;
     return nav;
 }
 
@@ -3134,8 +5562,20 @@ ns_browser_click(ns_browser *browser, int x, int y, int mods)
 }
 
 static void
+browser_adopt_control_selection(ns_browser *b, const ns_node *node)
+{
+    gsize anchor = 0, caret = 0;
+    if (ns_js_focused_node(b->js) != node ||
+        !ns_js_get_text_control_selection(b->js, node, &anchor, &caret))
+        return;
+    b->sel_anchor_byte = anchor;
+    b->caret_byte = caret;
+}
+
+static void
 browser_input_replace(ns_browser *b, ns_node *node, gsize del_start,
-                      gsize del_end, const char *insert)
+                      gsize del_end, const char *insert,
+                      const char *input_type)
 {
     const char *cur = ns_node_editable_value(node);
     if (!cur) return;
@@ -3150,21 +5590,31 @@ browser_input_replace(ns_browser *b, ns_node *node, gsize del_start,
     if (ins_len) g_string_append_len(s, insert, (gssize)ins_len);
     g_string_append_len(s, cur + del_end, (gssize)(cur_len - del_end));
 
+    const char *data = strcmp(input_type, "insertLineBreak") == 0 ? NULL
+                                                                   : insert;
     if (b->js) {
         gboolean prevented = FALSE;
-        ns_js_dispatch_event(b->js, node, "beforeinput", &prevented);
+        ns_js_dispatch_input_event(b->js, node, "beforeinput", input_type,
+                                   data, &prevented);
         if (prevented || ns_js_focused_node(b->js) != node) {
             g_string_free(s, TRUE);
             return;
         }
+        ns_js_note_user_edit(b->js, node, ns_node_editable_value(node));
     }
-    ns_node_set_editable_value(node, s->str);
+    ns_js_set_editable_value(b->js, node, s->str);
     b->caret_byte = del_start + ins_len;
     b->sel_anchor_byte = b->caret_byte;
     g_string_free(s, TRUE);
+    ns_js_set_editable_selection(b->js, node, b->sel_anchor_byte,
+                                 b->caret_byte, TRUE);
+    ns_js_set_text_control_selection(b->js, node, b->sel_anchor_byte,
+                                     b->caret_byte);
     if (b->js) {
-        ns_js_dispatch_event(b->js, node, "input", NULL);
+        ns_js_dispatch_input_event(b->js, node, "input", input_type, data,
+                                   NULL);
         (void)ns_js_consume_mutated(b->js);
+        browser_adopt_control_selection(b, node);
     }
 }
 
@@ -3183,7 +5633,7 @@ browser_edit_key(ns_browser *b, ns_node *node, const char *key, int mods)
     gsize sel_hi = b->sel_anchor_byte < b->caret_byte ? b->caret_byte
                                                       : b->sel_anchor_byte;
     gboolean has_sel = sel_lo != sel_hi;
-    gboolean multiline = (node->name && strcmp(node->name, "textarea") == 0) ||
+    gboolean multiline = (ns_node_is_tag(node, NS_TAG_TEXTAREA)) ||
                          ns_node_is_contenteditable_host(node);
 
     if (ctrl) {
@@ -3195,20 +5645,24 @@ browser_edit_key(ns_browser *b, ns_node *node, const char *key, int mods)
         return FALSE;
     }
     if (strcmp(key, "Backspace") == 0) {
-        if (has_sel) browser_input_replace(b, node, sel_lo, sel_hi, NULL);
+        if (has_sel)
+            browser_input_replace(b, node, sel_lo, sel_hi, NULL,
+                                  "deleteContentBackward");
         else if (b->caret_byte > 0) {
             const char *prev = g_utf8_prev_char(cur + b->caret_byte);
             browser_input_replace(b, node, (gsize)(prev - cur), b->caret_byte,
-                                  NULL);
+                                  NULL, "deleteContentBackward");
         }
         return TRUE;
     }
     if (strcmp(key, "Delete") == 0) {
-        if (has_sel) browser_input_replace(b, node, sel_lo, sel_hi, NULL);
+        if (has_sel)
+            browser_input_replace(b, node, sel_lo, sel_hi, NULL,
+                                  "deleteContentForward");
         else if (b->caret_byte < cur_len) {
             const char *nxt = g_utf8_next_char(cur + b->caret_byte);
             browser_input_replace(b, node, b->caret_byte, (gsize)(nxt - cur),
-                                  NULL);
+                                  NULL, "deleteContentForward");
         }
         return TRUE;
     }
@@ -3238,15 +5692,20 @@ browser_edit_key(ns_browser *b, ns_node *node, const char *key, int mods)
     }
     if (strcmp(key, "Enter") == 0) {
         if (multiline) {
-            browser_input_replace(b, node, sel_lo, sel_hi, "\n");
+            browser_input_replace(b, node, sel_lo, sel_hi, "\n",
+                                  "insertLineBreak");
             return TRUE;
+        }
+        if (b->js) {
+            ns_js_commit_change(b->js, node);
+            if (ns_js_focused_node(b->js) != node) return TRUE;
         }
         browser_submit_form(b, node);
         return TRUE;
     }
     if (g_utf8_strlen(key, -1) == 1 &&
         !g_unichar_iscntrl(g_utf8_get_char(key))) {
-        browser_input_replace(b, node, sel_lo, sel_hi, key);
+        browser_input_replace(b, node, sel_lo, sel_hi, key, "insertText");
         return TRUE;
     }
     return FALSE;
@@ -3328,6 +5787,63 @@ browser_select_key(ns_browser *browser, ns_node *select, const char *key,
     return FALSE;
 }
 
+static char *
+browser_paste_text_for(const ns_node *field, const char *text, gsize lo,
+                       gsize hi)
+{
+    gboolean multiline = ns_node_is_tag(field, NS_TAG_TEXTAREA) ||
+                         ns_node_is_contenteditable_host(field);
+    gsize len = strlen(text);
+    if (!multiline)
+        while (len > 0 && (text[len - 1] == '\n' || text[len - 1] == '\r'))
+            len--;
+    GString *out = g_string_sized_new(len);
+    for (gsize i = 0; i < len; i++) {
+        char c = text[i];
+        if (c == '\r') {
+            if (i + 1 < len && text[i + 1] == '\n') i++;
+            c = '\n';
+        }
+        g_string_append_c(out, c == '\n' && !multiline ? ' ' : c);
+    }
+    const char *maxlength = ns_node_is_contenteditable_host(field)
+                          ? NULL : ns_element_get_attr(field, "maxlength");
+    char *end = NULL;
+    long max = maxlength ? strtol(maxlength, &end, 10) : -1;
+    if (maxlength && end != maxlength && max >= 0) {
+        const char *cur = ns_node_editable_value(field);
+        glong kept = g_utf8_strlen(cur, (gssize)lo) +
+                     g_utf8_strlen(cur + hi, -1);
+        glong room = max > kept ? max - kept : 0;
+        if (g_utf8_strlen(out->str, -1) > room)
+            g_string_truncate(out, (gsize)(g_utf8_offset_to_pointer(out->str,
+                                                                    room) -
+                                           out->str));
+    }
+    return g_string_free(out, FALSE);
+}
+
+static void
+browser_paste(ns_browser *browser, const ns_node *target, const char *text)
+{
+    gboolean prevented = FALSE;
+    ns_js_dispatch_clipboard_event(browser->js, target, "paste", text,
+                                   &prevented);
+    if (ns_js_consume_mutated(browser->js)) browser->dirty = TRUE;
+    ns_node *field = browser_focused_field(browser);
+    if (prevented || !browser_field_writable(field)) return;
+    gsize lo, hi;
+    browser_field_selection(browser, field, &lo, &hi);
+    char *insert = browser_paste_text_for(field, text, lo, hi);
+    if (*insert) {
+        browser_input_replace(browser, field, lo, hi, insert,
+                              "insertFromPaste");
+        browser->datalist_suppressed = FALSE;
+        browser->dirty = TRUE;
+    }
+    g_free(insert);
+}
+
 char *
 ns_browser_key_full(ns_browser *browser, int kind, const char *key,
                     const char *code, int keycode, int mods,
@@ -3343,11 +5859,18 @@ ns_browser_key_full(ns_browser *browser, int kind, const char *key,
     if (!target && browser->doc)
         target = ns_node_find_first_element(browser->doc, "body");
     if (!target) return NULL;
+    gboolean field_edited = FALSE;
 
     if (kind == 2) {
         const ns_node *f = ns_js_focused_node(browser->js);
-        if (f && ns_node_editable_value(f) && key && *key &&
-            g_utf8_validate(key, -1, NULL)) {
+        gboolean suppressed = browser->key_text_suppressed;
+        browser->key_text_suppressed = FALSE;
+        if (!suppressed && browser_input_takes_date_picker(f) && key &&
+            *key) {
+            browser_date_entry_type(browser, (ns_node *)f, key);
+            field_edited = TRUE;
+        } else if (!suppressed && browser_takes_typed_text(f) && key &&
+                   *key && g_utf8_validate(key, -1, NULL)) {
             const char *cur = ns_node_editable_value(f);
             gsize cur_len = cur ? strlen(cur) : 0;
             if (browser->caret_byte > cur_len)
@@ -3358,10 +5881,34 @@ ns_browser_key_full(ns_browser *browser, int kind, const char *key,
                        ? browser->sel_anchor_byte : browser->caret_byte;
             gsize hi = browser->sel_anchor_byte < browser->caret_byte
                        ? browser->caret_byte : browser->sel_anchor_byte;
-            browser_input_replace(browser, (ns_node *)f, lo, hi, key);
+            browser_input_replace(browser, (ns_node *)f, lo, hi, key,
+                                  "insertText");
             browser->datalist_suppressed = FALSE;
             browser->dirty = TRUE;
+            field_edited = TRUE;
         }
+    } else if (kind == 4) {
+        if (key && *key && g_utf8_validate(key, -1, NULL)) {
+            browser_paste(browser, target, key);
+            field_edited = TRUE;
+        }
+    } else if (kind == 3) {
+        int char_code = browser_key_char_code(key);
+        if (!browser->keydown_prevented && char_code > 0 &&
+            (mods & (2 | 4 | 8)) == 0) {
+            gboolean press_prevented = FALSE;
+            ns_js_dispatch_key_event_full(browser->js, target, "keypress",
+                                          key ? key : "", code ? code : "",
+                                          char_code, char_code,
+                                          (mods & 1) != 0, FALSE, FALSE, FALSE,
+                                          &press_prevented);
+            if (press_prevented) {
+                browser->key_text_suppressed = TRUE;
+                if (out_prevented) *out_prevented = 1;
+            }
+            if (ns_js_consume_mutated(browser->js)) browser->dirty = TRUE;
+        }
+        browser->keydown_prevented = FALSE;
     } else {
         gboolean prevented = FALSE;
         ns_js_dispatch_key_event_full(browser->js, target,
@@ -3373,7 +5920,25 @@ ns_browser_key_full(ns_browser *browser, int kind, const char *key,
                                       &prevented);
         if (out_prevented && prevented)
             *out_prevented = 1;
+        browser->keydown_prevented = kind == 0 && prevented;
+        browser->key_text_suppressed = kind == 0 && prevented;
         if (ns_js_consume_mutated(browser->js)) browser->dirty = TRUE;
+        if (kind == 0 && prevented) browser_adopt_page_selection(browser);
+
+        if (kind == 0 && !prevented && key && strcmp(key, "Enter") == 0 &&
+            (mods & (2 | 4 | 8)) == 0) {
+            gboolean press_prevented = FALSE;
+            ns_js_dispatch_key_event_full(browser->js, target, "keypress",
+                                          "Enter", code ? code : "Enter",
+                                          13, 13, (mods & 1) != 0,
+                                          FALSE, FALSE, FALSE,
+                                          &press_prevented);
+            if (ns_js_consume_mutated(browser->js)) browser->dirty = TRUE;
+            if (press_prevented) {
+                prevented = TRUE;
+                if (out_prevented) *out_prevented = 1;
+            }
+        }
 
         if (kind == 0 && !prevented && (mods & 4) && !(mods & (2 | 8)) &&
             key && g_utf8_validate(key, -1, NULL) &&
@@ -3387,41 +5952,33 @@ ns_browser_key_full(ns_browser *browser, int kind, const char *key,
             }
         }
 
-        int char_code = browser_key_char_code(key);
-        if (kind == 3 && !prevented && char_code > 0 &&
-            (mods & (2 | 4 | 8)) == 0) {
-            gboolean press_prevented = FALSE;
-            ns_js_dispatch_key_event_full(browser->js, target, "keypress",
-                                          key ? key : "", code ? code : "",
-                                          keycode, char_code,
-                                          (mods & 1) != 0, FALSE, FALSE, FALSE,
-                                          &press_prevented);
-            if (out_prevented && press_prevented)
-                *out_prevented = 1;
-            if (ns_js_consume_mutated(browser->js)) browser->dirty = TRUE;
-        }
-
         if (!prevented && kind == 0 && key && strcmp(key, "Tab") == 0) {
             gboolean backward = (mods & 1) != 0;
             const ns_node *next =
                 ns_js_sequential_focus_target(browser->js, backward);
             if (next) {
-                ns_js_set_focus(browser->js, (ns_node *)next);
+                ns_js_set_focus_from_input(browser->js, (ns_node *)next);
                 const char *val = ns_node_editable_value(next);
                 browser->caret_byte = val ? strlen(val) : 0;
                 browser->sel_anchor_byte = browser->caret_byte;
                 browser->dirty = TRUE;
+                field_edited = TRUE;
             }
         } else if (!prevented && kind == 0) {
             const ns_node *f = ns_js_focused_node(browser->js);
-            if (f && ns_node_is_element_named(f, "input") &&
+            if (browser->date_picker_input && key &&
+                strcmp(key, "Escape") == 0) {
+                browser->date_picker_input = NULL;
+                browser->dirty = TRUE;
+                if (out_prevented) *out_prevented = 1;
+            } else if (f && ns_node_is_tag(f, NS_TAG_INPUT) &&
                 !browser->datalist_suppressed && key &&
                 strcmp(key, "Escape") == 0 &&
                 ns_element_get_attr(f, "list") != NULL) {
                 browser->datalist_suppressed = TRUE;
                 browser->dirty = TRUE;
                 if (out_prevented) *out_prevented = 1;
-            } else if (f && ns_node_is_element_named(f, "select") &&
+            } else if (f && ns_node_is_tag(f, NS_TAG_SELECT) &&
                 !ns_element_get_attr(f, "disabled") &&
                 browser_select_key(browser, (ns_node *)f, key, mods)) {
                 browser->dirty = TRUE;
@@ -3433,9 +5990,22 @@ ns_browser_key_full(ns_browser *browser, int kind, const char *key,
                        ns_js_keyboard_activate(browser->js, f, key, FALSE)) {
                 browser->dirty = TRUE;
                 if (out_prevented) *out_prevented = 1;
-            } else if (f && ns_node_editable_value(f) &&
+            } else if (browser_takes_typed_text(f) &&
+                       (mods & NS_KEY_MOD_TEXT_SEPARATE) &&
+                       !(mods & (2 | 4 | 8)) &&
+                       browser_key_char_code(key) > 0) {
+                if (out_prevented) *out_prevented = 1;
+            } else if (browser_input_takes_date_picker(f) &&
+                       !(mods & (2 | 4 | 8)) &&
+                       browser_date_entry_key(browser, (ns_node *)f, key)) {
+                browser->dirty = TRUE;
+                field_edited = TRUE;
+                if (out_prevented) *out_prevented = 1;
+            } else if (browser_takes_typed_text(f) &&
                 browser_edit_key(browser, (ns_node *)f, key, mods)) {
                 browser->dirty = TRUE;
+                field_edited = TRUE;
+                if (out_prevented) *out_prevented = 1;
             } else if (key && strcmp(key, "Escape") == 0 &&
                        ns_js_process_close_request(browser->js)) {
                 browser->dirty = TRUE;
@@ -3452,6 +6022,8 @@ ns_browser_key_full(ns_browser *browser, int kind, const char *key,
     if (ns_js_run_animation_frame(browser->js)) browser->dirty = TRUE;
     if (ns_js_consume_mutated(browser->js)) browser->dirty = TRUE;
     if (browser->dirty) {
+        if (field_edited)
+            browser_sync_field_selection(browser);
         browser_relayout(browser);
         browser->dirty = FALSE;
     }
@@ -3468,13 +6040,28 @@ ns_browser_key(ns_browser *browser, int kind, const char *key,
     return ns_browser_key_full(browser, kind, key, code, keycode, mods, NULL);
 }
 
+static gboolean
+browser_node_takes_text(const ns_node *n)
+{
+    static const char *const other_inputs[] = {
+        "button", "submit", "reset", "image", "checkbox", "radio", "file",
+        "hidden", "range", "color", NULL,
+    };
+    if (ns_node_is_editable(n)) return TRUE;
+    if (!ns_node_is_tag(n, NS_TAG_INPUT)) return FALSE;
+    const char *type = ns_element_get_attr(n, "type");
+    for (int i = 0; type && other_inputs[i]; i++)
+        if (g_ascii_strcasecmp(type, other_inputs[i]) == 0) return FALSE;
+    return TRUE;
+}
+
 int
 ns_browser_focused_editable(ns_browser *browser)
 {
     if (!browser || !browser->js)
         return 0;
     const ns_node *f = ns_js_focused_node(browser->js);
-    return f && ns_node_editable_value(f) ? 1 : 0;
+    return f && browser_node_takes_text(f) ? 1 : 0;
 }
 
 int
@@ -3494,8 +6081,10 @@ ns_browser_set_caret_blink_active(ns_browser *browser, int active)
         browser->caret_blink_byte = caret;
         browser->caret_blink_anchor = anchor;
     }
+    gint64 since = now - browser->caret_blink_epoch_us;
     gboolean visible = focused &&
-        ((now - browser->caret_blink_epoch_us) / NS_CARET_BLINK_US) % 2 == 0;
+        (since >= NS_CARET_BLINK_TIMEOUT_US ||
+         (since / NS_CARET_BLINK_US) % 2 == 0);
     gboolean changed = browser->caret_blink_active != (focused != NULL) ||
                        browser->caret_paint_visible != visible;
     browser->caret_blink_active = focused != NULL;
@@ -3507,18 +6096,9 @@ ns_browser_set_caret_blink_active(ns_browser *browser, int active)
 int
 ns_browser_caret_blinking(ns_browser *browser)
 {
-    return browser && browser->caret_blink_active ? 1 : 0;
-}
-
-static gsize
-browser_utf8_boundary(const char *s, gsize off)
-{
-    gsize len = s ? strlen(s) : 0;
-    if (off >= len)
-        return len;
-    while (off > 0 && (((unsigned char)s[off] & 0xc0) == 0x80))
-        off--;
-    return off;
+    return browser && browser->caret_blink_active &&
+           g_get_monotonic_time() - browser->caret_blink_epoch_us <
+               NS_CARET_BLINK_TIMEOUT_US ? 1 : 0;
 }
 
 char *
@@ -3623,6 +6203,14 @@ ns_browser_take_pending_nav(ns_browser *browser)
 }
 
 int
+ns_browser_take_soft_nav_pushed(ns_browser *browser)
+{
+    if (!browser || !browser->soft_nav_pushed) return 0;
+    browser->soft_nav_pushed = FALSE;
+    return 1;
+}
+
+int
 ns_browser_take_pending_scroll(ns_browser *browser, int *out_scroll_x,
                                int *out_scroll_y)
 {
@@ -3632,12 +6220,6 @@ ns_browser_take_pending_scroll(ns_browser *browser, int *out_scroll_x,
     browser->pending_scroll_x = -1;
     browser->pending_scroll = FALSE;
     return 1;
-}
-
-int
-ns_browser_take_pending_scroll_y(ns_browser *browser, int *out_scroll_y)
-{
-    return ns_browser_take_pending_scroll(browser, NULL, out_scroll_y);
 }
 
 char *
@@ -3694,6 +6276,86 @@ ns_browser_take_pending_camera(ns_browser *browser)
     return ns_camera_take_pending_origin();
 }
 
+char *
+ns_browser_take_pending_capabilities(ns_browser *browser)
+{
+    (void)browser;
+    return ns_js_take_pending_capabilities();
+}
+
+static void
+browser_eval_quiet(ns_browser *browser, const char *src, const char *name)
+{
+    if (!browser || !browser->js) return;
+    char *r = ns_js_eval_source(browser->js, src, name);
+    free(r);
+}
+
+static gboolean
+browser_page_has_origin(ns_browser *browser, const char *origin)
+{
+    if (!browser || !browser->js) return FALSE;
+    char *page = ns_url_origin_from(ns_js_current_url(browser->js));
+    gboolean same = page && g_strcmp0(page, origin) == 0;
+    g_free(page);
+    return same;
+}
+
+void
+ns_browser_clear_permissions(void)
+{
+    ns_webgl_clear_decisions();
+    ns_camera_clear_decisions();
+    ns_js_clear_capability_states();
+}
+
+int
+ns_browser_resolve_capability(ns_browser *browser, const char *kind,
+                              const char *origin, int allow)
+{
+    ns_capability cap;
+    if (!origin || !*origin || !ns_capability_from_name(kind, &cap))
+        return -1;
+    switch (cap) {
+    case NS_CAP_CAMERA: ns_browser_resolve_camera(browser, origin, allow); break;
+    case NS_CAP_WEBGL:  ns_browser_resolve_webgl(browser, origin, allow); break;
+    default: return -1;
+    }
+    return 0;
+}
+
+int
+ns_browser_set_permission(ns_browser *browser, const char *kind,
+                          const char *state, const char *origin)
+{
+    ns_capability cap;
+    if (!state || !origin || !*origin || !ns_capability_from_name(kind, &cap))
+        return -1;
+    int st = (int)ns_cap_state_from_name(state);
+    if (cap == NS_CAP_WEBGL) {
+        ns_webgl_set_state(origin, st);
+        return 0;
+    }
+    if (cap != NS_CAP_CAMERA) {
+        ns_js_set_capability_state((int)cap, origin, st);
+        if (browser && browser->js && st != (int)NS_CAP_ASK)
+            ns_js_capability_resume(browser->js, (int)cap, st == (int)NS_CAP_ALLOW);
+        return 0;
+    }
+    gboolean answered = ns_camera_set_state(origin, st);
+    if (answered)
+        browser_eval_quiet(browser,
+                           st == 1 ? "__nd_camera_resolve_pending(true)"
+                                   : "__nd_camera_resolve_pending(false)",
+                           "camera-resolve");
+    if (st != 1 && browser_page_has_origin(browser, origin))
+        browser_eval_quiet(browser,
+                           "typeof __nd_camera_revoke === 'function' && "
+                           "__nd_camera_revoke()",
+                           "camera-revoke");
+    return 0;
+}
+
 void
 ns_browser_resolve_camera(ns_browser *browser, const char *origin, int allow)
 {
@@ -3713,7 +6375,7 @@ collect_links(const ns_node *node, const char *base, GString *out,
 {
     if (!node || depth > 1024) return;
     for (const ns_node *c = node->first_child; c; c = c->next_sibling) {
-        if (ns_node_is_element_named(c, "a")) {
+        if (ns_node_is_tag(c, NS_TAG_A)) {
             const char *href = ns_element_get_attr(c, "href");
             if (href && *href && href[0] != '#' &&
                 !g_str_has_prefix(href, "javascript:")) {
@@ -3768,7 +6430,7 @@ find_icon_href(const ns_node *node, int depth)
 {
     if (!node || depth > 1024) return NULL;
     for (const ns_node *c = node->first_child; c; c = c->next_sibling) {
-        if (ns_node_is_element_named(c, "link")) {
+        if (ns_node_is_tag(c, NS_TAG_LINK)) {
             const char *href = ns_element_get_attr(c, "href");
             if (href && *href && rel_token_is_icon(ns_element_get_attr(c, "rel")))
                 return href;
@@ -3786,7 +6448,9 @@ ns_browser_favicon_url(ns_browser *browser)
     if (!browser || !browser->doc)
         return NULL;
     const char *href = find_icon_href(browser->doc, 0);
-    char *abs = (href && *href) ? ns_url_resolve(browser->base_url, href) : NULL;
+    g_autofree char *base = browser_document_base(browser);
+    char *abs = (href && *href)
+        ? ns_url_resolve(base ? base : browser->base_url, href) : NULL;
     if (abs && *abs) {
         char *out = strdup(abs);
         g_free(abs);
@@ -3802,6 +6466,22 @@ ns_browser_favicon_url(ns_browser *browser)
     char *dup = strdup(out);
     g_free(out);
     return dup;
+}
+
+ns_response *
+ns_browser_fetch_favicon(ns_browser *browser)
+{
+    char *url = ns_browser_favicon_url(browser);
+    if (!url || !*url ||
+        !(ns_url_is_http_or_https(url) || g_str_has_prefix(url, "data:"))) {
+        free(url);
+        return NULL;
+    }
+    ns_response *resp = ns_net_request_blocking(
+        url, browser->base_url, "GET", NULL, 0, NULL,
+        ns_net_accept_headers_for(NS_FETCH_DEST_IMAGE), NULL, NULL);
+    free(url);
+    return resp;
 }
 
 int
@@ -3825,8 +6505,10 @@ ns_browser_bfcache_restore(ns_browser *browser, int viewport_width,
     if (!browser) return;
     if (viewport_width > 0 && viewport_height > 0.0)
         ns_browser_set_viewport(browser, viewport_width, viewport_height);
-    if (browser->js)
+    if (browser->js) {
+        ns_js_activate(browser->js);
         ns_js_fire_page_transition(browser->js, "pageshow", TRUE);
+    }
 }
 
 int
@@ -3841,6 +6523,9 @@ void
 ns_browser_close(ns_browser *browser)
 {
     if (!browser) return;
+    ns_net_csp_unregister(browser->doc);
+    ns_net_referrer_policy_unregister(browser->doc);
+    ns_net_coep_unregister(browser->doc);
     if (browser->media_events_source)
         g_source_remove(browser->media_events_source);
     if (browser->img_sessions) {
@@ -3855,10 +6540,13 @@ ns_browser_close(ns_browser *browser)
     if (browser->js) {
         ns_js_set_layout_root(browser->js, NULL);
         ns_js_set_style_table(browser->js, NULL);
+        ns_js_set_anim(browser->js, NULL);
     }
     if (browser->anim) ns_anim_free(browser->anim);
+    ns_smil_free(browser->smil);
     if (browser->layout) { ns_paint_3d_invalidate(); ns_box_free(browser->layout); }
     if (browser->styles) g_hash_table_destroy(browser->styles);
+    g_clear_pointer(&browser->retired_styles, g_hash_table_destroy);
     if (browser->css_cache) g_hash_table_destroy(browser->css_cache);
     if (browser->js) ns_js_free(browser->js);
     if (browser->doc) ns_node_free(browser->doc);
@@ -3876,6 +6564,7 @@ ns_browser_close(ns_browser *browser)
     g_free(browser->pending_post_body);
     g_free(browser->pending_post_ct);
     g_free(browser->search_query);
+    g_free(browser->range_drag_start);
     g_free(browser->remote_ip);
     if (browser->console_buf) g_string_free(browser->console_buf, TRUE);
     g_free(browser);

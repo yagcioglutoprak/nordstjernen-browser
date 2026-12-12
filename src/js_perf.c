@@ -1,6 +1,6 @@
 /* Nordstjernen — Performance API: performance.*, PerformanceObserver (QuickJS).
  * Copyright 2026 Andreas Røsdal
- * SPDX-License-Identifier: LicenseRef-NSL-1.0
+ * SPDX-License-Identifier: LicenseRef-NSL-1.0 OR GPL-3.0-or-later
  */
 
 #include "js_internal.h"
@@ -20,8 +20,6 @@ typedef struct ns_perf_entry {
     double duration;
     gint64 transfer_size;
     gint64 encoded_size;
-    /* Resource timing taken from the network layer; when has_timing is
-     * FALSE the phases collapse onto start_time and the end. */
     gboolean has_timing;
     char  *next_hop_protocol;
     int    response_status;
@@ -29,8 +27,7 @@ typedef struct ns_perf_entry {
     double connect_start, connect_end, secure_connection_start;
     double request_start, response_start, response_end;
     gboolean render_blocking;
-    /* The realm of the document whose performance timeline holds the
-     * entry; frames have timelines of their own. */
+    gboolean preload_unclaimed;
     gconstpointer realm;
 } ns_perf_entry;
 
@@ -75,8 +72,6 @@ ns_perf_entry_clone(const ns_perf_entry *e)
     return copy;
 }
 
-/* The timeline an entry or a reader belongs to; NULL and the main realm
- * both stand for the page's own. */
 static gconstpointer
 ns_perf_realm_key(const ns_js *js, gconstpointer timeline)
 {
@@ -85,11 +80,42 @@ ns_perf_realm_key(const ns_js *js, gconstpointer timeline)
 }
 
 static JSClassID ns_performance_class_id;
-static JSClassDef ns_performance_class = { .class_name = "Performance" };
 
-/* A window's performance object.  It remembers its realm, because frames
- * share the Performance interface (and so its methods) with the page while
- * each document keeps a timeline of its own. */
+typedef struct ns_performance_data {
+    gconstpointer realm;
+    JSValue timing;
+    JSValue navigation;
+    JSValue event_counts;
+} ns_performance_data;
+
+static void
+ns_performance_finalizer(JSRuntime *rt, JSValue val)
+{
+    ns_performance_data *d = JS_GetOpaque(val, ns_performance_class_id);
+    if (!d) return;
+    JS_FreeValueRT(rt, d->timing);
+    JS_FreeValueRT(rt, d->navigation);
+    JS_FreeValueRT(rt, d->event_counts);
+    g_free(d);
+}
+
+static void
+ns_performance_gc_mark(JSRuntime *rt, JSValueConst val,
+                       JS_MarkFunc *mark_func)
+{
+    ns_performance_data *d = JS_GetOpaque(val, ns_performance_class_id);
+    if (!d) return;
+    JS_MarkValue(rt, d->timing, mark_func);
+    JS_MarkValue(rt, d->navigation, mark_func);
+    JS_MarkValue(rt, d->event_counts, mark_func);
+}
+
+static JSClassDef ns_performance_class = {
+    .class_name = "Performance",
+    .finalizer = ns_performance_finalizer,
+    .gc_mark = ns_performance_gc_mark,
+};
+
 JSValue
 ns_perf_new_performance_object(JSContext *ctx)
 {
@@ -98,18 +124,78 @@ ns_perf_new_performance_object(JSContext *ctx)
     if (!JS_IsRegisteredClass(rt, ns_performance_class_id))
         JS_NewClass(rt, ns_performance_class_id, &ns_performance_class);
     JSValue o = JS_NewObjectClass(ctx, ns_performance_class_id);
-    ns_js *js = js_from_ctx(ctx);
-    if (!JS_IsException(o) && ns_perf_realm_key(js, ctx))
-        JS_SetOpaque(o, ctx);
+    if (JS_IsException(o)) return o;
+    ns_performance_data *d = g_new0(ns_performance_data, 1);
+    d->realm = ns_perf_realm_key(js_from_ctx(ctx), ctx);
+    d->timing = JS_UNDEFINED;
+    d->navigation = JS_UNDEFINED;
+    d->event_counts = JS_UNDEFINED;
+    JS_SetOpaque(o, d);
     return o;
 }
 
-/* The timeline a performance method called on this_val reads. */
+void
+ns_perf_set_performance_objects(JSContext *ctx, JSValueConst perf,
+                                JSValue timing, JSValue navigation,
+                                JSValue event_counts)
+{
+    ns_performance_data *d = ns_performance_class_id
+        ? JS_GetOpaque(perf, ns_performance_class_id) : NULL;
+    if (!d) {
+        JS_FreeValue(ctx, timing);
+        JS_FreeValue(ctx, navigation);
+        JS_FreeValue(ctx, event_counts);
+        return;
+    }
+    JS_FreeValue(ctx, d->timing);
+    JS_FreeValue(ctx, d->navigation);
+    JS_FreeValue(ctx, d->event_counts);
+    d->timing = timing;
+    d->navigation = navigation;
+    d->event_counts = event_counts;
+}
+
+static ns_performance_data *
+ns_perf_data_of(JSValueConst this_val)
+{
+    return ns_performance_class_id
+        ? JS_GetOpaque(this_val, ns_performance_class_id) : NULL;
+}
+
+gboolean
+ns_perf_is_performance_object(JSValueConst v)
+{
+    return ns_perf_data_of(v) != NULL;
+}
+
 static gconstpointer
 ns_perf_this_realm(const ns_js *js, JSValueConst this_val)
 {
-    return ns_perf_realm_key(js, ns_performance_class_id
-        ? JS_GetOpaque(this_val, ns_performance_class_id) : NULL);
+    ns_performance_data *d = ns_perf_data_of(this_val);
+    return ns_perf_realm_key(js, d ? d->realm : NULL);
+}
+
+JSValue
+ns_window_performance_time_origin_get(JSContext *ctx, JSValueConst this_val,
+                                      int argc, JSValueConst *argv)
+{
+    (void)argc; (void)argv;
+    ns_performance_data *d = ns_perf_data_of(this_val);
+    if (!d) return JS_ThrowTypeError(ctx, "Illegal invocation");
+    return JS_NewFloat64(ctx, ns_js_time_origin_real_ms(js_from_ctx(ctx),
+                                                        d->realm));
+}
+
+JSValue
+ns_window_performance_object_get(JSContext *ctx, JSValueConst this_val,
+                                 int argc, JSValueConst *argv, int magic)
+{
+    (void)argc; (void)argv;
+    ns_performance_data *d = ns_perf_data_of(this_val);
+    if (!d) return JS_ThrowTypeError(ctx, "Illegal invocation");
+    JSValueConst v = magic == 0 ? d->timing
+                   : magic == 1 ? d->navigation : d->event_counts;
+    return JS_DupValue(ctx, v);
 }
 
 #define NS_TIMER_RESOLUTION_US 100
@@ -130,23 +216,121 @@ ns_perf_now_ms(const ns_js *js)
     return ns_perf_relative_ms(g_get_monotonic_time(), origin);
 }
 
+gint64
+ns_js_time_origin_us(const ns_js *js, gconstpointer realm)
+{
+    if (!js) return 0;
+    const ns_realm_origin *o = js->realm_origins && realm
+        ? g_hash_table_lookup(js->realm_origins, realm) : NULL;
+    return o ? o->origin_us : js->time_origin_us;
+}
+
+double
+ns_js_time_origin_real_ms(const ns_js *js, gconstpointer realm)
+{
+    if (!js) return 0.0;
+    const ns_realm_origin *o = js->realm_origins && realm
+        ? g_hash_table_lookup(js->realm_origins, realm) : NULL;
+    return o ? o->origin_real_ms : js->time_origin_real_ms;
+}
+
+double
+ns_perf_realm_now_ms(JSContext *ctx)
+{
+    ns_js *js = js_from_ctx(ctx);
+    return ns_perf_relative_ms(g_get_monotonic_time(),
+                               ns_js_time_origin_us(js, ctx));
+}
+
+void
+ns_js_start_frame_clock(ns_js *js, gconstpointer frame)
+{
+    if (!js || !frame) return;
+    if (!js->realm_origins)
+        js->realm_origins = g_hash_table_new_full(g_direct_hash,
+                                                  g_direct_equal, NULL,
+                                                  g_free);
+    ns_realm_origin *o = g_new0(ns_realm_origin, 1);
+    o->origin_us = (g_get_monotonic_time() / NS_TIMER_RESOLUTION_US) *
+                   NS_TIMER_RESOLUTION_US;
+    o->origin_real_ms = floor((double)g_get_real_time() / 100.0) / 10.0;
+    g_hash_table_replace(js->realm_origins, (gpointer)frame, o);
+}
+
+void
+ns_js_adopt_frame_clock(ns_js *js, gconstpointer frame, JSContext *ctx)
+{
+    if (!js || !ctx) return;
+    ns_realm_origin *o = NULL;
+    if (frame && js->realm_origins &&
+        g_hash_table_steal_extended(js->realm_origins, frame, NULL,
+                                    (gpointer *)&o)) {
+        g_hash_table_replace(js->realm_origins, ctx, o);
+        return;
+    }
+    ns_js_start_frame_clock(js, ctx);
+}
+
+void
+ns_js_clear_frame_clocks(ns_js *js, gboolean destroy)
+{
+    if (!js || !js->realm_origins) return;
+    if (destroy) {
+        g_hash_table_destroy(js->realm_origins);
+        js->realm_origins = NULL;
+    } else {
+        g_hash_table_remove_all(js->realm_origins);
+    }
+}
+
 JSValue
 ns_window_performance_now(JSContext *ctx, JSValueConst this_val,
                           int argc, JSValueConst *argv)
 {
-    (void)this_val; (void)argc; (void)argv;
-    return JS_NewFloat64(ctx, ns_perf_now_ms(js_from_ctx(ctx)));
+    (void)argc; (void)argv;
+    ns_performance_data *d = ns_perf_data_of(this_val);
+    if (!d) return JS_ThrowTypeError(ctx, "Illegal invocation");
+    return JS_NewFloat64(ctx, ns_perf_relative_ms(g_get_monotonic_time(),
+        ns_js_time_origin_us(js_from_ctx(ctx), d->realm)));
 }
 
 static JSValue
-ns_perf_entry_to_js(JSContext *ctx, const ns_perf_entry *e)
+ns_perf_entry_to_js(JSContext *ctx, const ns_perf_entry *entry)
 {
+    ns_perf_entry *e = ns_perf_entry_clone(entry);
     JSValue o = JS_NewObject(ctx);
     JS_SetPropertyStr(ctx, o, "name", JS_NewString(ctx, e->name ? e->name : ""));
     JS_SetPropertyStr(ctx, o, "entryType",
                       JS_NewString(ctx, e->type ? e->type : ""));
     JS_SetPropertyStr(ctx, o, "startTime", JS_NewFloat64(ctx, e->start_time));
     JS_SetPropertyStr(ctx, o, "duration",  JS_NewFloat64(ctx, e->duration));
+    if (e->type && strcmp(e->type, "longtask") == 0) {
+        JSValue attribution = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, attribution, "name", JS_NewString(ctx, "unknown"));
+        JS_SetPropertyStr(ctx, attribution, "entryType",
+                          JS_NewString(ctx, "taskattribution"));
+        JS_SetPropertyStr(ctx, attribution, "startTime", JS_NewFloat64(ctx, 0));
+        JS_SetPropertyStr(ctx, attribution, "duration", JS_NewFloat64(ctx, 0));
+        JS_SetPropertyStr(ctx, attribution, "containerType",
+                          JS_NewString(ctx, "window"));
+        JS_SetPropertyStr(ctx, attribution, "containerSrc", JS_NewString(ctx, ""));
+        JS_SetPropertyStr(ctx, attribution, "containerId", JS_NewString(ctx, ""));
+        JS_SetPropertyStr(ctx, attribution, "containerName", JS_NewString(ctx, ""));
+        JSValue list = JS_NewArray(ctx);
+        JS_SetPropertyUint32(ctx, list, 0, attribution);
+        JS_SetPropertyStr(ctx, o, "attribution", list);
+    }
+    if (e->type && strcmp(e->type, "long-animation-frame") == 0) {
+        double end = e->start_time + e->duration;
+        JS_SetPropertyStr(ctx, o, "renderStart", JS_NewFloat64(ctx, end));
+        JS_SetPropertyStr(ctx, o, "styleAndLayoutStart", JS_NewFloat64(ctx, end));
+        JS_SetPropertyStr(ctx, o, "blockingDuration",
+                          JS_NewFloat64(ctx, MAX(0.0, e->duration - 50.0)));
+        JS_SetPropertyStr(ctx, o, "firstUIEventTimestamp", JS_NewFloat64(ctx, 0));
+        JS_SetPropertyStr(ctx, o, "styleDuration", JS_NewFloat64(ctx, 0));
+        JS_SetPropertyStr(ctx, o, "forcedStyleDuration", JS_NewFloat64(ctx, 0));
+        JS_SetPropertyStr(ctx, o, "scripts", JS_NewArray(ctx));
+    }
     if (e->type && strcmp(e->type, "resource") == 0) {
         double end = e->start_time + e->duration;
         gboolean t = e->has_timing;
@@ -199,6 +383,7 @@ ns_perf_entry_to_js(JSContext *ctx, const ns_perf_entry *e)
         JS_FreeValue(ctx, ctor);
         JS_FreeValue(ctx, g);
     }
+    ns_perf_entry_free(e);
     ns_bind_fn(ctx, o, "toJSON", ns_own_data_props_toJSON, 0);
     return o;
 }
@@ -265,9 +450,6 @@ ns_perf_build_paint_entry(JSContext *ctx, const char *name, double start)
 
 static void ns_perf_observer_queue(ns_js *js, const ns_perf_entry *entry);
 
-/* The timing allow check: a document sees a resource's timing details,
- * sizes and protocol when the resource is same-origin with it or answers
- * with a Timing-Allow-Origin header naming the document's origin or "*". */
 static gboolean
 ns_perf_timing_allowed(const char *document_url, const char *url,
                        const char *tao)
@@ -287,9 +469,6 @@ ns_perf_timing_allowed(const char *document_url, const char *url,
     return allowed;
 }
 
-/* The responseStatus a document sees: the status for a same-origin
- * response, a CORS response the document's origin may read, or a frame's
- * navigation, and 0 for a no-CORS cross-origin response. */
 static int
 ns_perf_visible_status(const ns_perf_resource_info *info,
                        const struct ns_response *resp, const char *url,
@@ -310,10 +489,6 @@ ns_perf_visible_status(const ns_perf_resource_info *info,
     return cors_ok ? (int)status : 0;
 }
 
-/* The phase attributes of an entry whose timing details the document may
- * see.  curl reports each phase as time since the request started; a
- * reused connection has no lookup or connect phase, and then all of them,
- * secureConnectionStart included, sit at fetchStart. */
 static void
 ns_perf_set_phases(ns_perf_entry *e, const struct ns_response *resp,
                    const char *url, gint64 origin, double end)
@@ -341,9 +516,6 @@ ns_perf_set_phases(ns_perf_entry *e, const struct ns_response *resp,
 #undef NS_PHASE
 }
 
-/* The protocol and sizes of an entry whose details the document may see.
- * The Resource Timing standard counts 300 bytes of header for a response
- * that came over the network and none for a cached one. */
 static void
 ns_perf_set_sizes(ns_perf_entry *e, const ns_perf_resource_info *info,
                   const struct ns_response *resp)
@@ -376,10 +548,24 @@ ns_perf_resource_timing_allowed(const ns_perf_resource_info *info,
     return allowed;
 }
 
-/* A resource entry from monotonic start and end times and, when the
- * resource came over the network, the response's own phase timings.  A
- * cross-origin resource that fails the timing allow check keeps only its
- * start and end, as other browsers do. */
+static gboolean
+ns_perf_resource_skipped(ns_js *js, const ns_perf_resource_info *info,
+                         const char *url)
+{
+    if (ns_perf_url_untimed(url)) return TRUE;
+    if (!info || info->preload) return FALSE;
+    gconstpointer key = ns_perf_realm_key(js, info->timeline);
+    for (guint i = 0; i < js->perf_entries->len; i++) {
+        ns_perf_entry *e = g_ptr_array_index(js->perf_entries, i);
+        if (e && e->preload_unclaimed && e->realm == key &&
+            g_strcmp0(e->name, url) == 0) {
+            e->preload_unclaimed = FALSE;
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 void
 ns_perf_add_resource_timed(ns_js *js, const ns_perf_resource_info *info,
                            const char *url, const char *initiator,
@@ -388,16 +574,19 @@ ns_perf_add_resource_timed(ns_js *js, const ns_perf_resource_info *info,
 {
     static const ns_perf_resource_info no_info = { 0 };
     if (!info) info = &no_info;
-    if (!js || !js->perf_entries || !url || ns_perf_url_untimed(url)) return;
+    if (!js || !js->perf_entries || !url ||
+        ns_perf_resource_skipped(js, info, url))
+        return;
     if (js->perf_entries->len >= NS_PERF_ENTRY_CAP)
         g_ptr_array_remove_index(js->perf_entries, 0);
-    gint64 origin = js->time_origin_us;
     ns_perf_entry *e = g_new0(ns_perf_entry, 1);
     e->realm = ns_perf_realm_key(js, info->timeline);
+    gint64 origin = ns_js_time_origin_us(js, e->realm);
     e->name = g_strdup(url);
     e->type = g_strdup("resource");
     e->initiator_type = g_strdup(initiator ? initiator : "other");
     e->render_blocking = info->render_blocking;
+    e->preload_unclaimed = info->preload;
     e->start_time = ns_perf_relative_ms(start_us, origin);
     double end = ns_perf_relative_ms(MAX(end_us, start_us), origin);
     e->duration = end - e->start_time;
@@ -415,7 +604,6 @@ ns_perf_add_resource_timed(ns_js *js, const ns_perf_resource_info *info,
     ns_perf_observer_queue(js, e);
 }
 
-/* Whether a timeline already has a resource entry for url. */
 gboolean
 ns_perf_has_resource(ns_js *js, gconstpointer timeline, const char *url,
                      const char *initiator)
@@ -432,8 +620,6 @@ ns_perf_has_resource(ns_js *js, gconstpointer timeline, const char *url,
     return FALSE;
 }
 
-/* Moves the entries recorded for a frame before it had a realm, under the
- * frame element's key, to that realm's timeline. */
 void
 ns_perf_move_timeline(ns_js *js, gconstpointer from, gconstpointer to)
 {
@@ -442,6 +628,28 @@ ns_perf_move_timeline(ns_js *js, gconstpointer from, gconstpointer to)
     for (guint i = 0; i < js->perf_entries->len; i++) {
         ns_perf_entry *e = g_ptr_array_index(js->perf_entries, i);
         if (e && e->realm == from) e->realm = key;
+    }
+}
+
+gboolean
+ns_perf_realm_observed(const ns_js *js, gconstpointer realm)
+{
+    for (guint i = 0; js && js->perf_observers && i < js->perf_observers->len; i++) {
+        const ns_perf_observer *o = g_ptr_array_index(js->perf_observers, i);
+        if (o && o->realm == realm) return TRUE;
+    }
+    return FALSE;
+}
+
+void
+ns_perf_forget_realm(ns_js *js, gconstpointer realm)
+{
+    if (!js || !realm) return;
+    if (js->realm_origins) g_hash_table_remove(js->realm_origins, realm);
+    for (guint i = js->perf_entries ? js->perf_entries->len : 0; i > 0; i--) {
+        const ns_perf_entry *e = g_ptr_array_index(js->perf_entries, i - 1);
+        if (e && e->realm == realm)
+            g_ptr_array_remove_index(js->perf_entries, i - 1);
     }
 }
 
@@ -600,10 +808,10 @@ ns_perf_install_entry_list(JSContext *ctx, JSValueConst global)
 }
 
 static void
-ns_perf_observer_free(ns_js *js, ns_perf_observer *o)
+ns_perf_observer_free(JSRuntime *rt, ns_perf_observer *o)
 {
     if (!o) return;
-    if (js && js->ctx) JS_FreeValue(js->ctx, o->cb);
+    JS_FreeValueRT(rt, o->cb);
     if (o->entry_types) g_ptr_array_free(o->entry_types, TRUE);
     if (o->records) g_ptr_array_free(o->records, TRUE);
     g_free(o);
@@ -617,13 +825,43 @@ ns_perf_observer_finalizer(JSRuntime *rt, JSValue val)
     ns_js *js = JS_GetRuntimeOpaque(rt);
     if (js && js->perf_observers)
         g_ptr_array_remove_fast(js->perf_observers, o);
-    ns_perf_observer_free(js, o);
+    ns_perf_observer_free(rt, o);
+}
+
+static void
+ns_perf_observer_gc_mark(JSRuntime *rt, JSValueConst val,
+                         JS_MarkFunc *mark_func)
+{
+    ns_perf_observer *o = JS_GetOpaque(val, ns_perf_observer_class_id);
+    if (o) JS_MarkValue(rt, o->cb, mark_func);
 }
 
 static JSClassDef ns_perf_observer_class = {
     "PerformanceObserver",
     .finalizer = ns_perf_observer_finalizer,
+    .gc_mark   = ns_perf_observer_gc_mark,
 };
+
+void
+ns_perf_observers_release_all(ns_js *js)
+{
+    if (!js || !js->ctx || !js->perf_observers) return;
+    GArray *held = g_array_new(FALSE, FALSE, sizeof(JSValue));
+    for (guint i = 0; i < js->perf_observers->len; i++) {
+        ns_perf_observer *o = g_ptr_array_index(js->perf_observers, i);
+        if (!o) continue;
+        JSValue w = JS_DupValue(js->ctx, o->wrapper);
+        g_array_append_val(held, w);
+    }
+    for (guint i = 0; i < held->len; i++) {
+        ns_perf_observer *o = JS_GetOpaque(g_array_index(held, JSValue, i),
+                                           ns_perf_observer_class_id);
+        if (o) ns_perf_observer_release(js->ctx, o);
+    }
+    for (guint i = 0; i < held->len; i++)
+        JS_FreeValue(js->ctx, g_array_index(held, JSValue, i));
+    g_array_free(held, TRUE);
+}
 
 static ns_perf_observer *
 ns_unwrap_perf_observer(JSValueConst v)
@@ -653,8 +891,6 @@ ns_perf_observer_add_type(ns_perf_observer *o, const char *type)
 static void
 ns_perf_schedule_drain(ns_js *js);
 
-/* Whether an observer is connected, watches entry's timeline and wants
- * its type. */
 static gboolean
 ns_perf_observer_takes(ns_js *js, const ns_perf_observer *o,
                        const ns_perf_entry *entry)
@@ -699,10 +935,11 @@ ns_perf_drain_job(JSContext *ctx, int argc, JSValueConst *argv)
         if (!JS_IsFunction(ctx, o->cb)) continue;
         GPtrArray *records = o->records;
         o->records = g_ptr_array_new_with_free_func(ns_perf_entry_free);
+        JSValue wrapper = JS_DupValue(ctx, o->wrapper);
         JSValue arr = ns_perf_records_to_array(ctx, records);
         JSValue list = ns_perf_entry_list_from_array(ctx, arr);
-        JSValueConst call_args[2] = { list, JS_DupValue(ctx, o->wrapper) };
-        JSValue ret = JS_Call(ctx, o->cb, o->wrapper, 2, call_args);
+        JSValueConst call_args[2] = { list, wrapper };
+        JSValue ret = JS_Call(ctx, o->cb, wrapper, 2, call_args);
         if (JS_IsException(ret)) {
             JSValue ex = JS_GetException(ctx);
             if (js->log_cb) {
@@ -717,7 +954,7 @@ ns_perf_drain_job(JSContext *ctx, int argc, JSValueConst *argv)
             JS_FreeValue(ctx, ex);
         }
         JS_FreeValue(ctx, ret);
-        JS_FreeValue(ctx, (JSValue)call_args[1]);
+        JS_FreeValue(ctx, wrapper);
         JS_FreeValue(ctx, list);
         JS_FreeValue(ctx, arr);
         g_ptr_array_free(records, TRUE);
@@ -799,13 +1036,9 @@ ns_perf_observer_observe(JSContext *ctx, JSValueConst this_val,
     return JS_UNDEFINED;
 }
 
-JSValue
-ns_perf_observer_disconnect(JSContext *ctx, JSValueConst this_val,
-                            int argc, JSValueConst *argv)
+void
+ns_perf_observer_release(JSContext *ctx, ns_perf_observer *o)
 {
-    (void)argc; (void)argv;
-    ns_perf_observer *o = ns_unwrap_perf_observer(this_val);
-    if (!o) return JS_UNDEFINED;
     o->disconnected = TRUE;
     if (o->records) g_ptr_array_set_size(o->records, 0);
     if (o->entry_types) g_ptr_array_set_size(o->entry_types, 0);
@@ -813,6 +1046,15 @@ ns_perf_observer_disconnect(JSContext *ctx, JSValueConst this_val,
         o->pinned = FALSE;
         JS_FreeValue(ctx, o->wrapper);
     }
+}
+
+JSValue
+ns_perf_observer_disconnect(JSContext *ctx, JSValueConst this_val,
+                            int argc, JSValueConst *argv)
+{
+    (void)argc; (void)argv;
+    ns_perf_observer *o = ns_unwrap_perf_observer(this_val);
+    if (o) ns_perf_observer_release(ctx, o);
     return JS_UNDEFINED;
 }
 
@@ -836,6 +1078,10 @@ JSValue
 ns_perf_observer_ctor(JSContext *ctx, JSValueConst this_val,
                       int argc, JSValueConst *argv)
 {
+    if (!JS_IsObject(this_val))
+        return JS_ThrowTypeError(ctx, "Failed to construct 'PerformanceObserver': "
+            "Please use the 'new' operator, this DOM object constructor "
+            "cannot be called as a function.");
     ns_js *js = js_from_ctx(ctx);
     ns_new_class_id(&ns_perf_observer_class_id);
     JS_NewClass(JS_GetRuntime(ctx), ns_perf_observer_class_id, &ns_perf_observer_class);
@@ -858,8 +1104,6 @@ ns_perf_observer_ctor(JSContext *ctx, JSValueConst this_val,
     }
     JS_FreeValue(ctx, proto);
     ns_perf_observer *o = g_new0(ns_perf_observer, 1);
-    /* The observer watches the timeline of the document its callback comes
-     * from: frames share this constructor with the page. */
     JSContext *cb_realm = argc >= 1 && JS_IsFunction(ctx, argv[0])
         ? JS_GetFunctionRealm(ctx, argv[0]) : NULL;
     if (!cb_realm && JS_HasException(ctx))
@@ -888,8 +1132,10 @@ ns_perf_observer_ctor(JSContext *ctx, JSValueConst this_val,
 JSValue
 ns_perf_supported_entry_types(JSContext *ctx)
 {
-    /* In alphabetical order, as the Performance Timeline standard asks. */
-    static const char *types[] = { "mark", "measure", "navigation", "paint", "resource" };
+    static const char *types[] = {
+        "long-animation-frame", "longtask", "mark", "measure", "navigation",
+        "paint", "resource",
+    };
     JSValue arr = JS_NewArray(ctx);
     for (guint i = 0; i < G_N_ELEMENTS(types); i++)
         JS_SetPropertyUint32(ctx, arr, i, JS_NewString(ctx, types[i]));
@@ -913,14 +1159,31 @@ ns_perf_push(ns_js *js, gconstpointer realm, const char *type,
     ns_perf_observer_queue(js, e);
 }
 
+#define NS_PERF_LONG_TASK_US (50 * 1000)
+
+void
+ns_perf_note_task(ns_js *js, gint64 start_us, gint64 end_us)
+{
+    if (!js || js->worker_host || !js->perf_entries || start_us <= 0 ||
+        end_us - start_us < NS_PERF_LONG_TASK_US)
+        return;
+    double start = ns_perf_relative_ms(start_us, ns_js_time_origin_us(js, NULL));
+    double duration = (double)(end_us - start_us) / 1000.0;
+    ns_perf_push(js, NULL, "longtask", "self", start, duration);
+    ns_perf_push(js, NULL, "long-animation-frame", "long-animation-frame",
+                 start, duration);
+}
+
 JSValue
 ns_window_performance_mark(JSContext *ctx, JSValueConst this_val,
                            int argc, JSValueConst *argv)
 {
     ns_js *js = js_from_ctx(ctx);
     const char *name = argc > 0 ? JS_ToCString(ctx, argv[0]) : NULL;
-    double t = ns_perf_now_ms(js);
-    ns_perf_push(js, ns_perf_this_realm(js, this_val), "mark", name, t, 0.0);
+    gconstpointer realm = ns_perf_this_realm(js, this_val);
+    double t = ns_perf_relative_ms(g_get_monotonic_time(),
+                                   ns_js_time_origin_us(js, realm));
+    ns_perf_push(js, realm, "mark", name, t, 0.0);
     JSValue r = JS_NewObject(ctx);
     JS_SetPropertyStr(ctx, r, "name",
                       JS_NewString(ctx, name ? name : ""));
@@ -980,7 +1243,8 @@ ns_window_performance_measure(JSContext *ctx, JSValueConst this_val,
     ns_js *js = js_from_ctx(ctx);
     gconstpointer realm = ns_perf_this_realm(js, this_val);
     const char *name = argc > 0 ? JS_ToCString(ctx, argv[0]) : NULL;
-    double end_time = ns_perf_now_ms(js);
+    double end_time = ns_perf_relative_ms(g_get_monotonic_time(),
+                                          ns_js_time_origin_us(js, realm));
     double start_time = 0.0;
     double resolved_end = end_time;
     JSValue start_v = argc > 1 ? argv[1] : JS_UNDEFINED;
@@ -1129,6 +1393,27 @@ ns_window_performance_getEntriesByType(JSContext *ctx, JSValueConst this_val,
     return arr;
 }
 
+#define NS_HEAP_USAGE_SAMPLE_US (2 * G_USEC_PER_SEC)
+
+static void
+ns_js_sample_heap_usage(ns_js *js)
+{
+    gint64 now = g_get_monotonic_time();
+    if (js->heap_usage_sampled_us &&
+        now - js->heap_usage_sampled_us < NS_HEAP_USAGE_SAMPLE_US)
+        return;
+    JSMemoryUsage u;
+    memset(&u, 0, sizeof(u));
+    JS_ComputeMemoryUsage(js->rt, &u);
+    int64_t used = u.memory_used_size > 0 ? u.memory_used_size : 0;
+    int64_t total = u.malloc_size > 0 ? u.malloc_size : used;
+    js->heap_used_bytes = used;
+    js->heap_total_bytes = MAX(total, used);
+    js->heap_limit_bytes = u.malloc_limit > 0 ? u.malloc_limit
+                                              : 128LL * 1024 * 1024;
+    js->heap_usage_sampled_us = now;
+}
+
 JSValue
 ns_window_performance_memory_get(JSContext *ctx, JSValueConst this_val,
                                  int argc, JSValueConst *argv)
@@ -1138,13 +1423,10 @@ ns_window_performance_memory_get(JSContext *ctx, JSValueConst this_val,
     JSValue mem = JS_NewObject(ctx);
     int64_t used = 0, total = 0, limit = 128LL * 1024 * 1024;
     if (js && js->rt) {
-        JSMemoryUsage u;
-        memset(&u, 0, sizeof(u));
-        JS_ComputeMemoryUsage(js->rt, &u);
-        used = u.memory_used_size > 0 ? u.memory_used_size : 0;
-        total = u.malloc_size > 0 ? u.malloc_size : used;
-        if (u.malloc_limit > 0) limit = u.malloc_limit;
-        if (total < used) total = used;
+        ns_js_sample_heap_usage(js);
+        used = js->heap_used_bytes;
+        total = js->heap_total_bytes;
+        limit = js->heap_limit_bytes;
     }
     JS_SetPropertyStr(ctx, mem, "jsHeapSizeLimit", JS_NewFloat64(ctx, (double)limit));
     JS_SetPropertyStr(ctx, mem, "totalJSHeapSize", JS_NewFloat64(ctx, (double)total));

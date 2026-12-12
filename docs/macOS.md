@@ -2,7 +2,7 @@
 
 Nordstjernen runs natively on macOS through GTK 4's Quartz backend — no
 X11, no XQuartz, no WebKit. The same C engine shipped to Linux
-and Windows links the same GTK 4 / libcurl / Cairo / Pango / lexbor
+and Windows links the same GTK 4 / libcurl / Cairo / Pango
 libraries here; there is no Xcode project and no CocoaPods. This page
 covers both **installing the prebuilt app** and **building from source**.
 
@@ -97,9 +97,10 @@ bundle and `.dmg`.
 Install [Homebrew](https://brew.sh) if you do not already have it, then:
 
 ```sh
-brew install meson ninja pkg-config cmake gtk4 libepoxy curl \
-    uchardet libpsl sqlite webp sdl2
-brew install ccache    # optional, speeds up rebuilds
+brew install meson ninja pkg-config rust gtk4 libepoxy curl \
+    uchardet libpsl sqlite webp sdl3 glslang
+brew install ccache          # optional, speeds up rebuilds
+brew install dylibbundler    # needed only to package the .app / .dmg
 ```
 
 Homebrew installs to `/opt/homebrew` on Apple Silicon and `/usr/local` on
@@ -115,18 +116,33 @@ Optional extras, all auto-detected — the build works without them:
   instead builds a minimal LGPL FFmpeg with
   `scripts/build-ffmpeg-lgpl.sh`; a local developer build can use the
   Homebrew one directly.
+- `brew install libavif jpeg-xl` adds AVIF and JPEG XL image decoding
+  (`-Davif=disabled` / `-Djxl=disabled` drop them).
 
 ### Build
 
 ```sh
-git clone https://github.com/nordstjernen-web/nordstjernen-browser
-cd nordstjernen-browser
+git clone https://github.com/nordstjernen-web/nordstjernen-sol-browser
+cd nordstjernen-sol-browser
 meson setup builddir
 meson compile -C builddir
 ```
 
-QuickJS, lexbor, WAMR, Wuffs, pl_mpeg and minimp3 are vendored in-tree,
-so `meson setup` requires no submodules or setup-time downloads.
+QuickJS, pl_mpeg, minimp3 and the web-text-lib
+text-layout fork (`src/web-text-lib/`) are vendored in-tree, so there are no
+submodules. The HTML and URL parsers (`src/html5_rs/`, `src/url_rs/`) are
+in-tree Rust, compiled by meson with plain `rustc` (1.100 or newer); no Cargo. The first `meson setup` downloads the pinned subprojects
+through their wraps in `subprojects/`: Wuffs, WAMR, PDF.js, SIMDe (when no
+system copy is installed) and the wgpu-native release behind WebGPU
+(`subprojects/wgpu-native-macos-<arch>.wrap`, skipped when wgpu-native is
+found through pkg-config or `-Dwgpu_native_root`; see
+[`webgpu.md`](webgpu.md)). Meson verifies each against the SHA-256 in its
+wrap file and keeps the archives in `subprojects/packagecache/`.
+
+This plain `meson setup` links the macOS SDK's system libcurl rather than
+Homebrew's keg-only curl; see
+[macOS links a different curl / TLS stack](#macos-links-a-different-curl--tls-stack-than-you-expect)
+for the one-line fix.
 
 To match CI exactly:
 
@@ -165,7 +181,10 @@ MACOS_SIGN_IDENTITY="Developer ID Application: NAME (TEAMID)" \
     MACOS_NOTARY_PROFILE="nordstjernen-notary" ./scripts/pack-macos.sh
 ```
 
-The script stages `dist/Nordstjernen.app`, vendors the Homebrew dylibs
+The script needs `dylibbundler` on `PATH`. It configures its own release +
+LTO build in `build-macos/` (set `BUILDDIR` to reuse another build
+directory; it refuses one that is not a release build or carries
+sanitizers), stages `dist/Nordstjernen.app`, vendors the Homebrew dylibs
 with `dylibbundler`, code-signs the bundle, and produces
 `dist/nordstjernen-<version>-macos-<arch>.dmg`. When `MACOS_NOTARY_PROFILE`
 names a stored notarytool credential profile (see below) and a real
@@ -228,8 +247,27 @@ re-architecture. It needs a paid Apple Developer account ($99/yr).
 
 **In CI**, `.github/workflows/macos.yml` performs steps 2–4 automatically
 when these repository secrets are present — which they are for this
-project, so the published `.dmg` is signed and notarised. Without them the
-workflow falls back to an ad-hoc `.dmg`:
+project. On an ordinary push a missing secret or a notary failure only
+leaves an ad-hoc or un-notarised `.dmg` behind. **A release is strict**:
+pushing a version tag runs `release.yml`, which calls `macos.yml` in release
+mode. There a missing secret, a signing error, a notarisation that is not
+*Accepted* or a failed Gatekeeper check (`spctl` on the `.dmg` and on the
+`.app` inside it) fails the job. The draft release then gets the Linux
+packages only, and the run is marked failed until the macOS job is re-run
+and its `.dmg` is attached.
+
+If notarytool answers *HTTP status code: 403. A required agreement is
+missing or has expired*, the team's Account Holder has to accept the
+current Apple Developer Program License Agreement at
+<https://developer.apple.com/account>. Apple updates it periodically, and
+notarisation is refused until it is accepted. Nothing in the build can work
+around this.
+
+`pack-macos.sh` sets `LSMinimumSystemVersion` to the highest minimum macOS
+version among the Mach-O files in the bundle. The Homebrew dylibs are built
+for the runner's macOS, so on an older Mac the bundle could not load them.
+
+The secrets:
 
 | Secret | Meaning |
 |--------|---------|
@@ -253,11 +291,11 @@ them large:
 1. **App Sandbox.** The store requires the
    `com.apple.security.app-sandbox` entitlement, and a sandboxed app may
    **not** `fork()`/`execv()` a sibling executable. Nordstjernen spawns a
-   `nordstjernen-renderer` per tab (and a `nordstjernen-audio` helper)
-   exactly that way (`src/rproc_http.c`) for OS-level tab isolation. Those
-   helpers would have to be re-built as **XPC services**
-   (`Contents/XPCServices/*.xpc`), or the app would ship
-   `--single-process` and forfeit the per-tab security boundary. This is
+   `nordstjernen-renderer` per tab (and the `nordstjernen-audio` helper)
+   exactly that way (`src/rproc_http.c`) for
+   OS-level tab isolation. Those helpers would have to be re-built as **XPC services**
+   (`Contents/XPCServices/*.xpc`); there is no in-process fallback, since
+   even `--single-process` runs its tab in a renderer process. This is
    real engineering, not configuration.
 2. **Hardened Runtime + JIT.** WAMR (WebAssembly) maps executable memory,
    so `com.apple.security.cs.allow-jit` is required (already in
@@ -267,8 +305,12 @@ them large:
 3. **Licensing.** The bundle ships **LGPL** GTK 4 / GLib, and Apple's
    App Store terms are widely read as incompatible with the GPL family
    (LGPL is more arguable when dynamically linked and relinkable — a legal
-   question to clear). Confirm too that **NSL-1.0** permits store
-   distribution; the store does let you supply your own EULA.
+   question to clear). Nordstjernen itself is dual-licensed **NSL-1.0 or
+   GPL-3.0-or-later**; the GPL option is generally considered incompatible
+   with the App Store terms for the same reason, so a store build by the
+   copyright holder would rely on the **NSL-1.0** (or commercial) terms,
+   not the GPL. Confirm that NSL-1.0 permits store distribution; the
+   store does let you supply your own EULA.
 
 Once those are resolved, the submission is the standard flow: enroll in
 the Apple Developer Program; create the app record in **App Store
@@ -305,9 +347,11 @@ Updates ship only through the store — no self-update.
   **Seatbelt** sandbox (`sandbox_init`) that write-confines both the shell
   and the renderer to the per-user nordstjernen config/data/cache dirs,
   Downloads, and the system temp roots — the same write set the Linux
-  Landlock layer allows. It is a filesystem-integrity boundary only (no
-  syscall/network confinement) and fails open. Disable with
-  `NS_NO_SANDBOX=1`. See [`SECURITY.md`](../SECURITY.md#macos-sandbox). The
+  Landlock layer allows; a renderer may write only the `cookies/` part of
+  the config dir and cannot read the state dir. It is a filesystem-integrity
+  boundary only (no syscall/network confinement) and fails closed: a
+  rejected profile exits with status 78. Disable with
+  `NS_NO_SANDBOX=1`. See [`security-model.md`](security-model.md#macos-sandbox). The
   refuse-root check also applies — `nordstjernen` exits with status 77 if
   launched via `sudo` unless `NS_ALLOW_ROOT=1` is set.
 - **Keyboard shortcuts.** Every accelerator uses GTK's `<Primary>`
@@ -330,13 +374,10 @@ Updates ship only through the store — no self-update.
   `dylibbundler` rewrites every dependency to
   `@executable_path/../Frameworks`, so no `DYLD_LIBRARY_PATH` shim is
   needed and the whole `.app` can be code-signed. The renderer
-  (`nordstjernen-renderer`), the audio helper (`nordstjernen-audio`,
-  present whenever SDL2 was found at build time) and the MSE video-decode
-  helper (`nordstjernen-video`, present whenever libav/FFmpeg was found)
-  ship beside it and are run through `dylibbundler` (and the same
-  rpath-dedup and inside-out code-signing) too — without `nordstjernen-video`
-  in the bundle the shell can't spawn it, so MSE video would fall back to
-  in-process decoding in the renderer. Beyond the dylibs, the bundle carries
+  (`nordstjernen-renderer`) and the audio helper (`nordstjernen-audio`,
+  present whenever SDL3 was found at build time) ship beside it and are
+  run through `dylibbundler` (and the same rpath-dedup and inside-out
+  code-signing) too. Beyond the dylibs, the bundle carries
   the data GTK 4 reads at runtime so the `.dmg` works on a Mac with no
   Homebrew: the app's own SVG toolbar icons under
   `Contents/Resources/share/icons`, the GdkPixbuf loader modules plus a
@@ -418,13 +459,15 @@ rpaths, **build the `.dmg` and launch the bundled binary against a real URL**:
 
 ```sh
 PKG_CONFIG_PATH="$(brew --prefix curl)/lib/pkgconfig:$PKG_CONFIG_PATH" \
-    BUILDDIR="$PWD/builddir" NS_PACK_AI=disabled ./scripts/pack-macos.sh
+    BUILDDIR="$PWD/builddir" ./scripts/pack-macos.sh
 dist/Nordstjernen.app/Contents/MacOS/Nordstjernen \
     --headless --dump=text https://example.com    # must print page text
 ```
 
-(Reusing an existing `BUILDDIR` skips the from-scratch compile; `dylibbundler`
-still takes a few minutes.) Worth adding to CI as a real gate.
+(Reusing an existing release `BUILDDIR` skips the from-scratch compile;
+`dylibbundler` still takes a few minutes.) CI runs exactly this check on the
+bundled binary after packaging (the *Smoke test the bundled .app* step in
+`.github/workflows/macos.yml`).
 
 ### `dylibbundler` + meson build-rpaths → duplicate `LC_RPATH` (fatal)
 
@@ -445,7 +488,7 @@ entry after bundling; if you rework the packaging, keep that step (and re-sign
   (`src/gtk/macos_dock.m`). The icon is otherwise generic.
 - **Sandbox is a Seatbelt write-confinement** (`sandbox_init`,
   `security.c` `__APPLE__` arm), not Landlock+seccomp — filesystem writes
-  only, no syscall/network filter, fails open. If a new feature needs to
+  only, no syscall/network filter, fails closed. If a new feature needs to
   write outside the nordstjernen config/data/cache dirs or the system temp
   roots, extend the SBPL profile (or call `ns_security_add_writable_dir`)
   or it will be silently denied on macOS. The refuse-root check also applies
@@ -478,51 +521,7 @@ Same as everywhere else (`CLAUDE.md`):
 3. The change is committed and pushed to `origin/main`.
 
 The macOS CI workflow runs on every push and pull request to `main`
-plus manual `workflow_dispatch`, and exists to catch regressions that
+(changes that touch only Markdown or `docs/` are skipped) plus manual
+`workflow_dispatch`, and exists to catch regressions that
 the local Linux build misses (Apple Silicon ABI, BSD libc, GTK 4
 Quartz backend).
-
-## iPhone / iPad — not yet, and what would it take
-
-There is no iOS build today. The blockers are real, not speed-of-light:
-
-1. **No GTK 4 on iOS.** GTK 4 has no UIKit backend; the Quartz
-   backend on macOS uses the same desktop AppKit APIs (`NSWindow`,
-   `NSEvent`) that iOS does not expose. The window/toolbar/keyboard
-   layer in `src/gtk/procwindow.c` / `src/gtk/procview.c` and the entry
-   point in `src/gtk/appmain.c` would have to be replaced wholesale by a
-   UIKit / SwiftUI shell.
-2. **App Review until very recently required WebKit.** Apple's
-   App Store Review Guidelines §2.5.6 historically forced every
-   browser-like app to render web content through WebKit's
-   `WKWebView`. The EU's Digital Markets Act has cracked this open
-   for users in the EU as of 2024, but the global rule still
-   stands and the entitlements / notarisation paperwork for an
-   alt-engine browser is non-trivial.
-3. **No `fork`/`exec` for per-tab renderers.** iOS apps run a single
-   process. The per-tab renderer spawn (`ns_rproc_http_spawn`) that
-   re-execs the binary for OS-level isolation simply cannot exist;
-   isolation would need to be inside one process, or shelved.
-4. **Cairo and Pango are not first-class on iOS.** They build,
-   but no one ships them in App Store apps; the native path is
-   CoreGraphics + CoreText, which means re-targeting the paint
-   layer.
-
-A realistic incremental path, if it ever gets prioritised:
-
-- Keep the parser / CSS / layout / paint engine portable C
-  (already true today). Compile it as a static library for the
-  `arm64-apple-ios` triple.
-- Wrap the rendering output in a thin UIKit (or SwiftUI) shell —
-  `UIScrollView` containing a single `CALayer`-backed view that
-  the engine paints into via Cairo's image surface, copied to a
-  `CGImage`.
-- Networking via `libcurl` continues to work on iOS as long as it
-  is linked statically; `_NSGetExecutablePath` and CA bundle
-  discovery already do the right thing.
-- Skip Landlock, skip the refuse-root check (iOS apps are not
-  root), skip the JS console UI for v1.
-
-None of the above is on the roadmap; this section exists so the
-next person who asks "could Nordstjernen run on iPhone?" has the
-short answer in one place.

@@ -1,18 +1,53 @@
 nordstjernen_gtk_sources = files(
   'appmain.c',
+  'mcp.c',
+  'pagelayers.c',
+  'permissions.c',
+  'plugins.c',
+  'pointerlock.c',
+  'crashmark.c',
   'procview.c',
   'procwindow.c',
-  '../libnordstjernen.c',
-  '../renderer_serve.c',
+  'remotectl.c',
+  'rjson.c',
+  'titlerow.c',
+  'uiscale.c',
+  'ns_webauthn.c',
+  'webdriver.c',
   '../rproc_http.c',
-  '../rproc_inproc.c',
   '../ipc_http.c',
   '../threaddump.c',
 )
 
-nordstjernen_gtk_deps = nordstjernen_deps + [gtk4_dep]
-if host_machine.system() != 'windows'
+if gtk4_dep.version().version_compare('<4.22')
+  nordstjernen_gtk_sources += files('icons.c')
+endif
+
+nordstjernen_gtk_deps = nordstjernen_platform_deps + [gtk4_dep, cairo, libcrypto,
+                                                    libm, libpsl, libfontconfig,
+                                                    ns_win_system_libs, dependency('threads')]
+if gtk4_dep.version().version_compare('<4.20')
+  wayland_client_dep = dependency('wayland-client', required: false)
+  if wayland_client_dep.found()
+    nordstjernen_gtk_deps += declare_dependency(
+      compile_args: '-DNS_HAVE_WAYLAND_CLIENT=1',
+      dependencies: wayland_client_dep)
+  endif
+endif
+if host_machine.system() == 'linux'
+  nordstjernen_gtk_sources += files('glprobe.c')
+  nordstjernen_gtk_deps += [epoxy]
+endif
+if host_machine.system() == 'windows'
+  nordstjernen_gtk_sources += files('webauthn_win.c')
+else
   nordstjernen_gtk_deps += [cc.find_library('rt', required: false)]
+endif
+
+nordstjernen_gtk_link = [libns_platform]
+if gtk4_dep.version().version_compare('<4.22')
+  nordstjernen_gtk_deps += nordstjernen_deps
+  nordstjernen_gtk_link = [libnordstjernen_static]
 endif
 
 nordstjernen_gtk_platform_sources = []
@@ -33,15 +68,22 @@ nordstjernen_icon_resources = gnome.compile_resources(
 
 executable(
   'nordstjernen',
-  nordstjernen_engine_sources + nordstjernen_app_sources +
-    nordstjernen_gtk_sources + nordstjernen_gtk_platform_sources +
+  nordstjernen_gtk_sources + nordstjernen_gtk_platform_sources +
     nordstjernen_icon_resources +
-    nordstjernen_win_resources + [polyfills_h, wpt_hook_h],
+    nordstjernen_win_resources + [polyfills_h, wpt_hook_h, remote_page_h,
+                                  webdriver_page_h],
+  link_with: nordstjernen_gtk_link,
   dependencies: nordstjernen_gtk_deps,
-  c_args: ['-DNS_HAVE_GTK=1'],
   include_directories: include_directories('..', '.'),
-  win_subsystem: nordstjernen_win_subsystem,
+  win_subsystem: 'windows',
   link_args: nordstjernen_exe_link_args + nordstjernen_gtk_platform_link_args,
-  override_options: ns_engine_override_options,
   install: true,
 )
+
+if host_machine.system() != 'windows'
+  install_symlink(
+    'open-browser-nordstjernen',
+    pointing_to: 'nordstjernen',
+    install_dir: get_option('bindir'),
+  )
+endif

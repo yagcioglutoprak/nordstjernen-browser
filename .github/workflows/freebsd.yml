@@ -23,32 +23,20 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
-
-      # meson fetches subprojects/ns-pango with git at setup time, and the BSD
-      # VMs have no network-facing git configured for it. Materialise it here,
-      # on the runner, where the checkout already happened; vmactions copies the
-      # workspace into the VM, and meson uses an existing subproject directory
-      # as-is.
-      - name: Fetch the ns-pango subproject on the host
-        run: |
-          set -e
-          url=$(sed -n 's/^ *url *= *//p' subprojects/ns-pango.wrap)
-          rev=$(sed -n 's/^ *revision *= *//p' subprojects/ns-pango.wrap)
-          git clone --quiet --filter=blob:none --no-checkout "$url" subprojects/ns-pango
-          git -C subprojects/ns-pango checkout --quiet --detach "$rev"
-          git -C subprojects/ns-pango rev-parse HEAD
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Build, smoke and pack in a FreeBSD VM
-        uses: vmactions/freebsd-vm@v1
+        uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
         with:
           release: '15.1'
           usesh: true
           copyback: true
           prepare: |
             pkg install -y \
-              meson ninja pkgconf bash zip ccache bzip2 git-lite \
-              gtk4 libepoxy curl uchardet webp libavif sdl2 \
+              meson ninja pkgconf rust bash zip ccache bzip2 git-lite \
+              gtk4 libepoxy curl uchardet webp libavif sdl3 glslang \
               sqlite3 libpsl
             # FreeBSD's freetype2.pc lists 'bzip2' in Requires.private, but
             # neither the base system nor the bzip2 package ships a bzip2.pc,
@@ -70,7 +58,8 @@ jobs:
           run: |
             set -e
             export CC="ccache cc"
-            export CXX="ccache c++"
+            sh scripts/ensure-rust.sh
+            export PATH="$HOME/.cargo/bin:$PATH"
             meson setup builddir --buildtype=release -Db_ndebug=true
             meson compile -C builddir
             if ./builddir/src/gtk/nordstjernen --headless --dump=text about:start > about.txt 2>/dev/null \
@@ -85,7 +74,7 @@ jobs:
 
       - name: Upload FreeBSD portable zip
         if: hashFiles('dist/*-freebsd-x86_64.zip') != ''
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nordstjernen-freebsd-x86_64
           path: dist/*-freebsd-x86_64.zip

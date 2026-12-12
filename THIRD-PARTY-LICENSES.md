@@ -1,7 +1,7 @@
 # Third-party software notices
 
 Nordstjernen links to (and in some cases statically includes) the
-following open-source libraries. One of them, ns-pango, is a **modified**
+following open-source libraries. One of them, web-text-lib, is a **modified**
 LGPL library; its source and our relink offer are described in its entry
 below. Their copyright notices and license
 texts are reproduced below. For libraries shipped dynamically in the
@@ -9,19 +9,23 @@ release bundles, you are entitled by the LGPL terms to replace them
 with modified versions; the binary will continue to function with any
 ABI-compatible replacement.
 
-The Nordstjernen source code itself is not open-source. See `README.md`
-for the project's own license terms.
+The Nordstjernen source code itself is dual-licensed under the
+Nordstjernen Source License v1.0 or the GNU General Public License
+version 3 or later, at your option. See `License.md` and `COPYING` for the
+project's own license terms.
 
 ---
 
 ## Statically linked
 
-### lexbor — Apache License 2.0
+### Wuffs — Apache License 2.0
 
-> HTML / CSS / WHATWG URL parser.
-> <https://github.com/lexbor/lexbor>
+> Memory-safe PNG / GIF / BMP / JPEG decoders, transpiled from the
+> Wuffs language to C. The pinned upstream release is fetched at
+> build time through `subprojects/wuffs.wrap`.
+> <https://github.com/google/wuffs-mirror-release-c>
 >
-> Copyright (c) 2018-2025 Alexander Borisov
+> Copyright (c) 2017 The Wuffs Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License"); you may
 not use this software except in compliance with the License. You may
@@ -35,26 +39,14 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
 implied. See the License for the specific language governing permissions
 and limitations under the License.
 
-### Wuffs — Apache License 2.0
+### QuickJS — MIT License
 
-> Memory-safe PNG / GIF / BMP / JPEG decoders, transpiled from the
-> Wuffs language to C. Vendored as the single-file release in
-> `subprojects/wuffs/wuffs-v0.4.c`.
-> <https://github.com/google/wuffs-mirror-release-c>
->
-> Copyright (c) 2017 The Wuffs Authors.
-
-Licensed under the Apache License, Version 2.0. See the lexbor section
-above for the license text (same license).
-
-### quickjs-ng — MIT License
-
-> JavaScript engine.
-> <https://github.com/quickjs-ng/quickjs>
+> JavaScript engine. Vendored and modified in `src/quickjs-bellard/`
+> (license in `src/quickjs-bellard/LICENSE`).
+> <https://github.com/bellard/quickjs>
 >
 > Copyright (c) 2017-2026 Fabrice Bellard
 > Copyright (c) 2017-2026 Charlie Gordon
-> Copyright (c) 2023-2026 the quickjs-ng contributors
 
 Permission is hereby granted, free of charge, to any person obtaining a
 copy of this software and associated documentation files (the
@@ -75,6 +67,18 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
 TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
+### Rust standard library — MIT OR Apache-2.0
+
+> Runtime and core library linked into the in-tree Rust HTML5 and URL
+> parsers (`src/html5_rs/`, `src/url_rs/`).
+> <https://www.rust-lang.org>
+>
+> Copyright (c) The Rust Project Developers
+
+Licensed under either the MIT License or the Apache License, Version
+2.0, at your option. See the QuickJS section above for the MIT license
+text and the Wuffs section above for the Apache License notice.
+
 ### pl_mpeg — MIT License
 
 > Single-file MPEG-1 video and MP2 audio decoder and MPEG-PS demuxer.
@@ -83,7 +87,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 >
 > Copyright (c) 2019 Dominic Szablewski
 
-Licensed under the MIT License. See the quickjs-ng section above for the
+Licensed under the MIT License. See the QuickJS section above for the
 license text (same license).
 
 ### minimp3 — CC0 1.0 Universal (public domain dedication)
@@ -99,26 +103,65 @@ warranty. See <http://creativecommons.org/publicdomain/zero/1.0/>.
 
 ### WebAssembly Micro Runtime (WAMR) — Apache License 2.0 with LLVM exceptions
 
-> WebAssembly runtime. Vendored in `src/wamr/`.
+> WebAssembly runtime. The pinned upstream release is fetched at build
+> time through `subprojects/wamr.wrap`.
 > <https://github.com/bytecodealliance/wasm-micro-runtime>
 >
 > Copyright (c) The WebAssembly Micro Runtime contributors.
 
 Licensed under the Apache License, Version 2.0, with LLVM exceptions.
-See the lexbor section above for the base Apache 2.0 text; the full
-license including the LLVM exceptions is reproduced in
-`src/wamr/LICENSE`.
+See the Wuffs section above for the base Apache 2.0 text; the full
+license including the LLVM exceptions is in the `LICENSE` file of the
+WAMR release.
 
 ---
 
-### ns-pango — GNU LGPL 2.1 or later (modified Pango, statically linked)
+### PDF.js — Apache License 2.0
+
+> PDF viewer library. Not in the source tree: the pinned `pdfjs-dist`
+> release is fetched by `subprojects/pdfjs-dist.wrap` at build time and
+> its `pdf.min.mjs`, `pdf.worker.min.mjs`, WebAssembly image decoders,
+> CMaps and standard fonts are installed, with PDF.js's own `LICENSE`, in
+> `share/nordstjernen/pdfjs/` (`-Dpdfjs`).
+> <https://github.com/mozilla/pdf.js>
+>
+> Copyright Mozilla Foundation.
+
+Licensed under the Apache License, Version 2.0; see the Wuffs section
+above for the text. The embedded WebAssembly decoders carry their own
+licences, shipped in the package's `wasm/` directory: OpenJPEG
+(BSD 2-Clause), the JBIG2 decoder from PDFium (BSD 3-Clause) and qcms
+(MIT).
+
+---
+
+### CLDR locale data — Unicode License v3
+
+> The `Intl` locale tables of the JavaScript engine
+> (`src/quickjs-bellard/intl/locale-data.c`, generated from CLDR by
+> QuickJS's `gen-locale-data.js`), and its map from Windows time zone names
+> to IANA ones (`src/quickjs-bellard/temporal/tz_windows_generated.h`,
+> generated from CLDR's `windowsZones.xml` by `gen_tz_windows.py`).
+> <https://github.com/unicode-org/cldr>
+>
+> Copyright © 1991-2025 Unicode, Inc.
+
+Licensed under the Unicode License v3,
+<https://www.unicode.org/license.txt>. Permission is granted to use, copy,
+modify and distribute the data provided the copyright and permission
+notice appear with all copies.
+
+---
+
+### web-text-lib — GNU LGPL 2.1 or later (modified Pango, statically linked)
 
 > Text itemization, shaping and line breaking, with a cache of shaped runs
-> that Pango itself does not keep.
-> <https://github.com/nordstjernen-web/ns-pango>
+> that Pango itself does not keep. Source in this repository under
+> `src/web-text-lib/`; it originated as ns-pango
+> (<https://github.com/nordstjernen-web/ns-pango>).
 >
-> Copyright the GNU Project and contributors, and Northstar contributors
-> for the modifications.
+> Copyright the GNU Project and contributors, and Northstar and Nordstjernen
+> contributors for the modifications.
 
 **This is a modified copy of Pango.** It adds a process-wide cache of
 shaped glyph strings and of context font metrics, renames every exported
@@ -126,19 +169,22 @@ symbol so it can share a process with the system Pango that GTK loads, and
 removes the backends and tooling a browser does not use. It remains
 licensed under the GNU Lesser General Public License version 2.1 or, at
 your option, any later version, and its complete corresponding source --
-including every modification -- is published at the URL above. The full
-license text is available at:
+including every modification -- is part of the Nordstjernen source tree and
+source tarball, under `src/web-text-lib/`. Upstream Pango's license file
+is kept there as `src/web-text-lib/COPYING`; the LGPL 2.1 text is at:
 
   <https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html>
 
-Unlike the other LGPL libraries listed here, ns-pango is linked
+Unlike the other LGPL libraries listed here, web-text-lib is linked
 **statically** into the Nordstjernen executables on desktop platforms. Per
-LGPL section 6(a), you are entitled to modify ns-pango and relink
+LGPL section 6(a), you are entitled to modify web-text-lib and relink
 Nordstjernen against your modified copy: write to the address in
 `README.md` and we will supply the Nordstjernen object files, together with
 any data and utility programs needed, so that you can produce a modified
-executable. Android and iOS builds do not include ns-pango; they link the
-system Pango dynamically as before.
+executable. Because the complete Nordstjernen source is published as well,
+you can also rebuild the browser from source with your modified
+`src/web-text-lib/`. Android builds do not include web-text-lib;
+they link the system Pango dynamically as before.
 
 ## Dynamically linked
 
@@ -169,7 +215,7 @@ OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 >
 > Copyright (c) 1998-2026 The OpenSSL Project Authors. All Rights Reserved.
 
-Licensed under the Apache License, Version 2.0. See the lexbor section
+Licensed under the Apache License, Version 2.0. See the Wuffs section
 above for the license text (same license).
 
 ### libwebp — BSD 3-Clause License
@@ -202,7 +248,7 @@ THIS SOFTWARE.
 >
 > Copyright (c) 2014-2024 Tim Rühsen
 
-Licensed under the MIT License. See the quickjs-ng section above for the
+Licensed under the MIT License. See the QuickJS section above for the
 full text (same license).
 
 ### SQLite — public domain
@@ -222,7 +268,7 @@ non-commercial, without restriction.
 >
 > Copyright (c) 2013-2014 Intel Corporation
 
-Licensed under the MIT License. See the quickjs-ng section above for the
+Licensed under the MIT License. See the QuickJS section above for the
 full text (same license).
 
 ### zlib — zlib License
@@ -302,7 +348,9 @@ bundled in the macOS / Windows releases is built **LGPL-only** — its
 `configure` uses `--disable-gpl --disable-nonfree --disable-version3
 --disable-autodetect`, so it contains no GPL components and no external
 codec libraries; the enabled VP8/VP9/Opus/Vorbis decoders are FFmpeg's
-own LGPL implementations (see `scripts/build-ffmpeg-lgpl.sh`). The full
+own LGPL implementations, and its VP9/AV1 GPU decoding goes through the
+operating system's D3D11VA (Windows) or VideoToolbox (macOS) interfaces
+(see `scripts/build-ffmpeg-lgpl.sh`). The full
 license text is available at:
 
   <https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html>
@@ -345,9 +393,6 @@ These are linked only when present on the build host (meson
 
 - **libavif** — BSD 2-Clause, © the AOMedia / libavif authors. AVIF
   image decoding.
-- **Poppler** (`poppler-glib`) — GNU GPL 2.0 or later, © the Poppler
-  developers. PDF rendering. Note: Poppler is GPL; a build that links it
-  is subject to the GPL for that combined binary.
 - **Fontconfig** — MIT-style license, © Keith Packard and contributors.
 - **FreeType** — FreeType License (BSD-style with credit clause) or GNU
   GPL 2.0, at your option, © The FreeType Project.
@@ -358,14 +403,6 @@ These are linked only when present on the build host (meson
   wgpu-native's own MIT-or-Apache-2.0 terms. The library itself is never
   vendored — it is located at build time and, in the release bundles,
   ships beside the executable.
-- **QuickJS** (the original engine) — MIT, © 2017-2021 Fabrice Bellard
-  and Charlie Gordon. <https://github.com/bellard/quickjs>. Linked
-  statically, in place of the quickjs-ng fork, only into builds
-  configured with `-Dquickjs=quickjs`; it is fetched at configure time
-  through `subprojects/quickjs.wrap` and never vendored, with one local
-  patch, `subprojects/packagefiles/quickjs-sort-calls-comparator.patch`,
-  so `Array.prototype.sort` calls its comparator for identical values. Its
-  license text is the MIT text in the quickjs-ng section above.
 
 ---
 
@@ -374,25 +411,6 @@ These are linked only when present on the build host (meson
 
 Apache 2.0 section 4(d) requires propagating any `NOTICE` files
 shipped with the upstream sources. As of this release:
-
-- lexbor ships a `NOTICE` file, carried in the fork at
-  `src/lexbor/NOTICE` and reproduced verbatim here:
-
->     Lexbor.
->
->     Copyright 2018-2020 Alexander Borisov
->
->     Licensed under the Apache License, Version 2.0 (the "License");
->     you may not use this file except in compliance with the License.
->     You may obtain a copy of the License at
->
->         http://www.apache.org/licenses/LICENSE-2.0
->
->     Unless required by applicable law or agreed to in writing, software
->     distributed under the License is distributed on an "AS IS" BASIS,
->     WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
->     See the License for the specific language governing permissions and
->     limitations under the License.
 
 - Wuffs ships no `NOTICE` file.
 - WAMR ships no `NOTICE` file.

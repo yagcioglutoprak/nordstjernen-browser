@@ -2,56 +2,77 @@
 
 Index of the docs in this directory. The project overview is in the
 top-level [README.md](../README.md); the development plan is
-[NORDSTJERNEN.md](../NORDSTJERNEN.md); the AI/Claude working rules are in
-[CLAUDE.md](../CLAUDE.md).
+[NORDSTJERNEN.md](../NORDSTJERNEN.md); the AI working rules are in
+[CLAUDE.md](../CLAUDE.md) (Claude) and [AGENTS.md](../AGENTS.md) (Codex).
+Release notes are in [Changelog.md](../Changelog.md), vulnerability
+reporting in [SECURITY.md](../SECURITY.md), the threat model and defences in
+[security-model.md](security-model.md), and licensing in
+[License.md](../License.md) and
+[THIRD-PARTY-LICENSES.md](../THIRD-PARTY-LICENSES.md).
 
 ## Using the browser
 
 - [Controls.md](Controls.md) — keyboard, mouse, and touch controls.
 - [printing.md](printing.md) — printing to paper or PDF, and the CSS that paginates it (`@page`, `@media print`, `break-*`).
-- [media.md](media.md) — how `<video>`/`<audio>` play (MPEG-1, optional WebM, the audio helper, WebVTT `<track>` captions, external-player fallback).
+- [media.md](media.md) — how `<video>`/`<audio>` play (MPEG-1, WebM via FFmpeg, the audio and video helper processes, WebVTT `<track>` captions).
 - [Proxy.md](Proxy.md) — proxies and VPNs.
-- [http-backends.md](http-backends.md) — the curl vs nghttp2 HTTP client backends (`-Dhttp_backend`).
-- [V8.md](V8.md) — the experimental V8 JavaScript engine backend (`-Djs_engine=v8`).
-- [quickjs.md](quickjs.md) — running on Fabrice Bellard's original QuickJS instead of the in-tree quickjs-ng fork (`-Dquickjs=quickjs`).
 - [privacy-policy.md](privacy-policy.md) — what the browser does and does not collect.
+- [remote-control.md](remote-control.md) — let a local agent such as Claude Code drive the browser through the built-in MCP server (`nordstjernen --mcp`).
+- [webdriver.md](webdriver.md) — drive the browser from Selenium, WebdriverIO and other WebDriver clients (`nordstjernen --webdriver`).
 
 ## Install, build & packaging
 
+- [Dependencies.md](Dependencies.md) — vendored code, downloaded sources, and required and optional libraries with their minimum versions.
 - [Linux.md](Linux.md) — build, run, and package on Linux.
 - [Windows.md](Windows.md) · [windows-store.md](windows-store.md) — Windows build and the Microsoft Store package.
 - [macOS.md](macOS.md) — macOS install (first-launch quarantine step, troubleshooting), build, `.app`/`.dmg`, and distribution (Developer ID notarisation, Mac App Store).
 - [Android.md](Android.md) — Android build and Google Play release.
-- [iOS.md](iOS.md) — the iOS port: structure, build, and what remains.
-- [Debian.md](Debian.md) · [Ubuntu.md](Ubuntu.md) · [opensuse.md](opensuse.md) · [Alpine.md](Alpine.md) — per-distro packaging.
+- [Debian.md](Debian.md) · [Ubuntu.md](Ubuntu.md) · [opensuse.md](opensuse.md) · [Arch.md](Arch.md) · [Alpine.md](Alpine.md) — per-distro packaging: the Debian package and where its submission to Debian stands, the planned snap, OBS, the AUR recipe and the APKBUILD.
+- [npm.md](npm.md) · [pip.md](pip.md) — the `nordstjernen-browser` packages on npm and PyPI, which install a release build or build from source.
 - [Nightly.md](Nightly.md) — the nightly build server and artifact matrix.
 - [Embedding.md](Embedding.md) — embedding the engine in a C application.
-- [vendored-engine-updates.md](vendored-engine-updates.md) — pulling upstream into the in-tree QuickJS and lexbor forks.
+- [engine-protocol.md](engine-protocol.md) — the versioned shell/renderer contract: handshake, endpoints, side channels.
+- [Direction.md](Direction.md) — who the browser is for, what sets it apart, and the architectural commitments.
+- [quickjs.md](quickjs.md) — the in-tree JavaScript engine, a fork of Fabrice Bellard's QuickJS: its local changes, browser hooks, the adapter, how to pull in a newer upstream commit (with the refresh log) and how to check a change.
+- [quickjs-vs-quickjs-ng.md](quickjs-vs-quickjs-ng.md) — upstream QuickJS and quickjs-ng measured side by side: speed, memory, size, language features, test262, embedding API and project health.
 
 ## Architecture & internals
 
 - [Software-Architecture.md](Software-Architecture.md) — the whole system, from the process model down to each engine subsystem.
 - [Rendering.md](Rendering.md) — rendering and scrolling.
 - [preloading.md](preloading.md) — the speculative preload scan, the request key that identifies a fetch, and the four layers that keep a subresource from being fetched twice.
-- [tab-isolation.md](tab-isolation.md) — process-per-tab renderers and the sandbox boundary.
-- [single-process-mode.md](single-process-mode.md) — the `--single-process` fallback.
+- [cookies.md](cookies.md) — the browser-owned SQLite cookie store: one database per profile, in-memory set as the source of truth, write-behind flushes, libcurl kept out of cookies.
+- [single-process-mode.md](single-process-mode.md) — the one-tab `--single-process` mode.
 - [threading.md](threading.md) — the threading model.
-- [watchdog.md](watchdog.md) — the watchdog supervisor.
+- [heap-hardening.md](heap-hardening.md) — the JavaScript heap cage, compressed pointers and pointer tables: design, status, open items and benchmarks.
 
 ## Web platform & standards
 
 - [HTML-compatibility.md](HTML-compatibility.md) — section-by-section WHATWG HTML coverage.
 - [CSS-compatibility.md](CSS-compatibility.md) — CSS feature coverage.
 - [webgl.md](webgl.md) — WebGL 1/2 over OpenGL ES, enabled by default.
-- [webgpu.md](webgpu.md) — experimental WebGPU over wgpu-native.
+- [webgpu.md](webgpu.md) — experimental WebGPU over wgpu-native, on at runtime by default.
 - [webassembly.md](webassembly.md) — the WebAssembly JS API over WAMR.
 - [extensions.md](extensions.md) — the scoped WebExtensions support (content scripts and a slice of `browser.*`).
-- [i18n.md](i18n.md) — UI translation (the in-tree catalogue, no gettext).
-- [quickjs-ecma-specification-compliance.md](quickjs-ecma-specification-compliance.md) · [quickjs-libjs-compare.md](quickjs-libjs-compare.md) — JavaScript engine compliance and comparison.
+- [games.md](games.md) — which well-known browser games play, which do not, the engine bugs behind them, and how to re-check with `scripts/games-check.sh`.
+- [ublock-origin-lite.md](ublock-origin-lite.md) — how to install uBlock Origin Lite and check that it blocks, with a screenshot (`ublock-origin-lite.png`).
+- [webauthn.md](webauthn.md) — Web Authentication (passkeys and security keys).
+- [i18n.md](i18n.md) — rendering text in any script, and UI translation through the in-tree catalogue (no gettext).
 
 ## Testing & benchmarks
 
-- [wpt.md](wpt.md) — running web-platform-tests against the browser.
-- [wpt-scores.md](wpt-scores.md) — tracked WPT scores over time.
-- [wpt-fast-scores.md](wpt-fast-scores.md) — scores from the wpt-fast tree (`scripts/wpt-fast.sh`).
-- [Benchmarking.md](Benchmarking.md) — Speedometer benchmarking.
+- [wpt.md](wpt.md) — running web-platform-tests against the browser (`--wpt`, `scripts/wpt-run.sh` and friends).
+- [wpt-scores.md](wpt-scores.md) — tracked WPT scores over time and the improvement loop (generated by `scripts/wpt-score.sh`, with per-subtest state in `wpt-subtests.tsv` and per-run snapshots in `wpt-runs/`).
+- [wpt-full-report-2026-12-05.md](wpt-full-report-2026-12-05.md) — the whole-suite run of 2026-12-05: file-by-file comparison with the run a week earlier, 39 regressions confirmed by a rerun, one new crash, the 18 files that hang the browser and the largest gaps.
+- [wpt-full-report-2026-11-29.md](wpt-full-report-2026-11-29.md) — the whole-suite run of 2026-11-29: scores against the run a week earlier, the 19 files that hang the browser, open regressions and the largest gaps.
+- [wpt-full-report-2026-11-21.md](wpt-full-report-2026-11-21.md) — the whole-suite run of 2026-11-21 (`scripts/wpt-full.py`): headline scores, strongest areas, largest gaps and next steps.
+- [Benchmarking.md](Benchmarking.md) — Speedometer 3.1 / 4.0-alpha benchmarking and the engine performance work it drove.
+- [sitebench.md](sitebench.md) — the site benchmark: the most visited sites in Chrome and Nordstjernen, visual parity and load performance side by side.
+
+## Other files
+
+- `screenshot.png` — the screenshot shown in the top-level README, the npm and pip package pages and the AppStream metainfo.
+- `software-architecture-diagram.png` — the diagram in [Software-Architecture.md](Software-Architecture.md), drawn by `scripts/arch-diagram/build_diagram.py`.
+- `best-viewed-in-nordstjernen-badge.svg`, `best-viewed-in-nordstjernen.{svg,png,gif}`, `nordstjernen-now.{svg,png,gif}` — web badges; the top-level README shows the badge and the two GIFs.
+- `demos/selectors-2026-07-14.html` — a demo page of selector and attribute features; `scripts/pgo-build.sh` renders `demos/*.html` as part of its training run.
+- `wpt-subtests.tsv`, `wpt-runs/` — data files of [wpt-scores.md](wpt-scores.md), written by `scripts/wpt-score.sh`.

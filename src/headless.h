@@ -1,6 +1,6 @@
 /* Nordstjernen — headless engine driver for scripting / regression testing.
  * Copyright 2026 Andreas Røsdal
- * SPDX-License-Identifier: LicenseRef-NSL-1.0
+ * SPDX-License-Identifier: LicenseRef-NSL-1.0 OR GPL-3.0-or-later
  */
 
 #ifndef NS_HEADLESS_H
@@ -23,6 +23,7 @@ typedef enum ns_headless_dump {
 typedef struct ns_headless_opts {
     const char       *url;
     ns_headless_dump  dump;
+    gboolean          export_pdf;
     const char       *out_path;
     int               viewport_width;
     int               viewport_height;
@@ -34,7 +35,9 @@ typedef struct ns_headless_opts {
     const char       *inspect;
     const char       *inspect_at;
     gboolean          wpt;
+    gboolean          wpt_batch;
     int               wpt_timeout_ms;
+    gboolean          timing;
 } ns_headless_opts;
 
 unsigned ns_headless_debug_mask(const char *spec);

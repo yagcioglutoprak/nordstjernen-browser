@@ -1,5 +1,6 @@
 # Build artifacts
 /build/
+/builddir-pgo/
 /dist/
 /data/screenshots/*.png
 /obj-*/
@@ -36,11 +37,6 @@
 /release-build/
 /build-*/
 
-# iOS build artifacts: the cross-compile staging + generated Xcode project.
-/ios/.build/
-/ios/App/vendor/
-/ios/App/Nordstjernen.xcodeproj/
-/ios/sysroot/
 # Downloaded wgpu-native release blobs (headers are vendored; the library is fetched)
 /third_party/wgpu-native/dl/
 .ninja_deps
@@ -49,11 +45,14 @@ build.ninja
 compile_commands.json
 
 # Meson auto-downloaded subprojects (wrap files only are committed).
-# The default QuickJS and lexbor live in src/, not subprojects/; the
-# original QuickJS (-Dquickjs=quickjs) is fetched into subprojects/quickjs/.
 /subprojects/packagecache/
-/subprojects/ns-pango/
-/subprojects/quickjs/
+/src/quickjs-bellard/test262
+/subprojects/wgpu-native-*/
+/subprojects/simde-*/
+/subprojects/pdfjs-dist-*/
+/subprojects/wuffs-*/
+/subprojects/wasm-micro-runtime-*/
+/debian/vendor/
 
 # CMake (in case)
 CMakeCache.txt
@@ -91,3 +90,31 @@ Thumbs.db
 perf.data
 /builddir-stock/
 __pycache__/
+
+# Site benchmark captures and the Chrome-side node install
+/sitebench-out/
+/builddir-asan/
+/scripts/sitebench/node_modules/
+/scripts/sitebench/package-lock.json
+/builddir-dbg/
+
+# Signing material, credentials and local browsing data must never be committed
+*.jks
+*.keystore
+keystore.properties
+local.properties
+*.p8
+*.p12
+*.pfx
+*.key
+*.pem
+!/android/app/src/main/res/raw/cacert.pem
+*.mobileprovision
+.env
+cookies*.txt
+*.har
+*.sqlite
+*.sqlite3
+vgcore.*
+*.dmp
+sitebench-out/

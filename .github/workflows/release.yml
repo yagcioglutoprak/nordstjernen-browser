@@ -1,0 +1,293 @@
+name: release
+
+# Once an immutable release is published nothing can be attached to it. So
+# the packages are built from a pushed version tag and attached to a *draft*
+# release, which is published by hand after review. Push the tag (git push
+# origin 1.2.3) and let this workflow create the draft, or fill one that was
+# saved as a draft for the tag. A release published early is still filled
+# when GitHub reports it as not immutable.
+
+on:
+  push:
+    tags:
+      - '[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build packages and a draft release for
+        required: true
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+  NS_SAFE_BROWSING_API_KEY: ${{ secrets.NS_SAFE_BROWSING_API_KEY }}
+  NS_PACKAGER: ${{ vars.NS_PACKAGER }}
+
+jobs:
+  linux:
+    name: ${{ matrix.name }} package
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
+    timeout-minutes: 90
+
+    # A package depends on the SONAME-numbered FFmpeg libraries of the release
+    # it was built on (libavcodec61 on Debian 13, libavcodec.so.63 on Fedora 45,
+    # …), so each supported release gets its own package, built and verified
+    # against that release's own archive: the Fedora RPM is installed with dnf,
+    # which resolves its Requires against the real Fedora repositories. Ubuntu
+    # and Fedora are packaged for their current release only.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Ubuntu 26.04
+            image: ubuntu:26.04
+            distro: ubuntu
+            slug: ubuntu-26.04
+            package: deb
+          - name: Debian 13
+            image: debian:trixie
+            distro: debian
+            slug: debian-13
+            package: deb
+            portable_zip: true
+          - name: Fedora 45
+            image: fedora:45
+            distro: fedora
+            slug: fedora-45
+            package: rpm
+
+    steps:
+      - name: Install git
+        run: |
+          if command -v apt-get >/dev/null 2>&1; then
+            apt-get update -qq
+            apt-get install -y --no-install-recommends git ca-certificates
+          else
+            dnf install -y git ca-certificates
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ env.TAG }}
+
+      # Installs the build dependencies, builds, packs the zip and the native
+      # package, then installs that package in this container and runs it
+      # headless.
+      - name: Build, package and verify
+        run: bash scripts/nightly-distro-build.sh ${{ matrix.distro }}
+
+      # A tag that predates per-release file names packs every job's .deb as
+      # nordstjernen_<version>_<arch>.deb; give it the release it was built
+      # on, the way scripts/pack-deb.sh names it now, so the jobs' packages
+      # don't overwrite each other on the release. An RPM already carries its
+      # release in %{?dist} (nordstjernen-<version>-1.fc45.x86_64.rpm).
+      - name: Name the package for its distro release
+        shell: bash
+        run: |
+          shopt -s nullglob
+          tag=$(. /etc/os-release && printf '%s%s' "$ID" "$VERSION_ID")
+          for deb in dist/*.deb; do
+            case "$deb" in
+              *"_${tag}_"*) ;;
+              *) mv -v "$deb" "${deb%_*}_${tag}_${deb##*_}" ;;
+            esac
+          done
+
+      - name: Upload package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-${{ matrix.package }}-${{ matrix.slug }}
+          path: dist/*.${{ matrix.package }}
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload portable zip
+        if: matrix.portable_zip
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-zip
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  # The x86_64 AppImage, built on Debian 13: the oldest release that ships
+  # the libraries Nordstjernen needs (see meson.build), so it runs there and
+  # on anything newer. An AppImage uses the host's glibc and the libraries
+  # every desktop has (X11, Wayland, fontconfig, freetype, harfbuzz,
+  # fribidi) and bundles the rest.
+  appimage:
+    name: AppImage
+    runs-on: ubuntu-24.04
+    container: debian:trixie
+    timeout-minutes: 90
+
+    steps:
+      - name: Install git
+        run: |
+          apt-get update -qq
+          apt-get install -y --no-install-recommends git ca-certificates
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ env.TAG }}
+
+      - name: Install build dependencies
+        # dpkg-dev, file and librsvg2-* are for linuxdeploy's GTK plugin
+        # and the icon.
+        run: |
+          bash scripts/nightly-distro-build.sh debian --deps-only
+          apt-get install -y --no-install-recommends \
+            dpkg-dev file librsvg2-bin librsvg2-common shared-mime-info
+
+      - name: Build the AppImage
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          bash scripts/pack-appimage.sh
+
+      - name: Check the version and smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          images=(dist/nordstjernen-*-x86_64.AppImage)
+          if [ "${#images[@]}" -ne 1 ]; then
+            echo "::error::expected one AppImage in dist/, found ${#images[@]}"
+            exit 1
+          fi
+          want="dist/nordstjernen-${TAG}-x86_64.AppImage"
+          if [ "${images[0]}" != "$want" ]; then
+            echo "::error::built ${images[0]}, but the tag is $TAG (meson.build version differs)"
+            exit 1
+          fi
+          # The container runs as root, which the browser refuses without
+          # opt-in. A headless run is sandboxed like a tab renderer and reads
+          # no file under the home directory, so the test page is a data: URL.
+          page='data:text/html,<!doctype html><title>smoke</title><h1>AppImage smoke test</h1><p id=p>static</p><script>document.getElementById("p").textContent = "script ran: " + (1 + 2);</script>'
+          out=$(NS_ALLOW_ROOT=1 "$want" --appimage-extract-and-run --headless \
+                  --dump=text --settle-ms=500 "$page" 2>/dev/null)
+          echo "$out"
+          grep -q 'AppImage smoke test' <<<"$out"
+          grep -q 'script ran: 3' <<<"$out"
+
+      - name: Upload the AppImage
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-appimage
+          path: dist/*.AppImage
+          if-no-files-found: error
+          retention-days: 7
+
+  # The Developer ID signed, notarised and stapled .dmg. macos.yml in release
+  # mode fails on a missing secret or any signing/notarisation error instead
+  # of falling back to an ad-hoc bundle.
+  macos:
+    name: macOS package
+    uses: ./.github/workflows/macos.yml
+    with:
+      ref: ${{ inputs.tag || github.ref_name }}
+      release: true
+    secrets: inherit
+
+  # Attaches the Linux packages even when the macOS job failed, so a notary
+  # outage does not hold them back, but then fails the run: re-run the failed
+  # jobs once macOS is fixed and the .dmg joins the same draft.
+  publish:
+    name: Attach to a draft release
+    needs: [linux, macos, appimage]
+    if: ${{ !cancelled() && needs.linux.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ env.TAG }}
+          sparse-checkout: |
+            Changelog.md
+            scripts/check-no-profile-data.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Download packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: linux-*
+          merge-multiple: true
+          path: dist
+
+      - name: Download the macOS .dmg
+        if: needs.macos.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: nordstjernen-macos-*-dmg
+          merge-multiple: true
+          path: dist
+
+      - name: Release notes from the changelog
+        run: |
+          awk -v tag="$TAG" '
+            $0 == tag ":" { take = 1; getline; next }
+            take && /^[0-9]+\.[0-9]+\.[0-9]+:$/ { exit }
+            take { print }
+          ' Changelog.md > release-notes.md
+          if [ ! -s release-notes.md ]; then
+            echo "Nordstjernen $TAG" > release-notes.md
+          fi
+
+      - name: Create or fill the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          shopt -s nullglob
+          packages=(*.deb *.rpm *.zip *.AppImage *.dmg)
+          listable=(*.deb *.zip)
+          if command -v rpm >/dev/null 2>&1; then listable+=(*.rpm); fi
+          if [ ${#listable[@]} -gt 0 ]; then
+            "$GITHUB_WORKSPACE/scripts/check-no-profile-data.sh" "${listable[@]}"
+          fi
+          sha256sum -- "${packages[@]}" > SHA256SUMS
+          cat SHA256SUMS
+          if state=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
+                       --jq '"\(.draft) \(.immutable // false)"' 2>/dev/null); then
+            if [ "$state" = "false true" ]; then
+              echo "::error::Release $TAG is already published. Releases are" \
+                   "immutable here, so its packages can no longer be attached." \
+                   "Push the tag and let this workflow create the draft, then" \
+                   "publish the draft."
+              exit 1
+            fi
+            gh release upload "$TAG" "${packages[@]}" ./SHA256SUMS \
+              --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" "${packages[@]}" ./SHA256SUMS \
+              --draft --verify-tag --title "$TAG" \
+              --notes-file ../release-notes.md --repo "$GITHUB_REPOSITORY"
+          fi
+          if [ "${{ needs.appimage.result }}" != success ]; then
+            echo "::error::The AppImage job failed (${{ needs.appimage.result }});"                  "the draft has no AppImage. Fix it and re-run the failed jobs"                  "before publishing."
+            appimage_failed=1
+          fi
+          if [ "${{ needs.macos.result }}" != success ]; then
+            echo "::error::The macOS job did not produce a notarised .dmg" \
+                 "(${{ needs.macos.result }}); the draft has only the Linux" \
+                 "packages. Fix it and re-run the failed jobs before publishing."
+            exit 1
+          fi
+          [ -z "${appimage_failed:-}" ] || exit 1
+          echo "Draft release $TAG has its packages; review and publish it."

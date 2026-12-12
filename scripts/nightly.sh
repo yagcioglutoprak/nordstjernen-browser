@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Nordstjernen nightly build orchestrator. Builds, from a single Linux host,
-# a source tarball, per-distro Linux packages (debian/ubuntu/opensuse/alpine
-# via containers, in parallel), and Windows, macOS and BSD (FreeBSD/NetBSD)
+# a source tarball, per-distro Linux packages (debian/ubuntu/fedora/opensuse/
+# alpine via containers, in parallel), and Windows, macOS and BSD (FreeBSD/NetBSD)
 # builds (by driving the GitHub Actions runners, dispatched up front so
 # they run while the local container builds proceed), then collects everything
 # into $NIGHTLY_ROOT with
@@ -30,6 +30,7 @@ NIGHTLY_GH_RETRIES=${NIGHTLY_GH_RETRIES:-4}
 
 NIGHTLY_DEBIAN_IMAGE=${NIGHTLY_DEBIAN_IMAGE:-debian:trixie}
 NIGHTLY_UBUNTU_IMAGE=${NIGHTLY_UBUNTU_IMAGE:-ubuntu:26.04}
+NIGHTLY_FEDORA_IMAGE=${NIGHTLY_FEDORA_IMAGE:-fedora:45}
 NIGHTLY_OPENSUSE_IMAGE=${NIGHTLY_OPENSUSE_IMAGE:-opensuse/tumbleweed}
 NIGHTLY_ALPINE_IMAGE=${NIGHTLY_ALPINE_IMAGE:-alpine:edge}
 
@@ -43,8 +44,8 @@ usage() {
     cat <<EOF
 Usage: ./scripts/nightly.sh [options]
 
-Builds nightly artifacts for source, Linux (debian/ubuntu/opensuse/alpine via
-containers, in parallel), Windows and macOS (via GitHub Actions) into
+Builds nightly artifacts for source, Linux (debian/ubuntu/fedora/opensuse/alpine
+via containers, in parallel), Windows and macOS (via GitHub Actions) into
 \$NIGHTLY_ROOT.
 
 Options:
@@ -76,7 +77,7 @@ Environment overrides: NIGHTLY_ROOT, NIGHTLY_REF, NIGHTLY_PULL,
 NIGHTLY_PULL_BRANCH, NIGHTLY_PARALLEL, NIGHTLY_GHA_TIMEOUT,
 NIGHTLY_GHA_BRANCH, NIGHTLY_GHA_DISPATCH, NIGHTLY_DOCKER_PULL_RETRIES,
 NIGHTLY_GH_RETRIES, NS_DOCKER, the
-NIGHTLY_{DEBIAN,UBUNTU,OPENSUSE,ALPINE}_IMAGE image tags, and the WebGPU
+NIGHTLY_{DEBIAN,UBUNTU,FEDORA,OPENSUSE,ALPINE}_IMAGE image tags, and the WebGPU
 knobs NS_WEBGPU (0/1/auto) and WGPU_NATIVE_VERSION forwarded to the
 container builds.
 EOF
@@ -293,6 +294,7 @@ run_distro_builds() {
     local specs=(
         "debian:$NIGHTLY_DEBIAN_IMAGE"
         "ubuntu:$NIGHTLY_UBUNTU_IMAGE"
+        "fedora:$NIGHTLY_FEDORA_IMAGE"
         "opensuse:$NIGHTLY_OPENSUSE_IMAGE"
         "alpine:$NIGHTLY_ALPINE_IMAGE"
     )
@@ -435,7 +437,7 @@ gha_collect() {
     conclusion=$(gh run view "$rid" --json conclusion --jq '.conclusion' 2>/dev/null || echo unknown)
     local dst="$STAGEOUT/$plat"
     mkdir -p "$dst"
-    retry "$NIGHTLY_GH_RETRIES" gh run download "$rid" -D "$dst" 2>/dev/null || true
+    retry "$NIGHTLY_GH_RETRIES" gh run download "$rid" -D "$dst" -p 'nordstjernen-*' 2>/dev/null || true
     if [ "$conclusion" = success ] && has_artifacts "$dst"; then
         publish_stage "$dst" "$OUTDIR/$plat"
         ok "$key"
@@ -474,14 +476,19 @@ stage_java() {
         printf -- '----------------------------------------\n'
     } | tee "$blog"
 
+    local jsrc="$WORK/javasrc"
+    mkdir -p "$jsrc"
+    archive_to "$jsrc"
+    local jtree="$jsrc/nordstjernen-${NVERSION}"
+    if [ -d "$ROOT/subprojects/packagecache" ]; then
+        mkdir -p "$jtree/subprojects/packagecache"
+        cp -a "$ROOT/subprojects/packagecache/." "$jtree/subprojects/packagecache/"
+    fi
+
     log "Java: build native libraries (engine + JNI bridge)"
     mkdir -p "$work/stage/native"
     local nativeok=0
     if command -v "$DOCKER" >/dev/null 2>&1; then
-        local jsrc="$WORK/javanative"
-        mkdir -p "$jsrc"
-        archive_to "$jsrc"
-        local jtree="$jsrc/nordstjernen-${NVERSION}"
         if ! $DOCKER image inspect "$NIGHTLY_DEBIAN_IMAGE" >/dev/null 2>&1; then
             docker_pull "$NIGHTLY_DEBIAN_IMAGE" >> "$blog" 2>&1 || true
         fi
@@ -492,14 +499,13 @@ stage_java() {
             cp -r "$jtree/java/src/main/resources/native/." "$work/stage/native/"
             nativeok=1
         fi
-        rm -rf "$jsrc"
     fi
     if [ "$nativeok" != 1 ]; then
         log "Java: container native build unavailable; falling back to host toolchain"
         if JAVA_HOME="$jhome" BUILDDIR="$WORK/java-engine" CC="${CC:-cc}" \
-                bash "$ROOT/java/scripts/build-native.sh" >> "$blog" 2>&1 \
-           && [ -d "$ROOT/java/src/main/resources/native" ]; then
-            cp -r "$ROOT/java/src/main/resources/native/." "$work/stage/native/"
+                bash "$jtree/java/scripts/build-native.sh" >> "$blog" 2>&1 \
+           && [ -d "$jtree/java/src/main/resources/native" ]; then
+            cp -r "$jtree/java/src/main/resources/native/." "$work/stage/native/"
             nativeok=1
         fi
     fi
@@ -510,16 +516,19 @@ stage_java() {
     fi
     log "Java: javac"
     if ! "$jhome/bin/javac" -d "$work/classes" \
-            $(find "$ROOT/java/src/main/java" -name '*.java') >> "$blog" 2>&1; then
+            $(find "$jtree/java/src/main/java" -name '*.java') >> "$blog" 2>&1; then
         dump_tail "$blog"
         java_fail "javac failed"
         return
     fi
 
     cp -r "$work/classes/." "$work/stage/"
-    if [ -d "$ROOT/java/src/main/resources/org" ]; then
-        cp -r "$ROOT/java/src/main/resources/org" "$work/stage/"
+    if [ -d "$jtree/java/src/main/resources/org" ]; then
+        cp -r "$jtree/java/src/main/resources/org" "$work/stage/"
     fi
+    mkdir -p "$work/stage/META-INF"
+    cp "$jtree/License.md" "$jtree/COPYING" "$jtree/THIRD-PARTY-LICENSES.md" \
+        "$work/stage/META-INF/"
     printf 'Automatic-Module-Name: org.nordstjernen\nEnable-Native-Access: ALL-UNNAMED\nMain-Class: org.nordstjernen.app.Browser\nImplementation-Title: Nordstjernen\nImplementation-Version: %s\n' \
         "$MESON_VERSION" > "$work/mf.txt"
 
@@ -528,7 +537,7 @@ stage_java() {
     if ! "$jhome/bin/jar" --create --file "$dst/${base}.jar" \
              --manifest "$work/mf.txt" -C "$work/stage" . >> "$blog" 2>&1 \
        || ! "$jhome/bin/jar" --create --file "$dst/${base}-sources.jar" \
-             -C "$ROOT/java/src/main/java" . >> "$blog" 2>&1; then
+             -C "$jtree/java/src/main/java" . >> "$blog" 2>&1; then
         dump_tail "$blog"
         rm -f "$dst"/*.jar
         java_fail "jar failed"
@@ -537,7 +546,7 @@ stage_java() {
 
     log "Java: javadoc"
     if "$jhome/bin/javadoc" -quiet -Xdoclint:none -d "$work/doc" \
-            -sourcepath "$ROOT/java/src/main/java" org.nordstjernen >> "$blog" 2>&1; then
+            -sourcepath "$jtree/java/src/main/java" org.nordstjernen >> "$blog" 2>&1; then
         "$jhome/bin/jar" --create --file "$dst/${base}-javadoc.jar" -C "$work/doc" . >> "$blog" 2>&1 || true
         rm -rf "$dst/apidocs"
         cp -r "$work/doc" "$dst/apidocs"
@@ -594,6 +603,7 @@ stage_stable_links() {
     link_stable nordstjernen-macos-arm64         'macos/*/nordstjernen'
     link_stable nordstjernen-debian-amd64.deb    'linux/debian/*.deb'
     link_stable nordstjernen-ubuntu-amd64.deb    'linux/ubuntu/*.deb'
+    link_stable nordstjernen-fedora-x86_64.rpm   'linux/fedora/*.rpm'
     link_stable nordstjernen-opensuse-x86_64.rpm 'linux/opensuse/*.rpm'
     link_stable nordstjernen-linux-x86_64.zip    'linux/ubuntu/*-linux-x86_64.zip' \
                                                  'linux/debian/*-linux-x86_64.zip' \
@@ -628,12 +638,13 @@ if [ "$DO_DOCKER" = 1 ]; then
     else
         fail "linux-debian" "$DOCKER not found"
         fail "linux-ubuntu" "$DOCKER not found"
+        fail "linux-fedora" "$DOCKER not found"
         fail "linux-opensuse" "$DOCKER not found"
         fail "linux-alpine" "$DOCKER not found"
     fi
 else
-    skip "linux-debian"; skip "linux-ubuntu"; skip "linux-opensuse"
-    skip "linux-alpine"
+    skip "linux-debian"; skip "linux-ubuntu"; skip "linux-fedora"
+    skip "linux-opensuse"; skip "linux-alpine"
 fi
 
 if [ "$DO_GHA" = 1 ]; then

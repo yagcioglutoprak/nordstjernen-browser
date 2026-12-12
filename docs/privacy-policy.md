@@ -15,7 +15,9 @@ other store fronts ask for the same URL.
 Nordstjernen collects nothing. The browser has no telemetry, no
 crash reporting, no update pinger, no analytics, no accounts, and no
 "studies" infrastructure. It never phones home — the Nordstjernen
-project operates no server that the browser talks to.
+project operates no server that the browser talks to. The only
+third-party service it contacts on its own is Google Safe Browsing,
+described below.
 
 ## Data the browser stores on your device
 
@@ -33,11 +35,18 @@ directory.
 Nordstjernen connects only to the sites you visit: the address you
 type, the links you click, and the resources those pages reference.
 Text typed into the search box is sent to your configured search
-engine (DuckDuckGo Lite by default, changeable in settings).
-Clicking a media overlay hands the media URL to your system's
-external player. There are no background connections, prefetch
-services, safe-browsing lookups, or other third-party services
-built in.
+engine (Google by default, changeable in settings).
+The one background service is Google Safe Browsing, which is on by
+default and can be switched off in Settings ("Block dangerous sites").
+The browser downloads Google's lists of hash prefixes of known phishing
+and malware addresses, about every 30 minutes, and checks each page
+against them on your device. Only when an address matches a prefix
+does it ask Google for the matching full hashes, sending that 4-byte
+prefix and never the address itself. No cookies or account
+information go with these requests, but Google sees your IP address,
+as it would for any connection. Google's own privacy policy covers
+the data it receives. There are no prefetch services or other
+third-party services built in.
 
 Websites you visit receive the information any browser sends them
 (your IP address, requested URLs, cookies they set) and are governed
@@ -47,16 +56,16 @@ by their own privacy policies.
 
 To help you exercise your rights under laws such as the California
 Consumer Privacy Act (CCPA/CPRA) and similar US state statutes,
-Nordstjernen sends a Global Privacy Control signal by default — the
+Nordstjernen can send a Global Privacy Control signal (the
 `Sec-GPC: 1` request header and the `navigator.globalPrivacyControl`
-property — which many jurisdictions treat as a legally binding request
-to opt out of the sale or sharing of your personal information. It also
-sends the legacy Do Not Track signal (`DNT: 1` and
-`navigator.doNotTrack`) by default. Both signals are independently
-toggleable in Settings. Honouring these signals is the responsibility
-of the websites that receive them.
+property), which many jurisdictions treat as a legally binding request
+to opt out of the sale or sharing of your personal information. It can
+also send the legacy Do Not Track signal (`DNT: 1` and
+`navigator.doNotTrack`). Both signals are off by default, as in other
+mainstream browsers, and each can be turned on in Settings. Honouring
+these signals is the responsibility of the websites that receive them.
 
-By default Nordstjernen also blocks third-party cookies, strips common
+By default Nordstjernen blocks third-party cookies, strips common
 tracking parameters from URLs, upgrades connections to HTTPS, and coarsens
 script-visible high-resolution timers (such as `performance.now()`) to
 limit timing-based fingerprinting and side-channel attacks.

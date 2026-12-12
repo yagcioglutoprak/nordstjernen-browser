@@ -1,15 +1,97 @@
 /* Nordstjernen — curl-free network helpers shared by the engine and the
  * thin browser shells: Accept-Language, search-URL building, proxy masking. */
 
-#include "net.h"
+#include "netutil.h"
 #include "config.h"
 
+#include <gio/gio.h>
 #include <glib/gstdio.h>
 #include <string.h>
+#include <libpsl.h>
 
 #ifdef G_OS_WIN32
 #include <windows.h>
 #endif
+
+gboolean
+ns_host_is_loopback(const char *host)
+{
+    if (!host || !*host) return FALSE;
+    size_t len = strlen(host);
+    if (g_ascii_strcasecmp(host, "localhost") == 0 ||
+        (len > 10 && g_ascii_strcasecmp(host + len - 10, ".localhost") == 0))
+        return TRUE;
+    g_autofree char *literal = host[0] == '[' && host[len - 1] == ']'
+        ? g_strndup(host + 1, len - 2) : g_strdup(host);
+    GInetAddress *addr = g_inet_address_new_from_string(literal);
+    if (!addr) return FALSE;
+    gboolean loopback = g_inet_address_get_is_loopback(addr);
+    g_object_unref(addr);
+    return loopback;
+}
+
+static gboolean
+url_has_scheme(const char *url, const char *scheme)
+{
+    return g_ascii_strncasecmp(url, scheme, strlen(scheme)) == 0;
+}
+
+static char *
+process_site_of_about(const char *url)
+{
+    gsize page = strcspn(url, "?#");
+    if (page == strlen("about:") ||
+        (page == strlen("about:blank") && url_has_scheme(url, "about:blank")) ||
+        (page == strlen("about:srcdoc") && url_has_scheme(url, "about:srcdoc")))
+        return NULL;
+    return g_ascii_strdown(url, (gssize)page);
+}
+
+static char *
+process_site_host(const char *host)
+{
+    g_autofree char *lower = g_ascii_strdown(host, -1);
+    gsize len = strlen(lower);
+    if (len > 1 && lower[len - 1] == '.') lower[len - 1] = '\0';
+    if (lower[0] == '[' || g_hostname_is_ip_address(lower))
+        return g_steal_pointer(&lower);
+    const psl_ctx_t *psl = psl_builtin();
+    const char *reg = psl ? psl_registrable_domain(psl, lower) : NULL;
+    return reg && *reg ? g_strdup(reg) : g_steal_pointer(&lower);
+}
+
+char *
+ns_url_process_site(const char *url)
+{
+    if (!url || !*url) return NULL;
+    if (url_has_scheme(url, "view-source:"))
+        return ns_url_process_site(url + strlen("view-source:"));
+    if (url_has_scheme(url, "blob:"))
+        return ns_url_process_site(url + strlen("blob:"));
+    if (url_has_scheme(url, "data:") || url_has_scheme(url, "javascript:"))
+        return NULL;
+    if (url_has_scheme(url, "about:"))
+        return process_site_of_about(url);
+    if (url_has_scheme(url, "file:"))
+        return g_strdup("file:");
+    GUri *uri = g_uri_parse(url, G_URI_FLAGS_ENCODED, NULL);
+    if (!uri) return NULL;
+    const char *scheme = g_uri_get_scheme(uri);
+    const char *host = g_uri_get_host(uri);
+    char *site = NULL;
+    if (scheme && host && *host) {
+        g_autofree char *lscheme = g_ascii_strdown(scheme, -1);
+        g_autofree char *lhost = process_site_host(host);
+        gboolean v6 = strchr(lhost, ':') != NULL && lhost[0] != '[';
+        site = g_strdup_printf("%s://%s%s%s", lscheme, v6 ? "[" : "", lhost,
+                               v6 ? "]" : "");
+    } else if (scheme) {
+        g_autofree char *lscheme = g_ascii_strdown(scheme, -1);
+        site = g_strconcat(lscheme, ":", NULL);
+    }
+    g_uri_unref(uri);
+    return site;
+}
 
 static char *
 build_accept_language_from_locales(void)
@@ -172,7 +254,7 @@ ns_search_url_for(const char *query)
 {
     const ns_config *cfg = ns_config_get();
     const char *engine = (cfg && cfg->search_engine && *cfg->search_engine)
-        ? cfg->search_engine : "https://lite.duckduckgo.com/lite/?q=%s";
+        ? cfg->search_engine : NS_DEFAULT_SEARCH_ENGINE;
     char *enc = g_uri_escape_string(query ? query : "", NULL, TRUE);
     const char *pct = strstr(engine, "%s");
     char *out;
@@ -184,6 +266,41 @@ ns_search_url_for(const char *query)
         out = g_strconcat(engine, enc, NULL);
     }
     g_free(enc);
+    return out;
+}
+
+char *
+ns_search_engine_name(void)
+{
+    static const struct { const char *site, *name; } known[] = {
+        { "google.com", "Google" },       { "duckduckgo.com", "DuckDuckGo" },
+        { "startpage.com", "Startpage" }, { "bing.com", "Bing" },
+        { "brave.com", "Brave" },         { "wikipedia.org", "Wikipedia" },
+        { "liamprosser77.github.io", "GronnFalk" },
+    };
+    const ns_config *cfg = ns_config_get();
+    const char *engine = (cfg && cfg->search_engine && *cfg->search_engine)
+        ? cfg->search_engine : NS_DEFAULT_SEARCH_ENGINE;
+    GUri *uri = g_uri_parse(engine, G_URI_FLAGS_PARSE_RELAXED |
+                                    G_URI_FLAGS_ENCODED, NULL);
+    const char *host = uri ? g_uri_get_host(uri) : NULL;
+    if (!host || !*host) {
+        if (uri) g_uri_unref(uri);
+        return NULL;
+    }
+    char *lower = g_ascii_strdown(host, -1);
+    g_uri_unref(uri);
+    const psl_ctx_t *psl = psl_builtin();
+    const char *site = psl ? psl_registrable_domain(psl, lower) : NULL;
+    char *out = g_strdup(site && *site ? site : lower);
+    for (gsize i = 0; i < G_N_ELEMENTS(known); i++) {
+        if (g_str_equal(out, known[i].site)) {
+            g_free(out);
+            out = g_strdup(known[i].name);
+            break;
+        }
+    }
+    g_free(lower);
     return out;
 }
 

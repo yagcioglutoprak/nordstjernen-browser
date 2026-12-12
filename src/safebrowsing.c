@@ -1,22 +1,24 @@
-/* Nordstjernen — local phishing/malware blocklist and warning interstitial. */
+/* Nordstjernen — phishing/malware checks (local list and Google Safe Browsing) and warning interstitial. */
 
-#define _GNU_SOURCE
+#define _GNU_SOURCE 1
 #include "safebrowsing.h"
+#include "safebrowsing_google.h"
+#include "config.h"
+#include "net.h"
+#include "about_style.h"
 
 #include <string.h>
 
 #include <openssl/evp.h>
 
-#ifdef G_OS_WIN32
-#include <windows.h>
-#elif defined(__APPLE__)
-#include <mach-o/dyld.h>
-#include <stdlib.h>
-#endif
-
+static GMutex      g_lock;
 static GHashTable *g_blocked;
 static GHashTable *g_allow;
 static gboolean    g_loaded;
+static gint        g_checks;
+static gint        g_local_blocks;
+
+static gboolean ns_safebrowsing_blocked_locked(const char *host);
 
 static char *
 host_sha256_hex(const char *host)
@@ -58,46 +60,6 @@ load_file(const char *path)
     g_free(contents);
 }
 
-static char *
-self_exe_dir(void)
-{
-#ifdef G_OS_WIN32
-    DWORD cap = MAX_PATH;
-    wchar_t *buf = g_new(wchar_t, cap);
-    DWORD n = GetModuleFileNameW(NULL, buf, cap);
-    while (n >= cap && cap < 32768) {
-        cap *= 2;
-        buf = g_renew(wchar_t, buf, cap);
-        n = GetModuleFileNameW(NULL, buf, cap);
-    }
-    char *utf8 = NULL;
-    if (n > 0 && n < cap)
-        utf8 = g_utf16_to_utf8((gunichar2 *)buf, -1, NULL, NULL, NULL);
-    g_free(buf);
-    if (!utf8) return NULL;
-    char *dir = g_path_get_dirname(utf8);
-    g_free(utf8);
-    return dir;
-#elif defined(__APPLE__)
-    uint32_t size = 0;
-    _NSGetExecutablePath(NULL, &size);
-    if (size == 0 || size > 32768) return NULL;
-    char *raw = g_malloc(size);
-    if (_NSGetExecutablePath(raw, &size) != 0) { g_free(raw); return NULL; }
-    char *real = realpath(raw, NULL);
-    char *dir = g_path_get_dirname(real ? real : raw);
-    free(real);
-    g_free(raw);
-    return dir;
-#else
-    char *exe = g_file_read_link("/proc/self/exe", NULL);
-    if (!exe) return NULL;
-    char *dir = g_path_get_dirname(exe);
-    g_free(exe);
-    return dir;
-#endif
-}
-
 static gboolean
 load_bundled(void)
 {
@@ -110,7 +72,7 @@ load_bundled(void)
         "../../data/safebrowsing.list",
         "../../../data/safebrowsing.list",
     };
-    char *dir = self_exe_dir();
+    char *dir = ns_net_exe_dir();
     if (dir) {
         for (gsize i = 0; i < G_N_ELEMENTS(rel); i++) {
             char *path = g_build_filename(dir, rel[i], NULL);
@@ -158,15 +120,73 @@ ns_safebrowsing_allow_host(const char *host)
 {
     if (!host || !*host)
         return;
+    g_mutex_lock(&g_lock);
     ensure_loaded();
     g_hash_table_add(g_allow, g_ascii_strdown(host, -1));
+    g_mutex_unlock(&g_lock);
 }
 
 gboolean
 ns_safebrowsing_blocked(const char *host)
 {
-    if (!host || !*host)
+    const ns_config *cfg = ns_config_get();
+    if (!host || !*host || (cfg && !cfg->safe_browsing))
         return FALSE;
+    g_mutex_lock(&g_lock);
+    gboolean hit = ns_safebrowsing_blocked_locked(host);
+    g_mutex_unlock(&g_lock);
+    return hit;
+}
+
+static gboolean
+ns_safebrowsing_host_allowed(const char *host)
+{
+    char *low = g_ascii_strdown(host, -1);
+    for (gsize ln = strlen(low); ln > 0 && low[ln - 1] == '.'; ln--)
+        low[ln - 1] = '\0';
+    g_mutex_lock(&g_lock);
+    ensure_loaded();
+    gboolean allowed = g_hash_table_contains(g_allow, low);
+    g_mutex_unlock(&g_lock);
+    g_free(low);
+    return allowed;
+}
+
+ns_sb_verdict
+ns_safebrowsing_check_url(const char *url)
+{
+    const ns_config *cfg = ns_config_get();
+    if (!url || (cfg && !cfg->safe_browsing))
+        return NS_SB_SAFE;
+    g_autofree char *host = ns_url_host_from(url);
+    if (!host || !*host || ns_safebrowsing_host_allowed(host))
+        return NS_SB_SAFE;
+    g_atomic_int_inc(&g_checks);
+    if (ns_safebrowsing_blocked(host)) {
+        g_atomic_int_inc(&g_local_blocks);
+        return NS_SB_LOCAL_LIST;
+    }
+    return ns_sbg_check_url(url);
+}
+
+void
+ns_safebrowsing_get_stats(ns_sb_stats *out)
+{
+    memset(out, 0, sizeof *out);
+    const ns_config *cfg = ns_config_get();
+    out->enabled = !cfg || cfg->safe_browsing;
+    g_mutex_lock(&g_lock);
+    ensure_loaded();
+    out->local_hosts = g_hash_table_size(g_blocked);
+    g_mutex_unlock(&g_lock);
+    out->checks = (guint)g_atomic_int_get(&g_checks);
+    out->local_blocks = (guint)g_atomic_int_get(&g_local_blocks);
+    ns_sbg_get_stats(out);
+}
+
+static gboolean
+ns_safebrowsing_blocked_locked(const char *host)
+{
     ensure_loaded();
     if (g_hash_table_size(g_blocked) == 0)
         return FALSE;
@@ -190,63 +210,148 @@ ns_safebrowsing_blocked(const char *host)
     return hit;
 }
 
-char *
-ns_safebrowsing_interstitial(const char *url, const char *host)
+static const char *
+interstitial_heading(ns_sb_verdict verdict)
 {
-    char *esc_url = g_markup_escape_text(url && *url ? url : "", -1);
+    switch (verdict) {
+    case NS_SB_SOCIAL_ENGINEERING:
+        return "Deceptive site ahead";
+    case NS_SB_UNWANTED_SOFTWARE:
+        return "Site ahead offers harmful programs";
+    case NS_SB_INSECURE_HTTP:
+        return "This site does not support a secure connection";
+    default:
+        return "Dangerous site ahead";
+    }
+}
+
+static const char *
+interstitial_summary(ns_sb_verdict verdict)
+{
+    switch (verdict) {
+    case NS_SB_SOCIAL_ENGINEERING:
+        return "This site is known for phishing. It may pretend to be a site "
+               "you trust to get your passwords, payment details or other "
+               "personal information.";
+    case NS_SB_MALWARE:
+        return "This site is known to spread malware. Visiting it may install "
+               "programs that steal or damage the information on your device.";
+    case NS_SB_UNWANTED_SOFTWARE:
+        return "This site is known to push unwanted software. It may try to "
+               "get you to install programs that change your browser or slow "
+               "down your device.";
+    case NS_SB_INSECURE_HTTP:
+        return "Nordstjernen tried HTTPS first and the site did not answer. "
+               "Over plain HTTP, anyone on the network between you and the "
+               "site can read or change what you send and receive.";
+    default:
+        return "This site is on Nordstjernen\xe2\x80\x99s list of known "
+               "phishing and malware sites. It may try to steal passwords or "
+               "payment details, or install harmful software.";
+    }
+}
+
+static const char *
+interstitial_details(ns_sb_verdict verdict)
+{
+    if (verdict == NS_SB_INSECURE_HTTP)
+        return "<p>Continue only if you do not enter passwords, payment "
+               "details or other private information on this site. The "
+               "choice lasts until this tab is closed. The warning belongs "
+               "to the HTTPS-First setting.</p>";
+    if (verdict == NS_SB_LOCAL_LIST)
+        return "<p>This check runs on your device against a local list. "
+               "Nothing about this page was sent anywhere.</p>";
+    return "<p>Google Safe Browsing lists this site as unsafe. Nordstjernen "
+           "checks addresses against a list kept on your device and only asks "
+           "Google about a short, anonymous fragment of a hash of the address, "
+           "never the address itself.</p>"
+           "<p>Advisory provided by Google. <a href=\""
+           "https://developers.google.com/safe-browsing/v4/advisory\">"
+           "About Safe Browsing advisories</a></p>";
+}
+
+static const char *
+interstitial_title(ns_sb_verdict verdict)
+{
+    return verdict == NS_SB_INSECURE_HTTP ? "Connection not secure"
+                                          : "Dangerous site";
+}
+
+static const char *
+interstitial_continue_label(ns_sb_verdict verdict)
+{
+    return verdict == NS_SB_INSECURE_HTTP ? "Continue to the HTTP site"
+                                          : "Visit this unsafe site";
+}
+
+static const char *
+interstitial_back_label(ns_sb_verdict verdict)
+{
+    return verdict == NS_SB_INSECURE_HTTP ? "Go back" : "Back to safety";
+}
+
+char *
+ns_safebrowsing_interstitial(const char *url, const char *host,
+                             ns_sb_verdict verdict)
+{
     char *esc_host = g_markup_escape_text(host && *host ? host : "", -1);
     char *continue_href = g_strconcat(NS_UNSAFE_CONTINUE_SCHEME,
                                       url ? url : "", NULL);
     char *esc_continue = g_markup_escape_text(continue_href, -1);
     g_free(continue_href);
 
-    char *html = g_strdup_printf(
-        "<!doctype html><html><head><meta charset=\"utf-8\">"
-        "<title>Security warning — Nordstjernen</title><style>"
-        "body{font-family:system-ui,-apple-system,\"Segoe UI\",Helvetica,"
-        "Arial,sans-serif;background:#7a1212;color:#1b1b22;margin:0;padding:0;"
-        "min-height:100vh;display:flex;align-items:center;justify-content:center}"
-        ".card{background:#fff;border:1px solid #e3e3e8;border-top:6px solid "
-        "#c0271c;border-radius:10px;box-shadow:0 6px 30px rgba(0,0,0,0.25);"
-        "padding:36px 40px;max-width:640px;margin:32px 16px;line-height:1.5}"
-        ".icon{font-size:52px;line-height:1;margin-bottom:14px}"
-        "h1{font-size:23px;margin:0 0 12px 0;color:#a01b12}"
-        "p.summary{font-size:16px;color:#33333d;margin:0 0 16px 0}"
-        ".host{font-family:ui-monospace,\"SF Mono\",Menlo,Consolas,monospace;"
-        "background:#fbeeec;border:1px solid #f0cfcb;border-radius:6px;"
-        "padding:8px 12px;font-size:14px;color:#a01b12;font-weight:600;"
-        "overflow-wrap:anywhere;margin:0 0 18px 0}"
-        ".actions{display:flex;gap:10px;flex-wrap:wrap}"
-        ".btn{display:inline-block;padding:10px 18px;border-radius:6px;"
-        "text-decoration:none;font-size:14px;font-weight:600;"
-        "border:1px solid transparent;font-family:inherit}"
-        ".btn.primary{background:#2f7d36;color:#fff;border-color:#2f7d36}"
-        ".btn.primary:hover{background:#286b2e}"
-        ".btn.danger{background:#fff;color:#a01b12;border-color:#e0b6b2}"
-        ".btn.danger:hover{background:#fbeeec}"
-        ".tips{margin-top:24px;padding-top:18px;border-top:1px solid #ececf0;"
-        "color:#555;font-size:13px}"
-        "</style></head><body><div class=\"card\">"
-        "<div class=\"icon\">\xe2\x9a\xa0\xef\xb8\x8f</div>"
-        "<h1>Deceptive site ahead</h1>"
-        "<p class=\"summary\">Nordstjernen blocked this page because the site "
-        "below is on your local list of known phishing or malware hosts. "
-        "Attackers there may try to trick you into revealing passwords or "
-        "payment details, or to install harmful software.</p>"
-        "<p class=\"host\">%s</p>"
+    char *html = g_strconcat(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+        "<meta name=\"color-scheme\" content=\"light dark\">"
+        "<title>", interstitial_title(verdict), "</title>" NS_ABOUT_ICON_DANGER
+        "<style>" NS_ABOUT_BASE_CSS
+        "html,body{background:#a3201a}"
+        "body{display:flex;align-items:center;justify-content:center;"
+        "min-height:100vh;padding:32px 18px}"
+        ".card{width:100%;max-width:600px;padding:36px 38px 30px}"
+        ".btn.primary{background:var(--danger);color:#fff}"
+        ".icon{display:flex;align-items:center;justify-content:center;"
+        "width:64px;height:64px;margin-bottom:20px;border-radius:20px;"
+        "background:rgba(198,47,58,.12);color:var(--danger)}"
+        "h1{margin:0 0 10px;font-size:24px;letter-spacing:-.01em;"
+        "line-height:1.25}"
+        "p.summary{margin:0 0 20px;color:var(--muted);font-size:15.5px}"
+        ".host{display:inline-block;margin:0 0 22px;padding:6px 12px;"
+        "border-radius:8px;background:rgba(198,47,58,.08);"
+        "color:var(--danger);font-family:var(--mono);font-size:13px;"
+        "overflow-wrap:anywhere}"
+        ".actions{display:flex;flex-wrap:wrap;gap:10px}"
+        "details{margin-top:26px;padding-top:18px;"
+        "border-top:1px solid var(--line);color:var(--muted);"
+        "font-size:13.5px}"
+        "details p{margin:8px 0 14px}"
+        "@media (prefers-color-scheme:dark){html,body{background:#4a1210}"
+        ".btn.primary{color:#2a0607}"
+        ".icon{background:rgba(255,107,116,.14)}"
+        ".host{background:rgba(255,107,116,.1)}"
+        ".card{background:#241618;border-color:rgba(255,107,116,.18)}}"
+        "</style></head><body><main class=\"card\">"
+        "<div class=\"icon\"><svg width=\"30\" height=\"30\" "
+        "viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" "
+        "stroke-width=\"1.4\" stroke-linecap=\"round\" "
+        "stroke-linejoin=\"round\"><path d=\"M8 1.75 13.25 3.75v4c0 "
+        "3.25-2.25 5.5-5.25 6.5-3-1-5.25-3.25-5.25-6.5v-4z\"/>"
+        "<path d=\"M8 5.25v3.25M8 10.6v.1\"/></svg></div>"
+        "<h1>", interstitial_heading(verdict), "</h1>"
+        "<p class=\"summary\">", interstitial_summary(verdict), "</p>"
+        "<p class=\"host\">", esc_host, "</p>"
         "<div class=\"actions\">"
-        "<a class=\"btn primary\" href=\"about:start\">Back to safety</a>"
-        "<a class=\"btn danger\" href=\"%s\">Continue anyway "
-        "(not recommended)</a>"
+        "<a class=\"btn primary\" href=\"" NS_SB_BACK_URL "\">",
+        interstitial_back_label(verdict), "</a>"
         "</div>"
-        "<div class=\"tips\">This check runs entirely on your device against a "
-        "local list — nothing about the page you visited was sent anywhere. "
-        "The blocked address was <span style=\"font-family:ui-monospace,"
-        "monospace;overflow-wrap:anywhere\">%s</span>.</div>"
-        "</div></body></html>",
-        esc_host, esc_continue, esc_url);
+        "<details><summary>Details</summary>",
+        interstitial_details(verdict),
+        "<a class=\"btn danger\" href=\"", esc_continue,
+        "\">", interstitial_continue_label(verdict), "</a>"
+        "</details>"
+        "</main></body></html>", NULL);
 
-    g_free(esc_url);
     g_free(esc_host);
     g_free(esc_continue);
     return html;

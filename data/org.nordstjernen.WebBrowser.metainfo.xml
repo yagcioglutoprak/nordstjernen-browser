@@ -3,8 +3,8 @@
 <component type="desktop-application">
   <id>org.nordstjernen.WebBrowser</id>
   <metadata_license>CC0-1.0</metadata_license>
-  <project_license>LicenseRef-NSL-1.0</project_license>
-  <name>Nordstjernen</name>
+  <project_license>LicenseRef-NSL-1.0 OR GPL-3.0-or-later</project_license>
+  <name>Nordstjernen Web Browser</name>
   <summary>A small, hand-written web browser</summary>
   <developer id="org.nordstjernen">
     <name>Andreas Røsdal</name>
@@ -12,7 +12,7 @@
 
   <description>
     <p>
-      Nordstjernen is a clean-room web browser written from scratch in C,
+      Nordstjernen is a clean-room web browser written in C,
       with a GTK 4 user interface and a libcurl network stack. It is built
       to be small, secure, and readable by a single person end to end.
     </p>
@@ -29,13 +29,13 @@
   <launchable type="desktop-id">org.nordstjernen.WebBrowser.desktop</launchable>
 
   <url type="homepage">https://nordstjernen.org</url>
-  <url type="bugtracker">https://github.com/nordstjernen-web/nordstjernen-browser/issues</url>
-  <url type="vcs-browser">https://github.com/nordstjernen-web/nordstjernen-browser</url>
+  <url type="bugtracker">https://github.com/nordstjernen-web/nordstjernen-sol-browser/issues</url>
+  <url type="vcs-browser">https://github.com/nordstjernen-web/nordstjernen-sol-browser</url>
 
   <screenshots>
     <screenshot type="default">
       <caption>The Nordstjernen start page</caption>
-      <image>https://raw.githubusercontent.com/nordstjernen-web/nordstjernen-browser/main/docs/screenshot.png</image>
+      <image>https://raw.githubusercontent.com/nordstjernen-web/nordstjernen-sol-browser/main/docs/screenshot.png</image>
     </screenshot>
   </screenshots>
 
@@ -60,6 +60,330 @@
   </branding>
 
   <releases>
+    <release version="1.0.56" date="2026-12-10">
+      <description>
+        <p>Security, memory and web-platform-tests release.</p>
+        <ul>
+          <li>Many security fixes for frames, extensions, forms, fetch, media and the renderer sandbox.</li>
+          <li>Pages use less memory and show sooner, and many memory leaks in the JavaScript engine are fixed.</li>
+          <li>Crash and hang fixes found by running the full web-platform-tests suite, and a more complete WebDriver server.</li>
+          <li>Text: line wrapping from Pango 1.59.0, and double and wavy underlines and overlines.</li>
+          <li>Web fonts are rendered from memory, and positioned elements stay in place in scrolled boxes.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.0.55" date="2026-12-06">
+      <description>
+        <p>Games, WebGL and extensions release.</p>
+        <ul>
+          <li>Security fixes for script running across frames and origins.</li>
+          <li>WebGL and 2D canvases can be drawn from a worker through OffscreenCanvas, and more WebGL extensions and shaders work.</li>
+          <li>More browser games play, and a crash while pages load is fixed.</li>
+          <li>Extensions: a background host, a toolbar button and menu, and network blocking for content blockers.</li>
+          <li>Forms: typed date and time inputs, and the caret stays in place in fields that reformat as you type.</li>
+          <li>Layout fixes for sticky positioning, flexbox, aspect ratio and generated content.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.0.54" date="2026-12-03">
+      <description>
+        <p>Security, JavaScript and media release.</p>
+        <ul>
+          <li>Security fixes for shared WebAssembly memory, SVG animation, sandboxed iframes, cross-origin isolation, CORS preflights and cached cross-origin resources.</li>
+          <li>The macOS renderer sandbox is tighter, and the Android browser opens only http and https URLs from other apps.</li>
+          <li>WebGL 2 and operating-system video decoding check sizes before copying pixels and frames.</li>
+          <li>JavaScript: a newer QuickJS with a faster Map and Set, and Intl, Temporal and date parsing know more time zones and formats.</li>
+          <li>Faster painting of positioned boxes, small-caps text, and list markers in the list item's own font.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.0.53" date="2026-11-30">
+      <description>
+        <p>Performance, layout, forms and stability release.</p>
+        <ul>
+          <li>Pages paint their first frame sooner: font matching is faster, and web components share one parsed copy of the same shadow stylesheet.</li>
+          <li>Fixes a startup crash on Wayland compositors offering linux-dmabuf version 6, and a tab crash on canvas paths far outside the canvas.</li>
+          <li>Date fields have a calendar, date and time inputs show their value, and progress bars and meters take their CSS size.</li>
+          <li>Layout fixes for multi-column text, tables, quirks mode, text decoration, summary lines and CSS namespace selectors.</li>
+          <li>IndexedDB passes more web-platform-tests, and a new --kiosk option opens a chromeless window.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.0.52" date="2026-11-28">
+      <description>
+        <p>Security, media, layout and performance release.</p>
+        <ul>
+          <li>Security fixes for cross-origin frames: reading a framed document, realms of removed frames, window proxies and external SVG references.</li>
+          <li>Video sound and picture stay in step, playback continues while the window is hidden, and AAC audio plays correctly on Linux.</li>
+          <li>Layout fixes for generated content and counters, positioned boxes, auto-sized iframes and table cells.</li>
+          <li>Speedometer 3.1 runs faster, and stylesheets pick their character encoding more reliably.</li>
+          <li>QuickJS and minimp3 move to newer upstream versions.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.0.51" date="2026-11-23">
+      <description>
+        <p>CSS, layout, WebAssembly and security release.</p>
+        <ul>
+          <li>CSS Typed OM: style values as typed objects through attributeStyleMap, computedStyleMap() and CSS.px(), with stricter CSS value validation.</li>
+          <li>Grid, flex and aspect-ratio layout match other browsers in many more cases, and huge sizes no longer break layout.</li>
+          <li>WebAssembly threads, shared memory and exception handling, on the WAMR 2.4.6 security release.</li>
+          <li>Canvas layers, in-page drag and drop, CSS module scripts, service worker interfaces and PDF export.</li>
+          <li>Security fixes, among them WebGL memory, loopback address checks, cross-origin frames and Web Audio bounds.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.0.50" date="2026-11-20">
+      <description>
+        <p>HTML parser, CSS, security and interface release.</p>
+        <ul>
+          <li>Pages are parsed while they download by a faster HTML parser with no quadratic paths, and a DOM node takes a third less memory.</li>
+          <li>CSS gains @counter-style, flow-relative floats and margins, env() everywhere, and sticky boxes, inline-blocks and SVG text are placed like other browsers.</li>
+          <li>Many security fixes, among them cross-origin pixel reads, WebGL bounds checks, WebSocket handshakes and the page referrer policy.</li>
+          <li>VP9 and AV1 video decode on the GPU on Windows and macOS, and WebGL works with more Windows OpenGL drivers.</li>
+          <li>A new animated logo, a larger start page, and a right-click menu that always opens at full size.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.0.49" date="2026-11-16">
+      <description>
+        <p>Layout, rendering, audio and packaging release.</p>
+        <ul>
+          <li>Floats are placed like other browsers: beside inline content without breaking the line, clear of other floats over their whole height, and next to narrow overflow-hidden boxes.</li>
+          <li>Scaled images keep sharp edges, filtered translucent elements no longer show blocky steps, and the default page background is pure white.</li>
+          <li>Audio uses SDL3, and sound plays again in the Microsoft Store package.</li>
+          <li>The .deb and .rpm packages include the PDF viewer and UI translations, the toolbar logo is back, and NetBSD builds and runs JavaScript again.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.0.48" date="2026-11-15">
+      <description>
+        <p>PDF viewer, JavaScript engine and memory release.</p>
+        <ul>
+          <li>Local PDF files open in the viewer, and Japanese, Chinese and Korean text in PDFs renders using PDF.js's own CMaps and fonts.</li>
+          <li>Text fields place the caret where they are clicked and allow selecting text inside them.</li>
+          <li>The browser follows the system's reduce-motion setting, and about:start and about:nordstjernen follow the system colour scheme.</li>
+          <li>Fixes to postMessage, iframe scripts and realms, regular expressions, WeakMap collection and memory released when frames are removed.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.0.47" date="2026-11-14">
+      <description>
+        <p>Security, web platform and engine release.</p>
+        <ul>
+          <li>Bellard's QuickJS, with the full heap hardening, is the default JavaScript engine, and HTML and URL parsing moved to in-tree parsers written in safe Rust.</li>
+          <li>Many security fixes: tighter Linux sandboxing of renderers and helpers, Permissions Policy, stricter Content-Security-Policy and frame isolation, and downloads that need the user to take part.</li>
+          <li>PDF documents open in a built-in viewer with find, zoom and selectable text.</li>
+          <li>SVG SMIL animation, view transitions, the Custom Highlight API, speculation rules, and CSS such as @starting-style, color-scheme, resize and field-sizing.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.0.46" date="2026-11-09">
+      <description>
+        <p>JavaScript heap hardening and compatibility release.</p>
+        <ul>
+          <li>The JavaScript heap lives in its own reserved address range, with compact 8-byte values and no raw host pointers inside it.</li>
+          <li>Many QuickJS security and robustness fixes in structured clone, string handling, allocators and async generators.</li>
+          <li>Pages served as application/xhtml+xml are parsed as XML.</li>
+          <li>A W3C WebDriver server, and the browser version shown in the title bar.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.0.45" date="2026-11-08">
+      <description>
+        <p>Safe Browsing, security and interface release.</p>
+        <ul>
+          <li>Google Safe Browsing warns before phishing, malware and unwanted-software sites, with the lists kept on the device.</li>
+          <li>Browsing history is owned by the browser process, and the built-in backends refuse requests from web content.</li>
+          <li>The window chrome follows the dark colour scheme, and the address bar flags insecure and dangerous sites.</li>
+          <li>Many layout, text and frame fixes: column grids, float margins, viewport units in sizes, tabular digits and icon fonts.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.0.44" date="2026-11-05">
+      <description>
+        <p>Passkeys, security and site compatibility release.</p>
+        <ul>
+          <li>Passkeys and security keys work on Windows, and GitHub shows its Google, Apple and passkey sign-in options.</li>
+          <li>Fullscreen, pointer lock, pop-ups and downloads are per-site capabilities in the site settings.</li>
+          <li>WebGL shaders are validated with glslang, and many sandbox, cookie, CSP and network hardening fixes.</li>
+          <li>Live video on X plays from its timeline, and Facebook, X and Reddit render more like Chrome.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.0.43" date="2026-11-05">
+      <description>
+        <p>Input, network and Windows packaging release.</p>
+        <ul>
+          <li>Pointer lock works: games can take over the mouse pointer, and Escape reaches the page.</li>
+          <li>TLS sends both post-quantum and classic X25519 key shares, fixing connections to servers without ML-KEM.</li>
+          <li>The sandboxed renderer on Windows no longer carries the administrator-rights relaunch code.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.0.42" date="2026-11-04">
+      <description>
+        <p>Architecture, cookies and security release.</p>
+        <ul>
+          <li>The browser window no longer links the web engine: pages, headless modes and single-process mode all run in the renderer.</li>
+          <li>Tabs are kept as session data, and camera, microphone and WebGL permission decisions are remembered per site.</li>
+          <li>Cookies move to a single SQLite store, with SameSite enforced on navigations and WebSocket/EventSource cookies following the page.</li>
+          <li>CSS Shadow Parts (::part()), SVG element interfaces and module SharedWorkers are implemented.</li>
+          <li>Faster restyling, smoother video and many layout fixes.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.0.41" date="2026-11-02">
+      <description>
+        <p>Web standards, media and security release.</p>
+        <ul>
+          <li>window.open() opens real popups that keep a link to their opener, and MessagePorts can be passed between them.</li>
+          <li>Shadow DOM styling and event retargeting follow CSS Scoping and the DOM standard, and ElementInternals is implemented.</li>
+          <li>Hardware H.264 decoding on Windows, and Media Source playback fixes for YouTube.</li>
+          <li>DuckDuckGo can be chosen as the search engine again.</li>
+          <li>Security fixes, including a renderer hang from nested CSS math functions.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.0.40" date="2026-11-01">
+      <description>
+        <p>Security and web standards release, published as Nordstjernen Sol Explorer.</p>
+        <ul>
+          <li>Cross-origin requests send cookies only when credentials are requested, and script can no longer set HttpOnly cookies.</li>
+          <li>Frames obey their own Content-Security-Policy for images, fonts and sandboxing, and forms submitted in a frame stay in that frame.</li>
+          <li>SharedWorker is supported, and frame elements load their documents.</li>
+          <li>Hardware video decoding on Linux, and many memory-safety fixes.</li>
+          <li>QuickJS and lexbor refreshed to their latest upstream versions.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.0.39" date="2026-10-30">
+      <description>
+        <p>Compatibility and web standards release.</p>
+        <ul>
+          <li>Content-Security-Policy applies per iframe, and response bodies are decoded by the browser, which makes BankID logins work.</li>
+          <li>The HTTP cache follows RFC 9111, honours stale-while-revalidate and stores private responses; 103 Early Hints are used.</li>
+          <li>SVG images are drawn sharply at the size they are shown, and SVG text renders in images and backgrounds.</li>
+          <li>Many layout fixes: percentage heights, inline-block baselines, vertical-align top and bottom, grid track minimums, container queries and the lh unit.</li>
+          <li>Faster stylesheet parsing and engine start-up.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.0.38" date="2026-10-28">
+      <description>
+        <p>Security and compatibility release.</p>
+        <ul>
+          <li>On Linux the renderer now requires the Landlock filesystem sandbox, and about:nordstjernen reports the sandbox state.</li>
+          <li>Downloads are fetched by the sandboxed renderer, their file names are sanitised, and they are only moved into Downloads after a path check.</li>
+          <li>WebAssembly SIMD is supported.</li>
+          <li>Column flex layout and scrollIntoView fixes, and 1 ms timers on Windows.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.0.37" date="2026-10-26">
+      <description>
+        <p>Performance and packaging release.</p>
+        <ul>
+          <li>Building a long list of elements outside the document is much faster: 20,000 items now take about 30 ms instead of 8 seconds.</li>
+          <li>Nordstjernen can be installed from npm as nordstjernen-browser.</li>
+          <li>The Arch Linux package builds the current release.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.0.33" date="2026-10-18">
+      <description>
+        <p>Rendering, performance and security release.</p>
+        <ul>
+          <li>WebGL canvases that redraw every frame are read back asynchronously and converted on the GPU, so painting is about three times faster and translucent canvases blend correctly.</li>
+          <li>The browser can be driven remotely over the Model Context Protocol with nordstjernen --mcp.</li>
+          <li>Many CSS table, flexbox, float, multi-column, fixed positioning and SVG layout fixes, and faster painting of invisible and translucent subtrees.</li>
+          <li>Security fixes for storage isolation, local file access, web worker requests, FontFace, the clipboard, the MP4 demuxer and renderer-requested downloads.</li>
+          <li>Alpine and Debian packages carry JPEG XL, H.264/AAC playback, spell-checking and WOFF2 like the other Linux builds.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.0.32" date="2026-10-16">
+      <description>
+        <p>JavaScript, CSS and media release.</p>
+        <ul>
+          <li>Google is the default search engine, and the new tab page is redesigned with compact shortcuts and a hint that says whether Enter opens an address or searches.</li>
+          <li>JavaScript gains Temporal, ShadowRealm, decorators, deferred module imports, Intl.Segmenter and the rest of Intl inside the engine, and WHATWG Streams.</li>
+          <li>CSS gains anchor positioning, scroll-driven animations, the shape() function, size containment, mask-border and Color 4/5 parsing.</li>
+          <li>Videos are composited as their own window layer for smoother playback, and H.264/AAC are decoded by the operating system.</li>
+          <li>Adding a stylesheet or changing the DOM restyles only the elements it can affect.</li>
+          <li>Many layout fixes for tables, grids, inline boxes and line heights, and security fixes in select, regular expressions, module loading and WebGL 2.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.0.31" date="2026-10-11">
+      <description>
+        <p>Input, media and security release.</p>
+        <ul>
+          <li>Pages receive wheel events and can cancel scrolling, and pointer releases report where the button was let go, so maps zoom and pan as expected.</li>
+          <li>XPath 1.0 is implemented through document.evaluate and XPathResult.</li>
+          <li>Web Audio plays sound, YouTube videos no longer skip or stutter, and Ogg Theora video plays inline.</li>
+          <li>WebGPU is on by default, like WebGL, and Google Maps draws its map on NVIDIA graphics.</li>
+          <li>Inline SVG foreignObject renders its HTML content, and many layout fixes for absolutely positioned, flex and scrolled boxes.</li>
+          <li>Restyling, relayout and stylesheet handling are faster on pages with many styles.</li>
+          <li>Security fixes: web pages can no longer read local files, change settings or wipe browsing data, and WebGL, WebGPU and Web Audio no longer touch freed memory.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.0.30" date="2026-10-08">
+      <description>
+        <p>WebGL, WebGPU and WebAssembly release.</p>
+        <ul>
+          <li>WebGPU is part of every desktop build and can be switched on in Settings; it gains render bundles, error scopes, every texture format, full pipeline state and subgroups, and page mistakes no longer crash the renderer.</li>
+          <li>WebGL offers compressed textures and the common extensions, and fixes black environment-lit scenes, invisible particles and multi-view canvases.</li>
+          <li>WebAssembly runs on a much faster interpreter and works from several workers at once, so Draco, Basis and IFC models in three.js load in seconds.</li>
+          <li>WebGL and WebGPU canvases can be saved with toDataURL and toBlob.</li>
+          <li>Restyling after DOM changes is much faster, and scripts and JavaScript modules load in parallel.</li>
+          <li>Form controls, inline boxes, shadows and fonts look and measure as in Chrome; Reddit, Yahoo, Netflix and Twitch render correctly.</li>
+          <li>JPEG XL images are displayed.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.0.29" date="2026-10-05">
+      <description>
+        <p>Sharp HiDPI rendering, smooth scrolling, layout and security release.</p>
+        <ul>
+          <li>Pages are drawn at the screen's real pixel density, so text and images are sharp on Retina and other HiDPI displays.</li>
+          <li>Scrolling is smooth and no longer waits for the page's scripts: the window moves pre-painted tiles itself, with touchpad momentum and eased wheel and key scrolling.</li>
+          <li>Clipboard in text fields: paste with Ctrl+V and a new right-click menu with Cut, Copy, Paste and Select All.</li>
+          <li>Text flows around floats, margins collapse and flex, grid and line heights are sized as in other browsers, fixing layout on Wikipedia, GitHub, MDN, apple.com and Stack Overflow.</li>
+          <li>Text uses the same fonts and widths as Chrome on macOS, and WOFF2 and variable web fonts load correctly.</li>
+          <li>Signing in to Google and opening Gmail works.</li>
+          <li>A security audit fixed many memory-safety bugs reachable from web content and tightened the sandbox and web security policy.</li>
+          <li>Restyles, relayouts, event dispatch and box shadows are much faster; the experimental V8 backend is removed.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.0.28" date="2026-10-04">
+      <description>
+        <p>Dual licensing, performance and compatibility release.</p>
+        <ul>
+          <li>Nordstjernen is dual-licensed under the Nordstjernen Source License v1.0 or the GNU GPL version 3 or later.</li>
+          <li>Style resolution, script parsing, form access and container-query relayout are faster; Speedometer's Complex-DOM suites run about 18% faster.</li>
+          <li>Constructed style sheets adopted by shadow roots work again, and pages with many shadow roots no longer crash the renderer.</li>
+          <li>instanceof follows the prototype chain, so Vue apps render HTML elements correctly.</li>
+          <li>YouTube video events fire once per resource, ads no longer leave the player stalled, and forced layouts on the watch page are much faster.</li>
+          <li>The built-in pages and the browser window have a new, flatter look with light and dark colours.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.0.27" date="2026-10-02">
+      <description>
+        <p>Frames, events, workers and robustness release.</p>
+        <ul>
+          <li>Frames behave as in other browsers: each has its own document lifecycle, WindowProxy, event handlers and performance timeline, and postMessage and MessagePort work across frames.</li>
+          <li>Events, structured cloning, dedicated workers and focus handling follow the HTML standard more closely, and scripts written by document.write or inserted with append() run.</li>
+          <li>Deeply nested pages, SVGs and CSS values no longer crash the renderer.</li>
+          <li>The desktop browser records visited pages in History again, and YouTube and other MSE players play video again.</li>
+          <li>align-content works on block containers, and textareas honour CSS heights and keep their placeholder while focused.</li>
+          <li>Nordstjernen can also be built on Fabrice Bellard's original QuickJS, and builds against GLib 2.90.</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.0.26" date="2026-09-26">
       <description>
         <p>Grid, dialogs, security and styling performance release.</p>

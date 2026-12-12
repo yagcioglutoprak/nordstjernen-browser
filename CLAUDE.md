@@ -1,10 +1,8 @@
 # Nordstjernen — Claude operating guide
 
 Nordstjernen ("Nordstjernen Web Navigator") is a web
-browser written from scratch in **C**, using **GTK 4** for the UI and
-**libcurl** for networking (with an optional in-tree **libnghttp2**
-transport backend — see "HTTP client backend" below). Targets Linux,
-macOS, and Windows.
+browser written in **C**, using **GTK 4** for the UI and
+**libcurl** for networking. Targets Linux, macOS, and Windows.
 
 See `README.md` for the product vision. Nordstjernen is a fresh
 implementation — there is no upstream browser engine, no fork,
@@ -20,25 +18,29 @@ Update Changelog.md
   far as is feasible without bloat.
 - **No** AI-style web APIs. WebGL **is** supported: a working, minimalist
   WebGL 1 / 2 over OpenGL ES (`src/webgl.c`, see `docs/webgl.md`). It is
-  enabled by default, can be disabled globally in Settings, and reports
-  active use in the browser status bar. The `WebGLRenderingContext` /
+  enabled by default and can be disabled globally in Settings. Every
+  shader is validated by the Khronos glslang front end
+  (`src/glsl_validate.c`) before it reaches the driver, and the GL context
+  is created with robust buffer access or not at all; glslang is therefore
+  a required desktop dependency (`-Dglslang=disabled` drops WebGL). The `WebGLRenderingContext` /
   `WebGL2RenderingContext` interface objects also carry the GL enum
   constants so feature code resolves them without a live context.
 - **WebGPU** (`navigator.gpu`) is an **experimental** feature that layers
   `src/webgpu.c` over the external
   [wgpu-native](https://github.com/gfx-rs/wgpu-native) library (the
   `webgpu.h`/`wgpu.h` headers are vendored in-tree under
-  `third_party/wgpu-native/`). The `webgpu` meson feature is `auto`: it is
-  built whenever wgpu-native is present (its pkg-config file, or
-  `-Dwgpu_native_root` pointing at an extracted release) and silently skipped
-  otherwise — so a stock build on a machine without wgpu-native still carries
-  **no** WebGPU symbol or dependency, exactly as before. `-Dwebgpu=enabled`
-  hard-requires it; `-Dwebgpu=disabled` never builds it. Even in a build that
-  contains it, WebGPU is **off at runtime** until the browser is started with
+  `third_party/wgpu-native/`). Like WebGL it is a **required** part of the
+  build on glibc Linux, macOS and Windows (x86_64/aarch64): meson takes
+  wgpu-native from its pkg-config file, from `-Dwgpu_native_root`, or else
+  fetches the pinned release through `subprojects/wgpu-native-<platform>.wrap`
+  and links it statically. On the BSDs, musl and Android — where
+  wgpu-native publishes no release — it stays optional, and `-Dwebgpu=disabled`
+  drops it anywhere. WebGPU is **on at runtime** by default, like WebGL; it
+  can be switched off in Settings (the `webgpu` config key), and
   `--enable-webgpu` (which sets `NS_WEBGPU_ALLOW=1`, inherited by the
-  sandboxed renderer); without that flag `navigator.gpu.requestAdapter()`
-  resolves to `null`. wgpu-native is a large dependency and deliberately
-  stays an opt-in build input, never vendored. See `docs/webgpu.md`.
+  sandboxed renderer) turns it on even when Settings has it off. When off,
+  `navigator.gpu.requestAdapter()` resolves to `null`. The library is
+  fetched, never committed. See `docs/webgpu.md`.
 - The **one vendored, in-tree** video codec is MPEG-1, decoded by the
   vendored MIT-licensed [pl_mpeg](https://github.com/phoboslab/pl_mpeg)
   single-file decoder (`subprojects/plmpeg/`, wrapped by
@@ -49,18 +51,16 @@ Update Changelog.md
   via the unsandboxed `nordstjernen-audio` helper (`src/audio/main.c`),
   which decodes in-tree — pl_mpeg for the MPEG-1/MP2 track, the vendored
   CC0 [minimp3](https://github.com/lieff/minimp3) (`src/audio/minimp3.h`)
-  for standalone `.mp3` files — and outputs through SDL2's audio device
+  for standalone `.mp3` files — and outputs through SDL3's audio device
   (WASAPI/CoreAudio/ALSA), mixing and resampling the streams itself. The
   renderer emits `open`/`play`/`pause`/`seek`/`stop`/`loop`/`volume`
   commands that ride the render-response `X-Audio` side-channel to the
   shell, which spawns and pumps the helper (`src/gtk/procview.c`).
-  MSE video frames decode in a third process, `nordstjernen-video`
-  (`src/videoproc/main.c`, built when libav is present): the renderer
-  materializes the growing stream to `~/.cache/nordstjernen/msvideo/`
-  and drives it with `video …` lines on the same side-channel; the
-  helper writes BGRA frames into a shm ring that the shell composites
-  over the page surface each tick (see `docs/media.md`). Without the
-  helper (headless, Windows) the renderer decodes in-process as before. The
+  MSE video frames decode in the sandboxed renderer too (`src/video.c`):
+  it keeps the appended segments in memory with their time ranges and
+  feeds the decoder the contiguous buffered range around the playhead,
+  so playback starts on the first media segment and a seek rebuilds the
+  decoder at the segment holding the target (see `docs/media.md`). The
   in-tree decoders stay pl_mpeg (MPEG-1 video + MP2) + minimp3 (MP3) — don't
   vendor further single-file codecs. **WebM is the one FFmpeg-backed
   extension**, over `libav\*` (`libavformat`/`libavcodec`/`libavutil`/
@@ -78,7 +78,18 @@ Update Changelog.md
   is FFmpeg 6.0's library sonames (libavcodec ≥ 60, libavutil ≥ 58, …) — the
   oldest release carrying the `AVChannelLayout` API this code uses. Android
   stays on the external-player path — its dependency sysroot does not
-  cross-build FFmpeg. Other `<audio>` and other `<video>`
+  cross-build FFmpeg. **H.264 video and AAC audio are decoded by the
+  operating system, never by a bundled decoder** (`src/media_os.h`): Media
+  Foundation on Windows (`media_os_mf.c`, mfplat loaded at runtime),
+  VideoToolbox/AudioToolbox on macOS (`media_os_vt.c`), MediaCodec on
+  Android (`media_os_android.c`) and GStreamer on Linux/BSD
+  (`media_os_gst.c`, required on Linux, optional on the BSDs, `-Dgstreamer`;
+  it also takes VP9/AV1/HEVC when a hardware decoder exists). On Windows and
+  macOS, VP9/AV1 decode on the GPU through FFmpeg's D3D11VA/VideoToolbox
+  hwaccels (`src/video_decode.c`, gated by `ns_os_gpu_decodes`). libav only demuxes MP4
+  for them (builds without libav use the in-tree `src/mp4.c` +
+  `src/video_mp4.c` instead); don't add an H.264/AAC decoder to the LGPL FFmpeg build. Encrypted
+  media (EME/Widevine) is out of scope. Other `<audio>` and other `<video>`
   codecs render a
   poster and play overlay; clicking resolves the media URL in the renderer
   (`ns_browser_media_at`) and reports it over the renderer protocol for
@@ -87,6 +98,19 @@ Update Changelog.md
   language at startup through the in-tree catalogue lookup (`src/i18n.c`,
   `data/i18n/*.lang`); English is the fallback for any string a catalogue
   does not cover. No gettext dependency.
+- The JavaScript heap lives in a cage, in both engines: `JS_NewRuntime()`
+  reserves one 4 GB address range per process (`quickjs-cage.c`) and
+  `JSValue` holds a 32-bit offset into it (`JS_CAGE_BOXING` in
+  `quickjs.h`). Browser code creates runtimes through `ns_js_runtime_new`
+  / `ns_js_runtime_free` (`src/js_cage.c`) and takes ArrayBuffer backing
+  memory it hands the engine from `ns_js_cage_shared_malloc`, never from
+  `g_malloc`. The staged V8-style heap hardening plan, its invariants (no
+  allocator bookkeeping inside the cage, no raw host or code pointers in
+  heap objects) and its benchmarks live in `docs/heap-hardening.md`; keep
+  engine changes for it small and grouped so upstream fixes keep merging.
+  The machinery lives in `quickjs-cptr.h`, `quickjs-hardening.h` and
+  `quickjs-cage.c` in `src/quickjs-bellard/`; after touching engine
+  pointer fields run `scripts/quickjs-cage-rewrite.py --check`.
 - Does not phone home, does not telemeter the user.
 - Make good descriptive commit messages always
 
@@ -118,6 +142,16 @@ This repo is driven by Claude in long uninterrupted sessions.
 - **Don't ask "do you want me to proceed?", "should I continue?",
   "ready to commit?"** — just do it. The user interrupts if they
   disagree.
+- **Don't ask the user to choose between approaches either.** When a
+  task has several workable paths (which library, which interpreter, how
+  much scope, which order), pick the one you would recommend, state it in
+  one line with the reason, and carry on; switch if the user objects. Do
+  not use a multiple-choice question to hand a decision back. Stop only
+  for something irreversible outside the repository or a genuine external
+  blocker (credentials, paid accounts, hardware you cannot reach).
+- **Long tasks are fine.** "Make site X work" may take many PRs across
+  several sessions: keep landing them one after another without asking
+  whether to continue or how far to go.
 - **Don't summarize after every step.** One-line status is enough.
 - **Don't pause for path/file/branch confirmation when context is
   unambiguous.** Grep, pick, proceed.
@@ -129,7 +163,7 @@ This repo is driven by Claude in long uninterrupted sessions.
 - **Local machine is the build *and* run oracle.** The repo can be
   driven from either a Linux box (GTK 4 / libcurl / meson / clang +
   an X session at `DISPLAY=:0`) or a Windows 11 box via MSYS2
-  MINGW64 (same toolchain, same meson/ninja invocation; the binary
+  UCRT64 (same toolchain, same meson/ninja invocation; the binary
   is `./builddir/src/gtk/nordstjernen.exe`). Every commit must pass
   `meson compile -C builddir` locally before pushing. Smoke-launch
   the browser (in the background, then kill it) on material changes
@@ -152,38 +186,32 @@ meson compile -C builddir
 ./builddir/src/gtk/nordstjernen
 ```
 
-The QuickJS engine is integrated into the main tree at `src/quickjs/`
-(forked from [quickjs-ng](https://github.com/quickjs-ng/quickjs); we
-modify it freely — JIT, profiling, and other browser-side hooks live
-there). It is not a meson subproject — `src/quickjs/meson.build` is
-loaded via `subdir()` from the top-level and exposes `libquickjs` as
-a declared dependency directly in the parent scope.
+The JavaScript engine is `src/quickjs-bellard/`, an in-tree fork of
+Fabrice Bellard's [QuickJS](https://github.com/bellard/quickjs) carrying
+the heap hardening, the browser hooks, and upstream's `Intl` and
+`Temporal` (`docs/quickjs.md`). We modify it freely. It is not a meson
+subproject: its `meson.build` is loaded via `subdir()` from the top-level
+and exposes `libquickjs` as a declared dependency directly in the parent
+scope.
 
-### Original QuickJS: `-Dquickjs=quickjs`
+### The engine binding
 
-The `quickjs` meson option picks the engine under the QuickJS binding:
-`quickjs-ng` (default) is the in-tree fork above; `quickjs` is Fabrice
-Bellard's original [QuickJS](https://github.com/bellard/quickjs), fetched at
-configure time by `subprojects/quickjs.wrap` (pinned to a release commit,
-built by the overlay in `subprojects/packagefiles/quickjs/`, never vendored).
-See `docs/quickjs.md`.
+- **Engine code includes `"ns_quickjs.h"`, never `<quickjs.h>`.** The
+  binding is written against the quickjs-ng-style API; the engine exports
+  the browser hooks itself and `src/ns_quickjs.h` / `src/ns_quickjs.c`
+  supply the rest.
+- **A quickjs-ng-style call the engine lacks goes into the engine or the
+  adapter**, not behind an `#ifdef` at the call site: the build fails to
+  compile until it exists.
 
-- **Engine code includes `"ns_quickjs.h"`, never `<quickjs.h>`.** On the
-  original engine (`NS_QUICKJS_ORIGINAL`) that header and `src/ns_quickjs.c`
-  supply the quickjs-ng API the binding is written against.
-- **A new quickjs-ng-only call goes into the adapter**, not behind an
-  `#ifdef` at the call site: build `-Dquickjs=quickjs` after binding changes,
-  and add whatever fails to compile to `src/ns_quickjs.c`. Only the fork's own
-  hooks with no equivalent (the receiver-aware `get_own_property_receiver`)
-  are guarded in place.
-- CI does not build it: build both configurations locally after binding
-  changes (`docs/quickjs.md`, "Checking a change").
+### Text layout: web-text-lib
 
-### Text layout: ns-pango
-
-Desktop builds shape text through
-[ns-pango](https://github.com/nordstjernen-web/ns-pango), a fork of Pango
-pinned as a meson subproject (`subprojects/ns-pango.wrap`). Pango keeps no
+Desktop builds shape text through **web-text-lib**, a fork of Pango
+vendored in-tree at `src/web-text-lib/` (it began as the separate ns-pango
+repository). It is not a meson subproject -- `src/web-text-lib/meson.build`
+is loaded via `subdir()` from the top-level, builds static libraries and
+exposes `web_text_dep` / `web_text_cairo_dep` / `web_text_fc_dep`, so no
+clone or network is needed. Pango keeps no
 cache that outlives a `PangoLayout`, so the same bytes reached HarfBuzz once
 to measure a run and again to paint it, and a table cell was shaped for
 `min-content`, for `max-content` and again to lay out. The fork caches
@@ -194,16 +222,17 @@ Three rules when touching text code:
 
 - **The engine spells the API renamed** -- `ns_pango_*`, `NsPango*`,
   `NS_PANGO_*`, `NS_TYPE_PANGO_*` -- and includes `"ns_pango.h"`, never a
-  pango header directly. The renaming is not cosmetic: GTK loads the system
-  Pango into the same process, and GObject aborts when a second library
-  registers a type name it already holds.
-- **Android and iOS link the system Pango**, since the fork has no CoreText
-  backend and requires fontconfig. `src/ns_pango_names.h` maps every renamed
-  name back to its stock spelling for those builds; regenerate it with
+  pango header directly (the fork's own headers are `<web-text-lib/...>`, from
+  `src/web-text-lib/`). The renaming is not cosmetic: GTK loads the
+  system Pango into the same process, and GObject aborts when a second
+  library registers a type name it already holds.
+- **Android links the system Pango**, since the fork requires fontconfig.
+  `src/ns_pango_names.h` maps every renamed name back to its stock spelling
+  for that build; regenerate it with
   `scripts/gen-ns-pango-names.py` after using a new Pango entry point, and
-  build `-Dns-pango=disabled` to compile that path on desktop. Anything the
-  fork adds and stock Pango lacks -- `ns_pango_cache_*` -- must sit behind
-  `#ifdef NS_USE_NS_PANGO`.
+  build `-Dweb-text-lib=disabled` to compile that path on desktop. Anything
+  the fork adds and stock Pango lacks -- `ns_pango_cache_*` -- must sit behind
+  `#ifdef NS_USE_WEB_TEXT_LIB`.
 - **A run is cached only when its shaping cannot depend on the text around
   it**, because HarfBuzz receives the paragraph as context.
   `NS_PANGO_SHAPE_CACHE=verify` shapes both ways and warns on any
@@ -211,70 +240,46 @@ Three rules when touching text code:
   `NS_PANGO_SHAPE_CACHE=0` disables the cache and `--debug=net` reports
   hits, misses and skips.
 
-### HTML engine: Lexbor
+### HTML engine: in-tree Rust HTML5 parser
 
-The single HTML→DOM backend is
-[lexbor](https://github.com/lexbor/lexbor). It is integrated into
-the main tree at `src/lexbor/` (forked from upstream; we modify it
-freely for tight browser integration). It is not a meson subproject
-— `src/lexbor/meson.build` is loaded via `subdir()` from the
-top-level and exposes `liblexbor` as a declared dependency directly
-in the parent scope. No system lexbor or CMake fallback is consulted
-— the in-tree copy is always built.
+The single HTML→DOM backend is the project's own HTML5 parser,
+`src/html5_rs/`: a WHATWG tokenizer and tree builder in safe Rust
+(`#![forbid(unsafe_code)]`, no crates), shared with
+[Southstar](https://github.com/nordstjernen-web/southstar-browser)
+(`rust/html5` there). It builds through a `TreeSink` trait;
+`src/parsers_rs/lib.rs` is the C ABI (`src/parsers_rs.h`) and its sink
+calls the `ns_h5_*` functions in `src/html_parser.c`, which create
+`ns_node`s directly — there is no intermediate tree. Node strings live in
+one arena per document, attached as the root's `backing`. The entity table
+(`entities.rs`) is generated by `scripts/gen-html-entities.py`. Rust
+(`rustc` 1.100 or newer, edition 2024) is therefore a **required**
+toolchain; meson builds the crates with plain `rustc`, no Cargo. Keep
+`src/html5_rs/` and `src/url_rs/` in step with Southstar's copies rather
+than letting them drift.
 
 ### Image decoding: Wuffs
 
 PNG/APNG, GIF, BMP, and JPEG bytes are decoded through
 [Wuffs](https://github.com/google/wuffs), a memory-safe
-transpiled-to-C image-decoder library. The single-file release is
-vendored at `subprojects/wuffs/wuffs-v0.4.c` and built as a static
-subproject. `src/image.c::ns_image_decode_bytes` is the whole chain:
+transpiled-to-C image-decoder library. Meson fetches the pinned
+upstream release through `subprojects/wuffs.wrap`, applies the one local
+patch from `subprojects/packagefiles/`, and builds its single-file
+`release/c/wuffs-v0.4.c` as a static subproject; nothing is committed. `src/image.c::ns_image_decode_bytes` is the whole chain:
 ICO (`src/image_ico.c`), then `ns_image_decode_wuffs`, then WebP
 (`src/image_webp.c`), then AVIF when built, then SVG in-engine
 (`src/svg.c`). Nothing follows — gdk-pixbuf no longer decodes page
 images, so an unsupported format simply fails to decode rather than
 reaching a loader plugin installed on the user's machine.
 
-### URL parsing: lexbor URL module
+### URL parsing: in-tree Rust URL parser
 
-The `ns_url_*` helpers in `src/net.c` route URL resolution, origin
-extraction, and host extraction through `lxb_url_parse` /
-`lxb_url_serialize` from lexbor's WHATWG URL module. No separate URL
-library or build option — it's part of the same `liblexbor_static.a`
-that the HTML parser uses.
-
-### HTTP client backend: curl (default) or nghttp2
-
-Page and subresource fetches go through a build-time-selectable transport
-seam, `ns_hop_transport()` (`src/net_backend.h`). The `http_backend` meson
-combo option picks the implementation: `curl` (default) drives a libcurl
-easy handle on the shared multi-handle thread; `nghttp2` compiles
-`src/net_http2.c`, an in-tree single-hop client over **libnghttp2** +
-OpenSSL (ALPN `h2`, HTTP/1.1 fallback, zlib/brotli decompression, the shared
-cookie jar). Everything above one hop — redirects, HSTS, referer, cache,
-cookie partitioning — lives in `src/net.c` and is shared by both backends,
-so they fetch through identical browser policy.
-
-`libcurl` stays a hard dependency either way (WebSocket, SSE, AI and audio
-use it directly), and the nghttp2 backend delegates proxied and FTP hops
-back to `ns_hop_transport_curl()`. It pools HTTP/2 connections per
-`scheme://host:port` and **multiplexes concurrent requests over a single
-connection** (a per-connection I/O thread drives the nghttp2 session;
-workers submit a stream and block until it completes), with per-host
-TLS-session resumption and per-origin connect serialization, all torn down
-by `ns_net_backend_shutdown()`. **HTTP/3 over QUIC is an auto-detected
-sub-feature** of this backend (`NS_HTTP_HAVE_HTTP3`): when **ngtcp2** (QUIC
-transport) + its **gnutls** crypto binding + **libnghttp3** (the HTTP/3
-application layer) + **gnutls** are all present it upgrades a hop to HTTP/3
-after the origin advertises `Alt-Svc: h3=…`, connecting QUIC to the origin's
-port and falling back to HTTP/2 if QUIC can't connect (`NS_FORCE_HTTP3=1`
-forces the first hop for testing). gnutls is the QUIC TLS stack because
-system OpenSSL 3.0 has no QUIC API; the HTTP/2 path keeps using OpenSSL.
-Like the `webgpu`/`libav` features, the QUIC stack is never vendored and a
-build without those packages carries no ngtcp2/nghttp3/gnutls symbol and is
-HTTP/2-only. Keep the curl path the default and behaviour-identical; extend
-`src/net_http2.c` for the alternate backend. See `docs/http-backends.md` for
-the full comparison.
+The `ns_url_*` helpers in `src/net.c` route URL resolution, the URL API
+setters, origin extraction and host extraction through `src/url_rs/`, the
+project's own WHATWG URL parser in safe Rust (host parser, UTS #46 IDNA,
+Punycode, NFC; shared with Southstar's `rust/url`), over the `ns_rs_url_*`
+functions of `src/parsers_rs.h`. Its Unicode tables (`tables.rs`) are
+generated by `scripts/gen-url-tables.py`. No separate URL library or
+build option.
 
 ### Charset detection: uchardet
 
@@ -290,7 +295,7 @@ if uchardet can't classify the bytes at all.
 
 Required dependency (Debian/Ubuntu `libwebp-dev`, Fedora/RHEL
 `libwebp-devel`, openSUSE `libwebp-devel`, Alpine `libwebp-dev`,
-MSYS2 `mingw-w64-x86_64-libwebp`, Homebrew `webp`). WebP —
+MSYS2 `mingw-w64-ucrt-x86_64-libwebp`, Homebrew `webp`). WebP —
 lossy VP8 (the dominant variant served by the BBC, Wikipedia
 thumbnails, and most modern CDNs), lossless VP8L, and **animated
 WebP** (via libwebpdemux's `WebPAnimDecoder`, playing like animated
@@ -314,20 +319,30 @@ depends on `libcrypto` explicitly so the headers resolve.
 System packages required on Debian/Ubuntu:
 
 ```sh
-sudo apt install build-essential pkg-config meson ninja-build \
+sudo apt install build-essential pkg-config meson ninja-build rustc \
     libgtk-4-dev libepoxy-dev libcurl4-openssl-dev libssl-dev libuchardet-dev \
-    libpsl-dev libsqlite3-dev libseccomp-dev libwebp-dev libsdl2-dev \
+    libpsl-dev libsqlite3-dev libseccomp-dev libwebp-dev libsdl3-dev glslang-dev \
     libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev
 ```
+
+Required on Linux: `libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev`
+(openSUSE `gstreamer-devel gstreamer-plugins-base-devel`, Fedora
+`gstreamer1-devel gstreamer1-plugins-base-devel`) for H.264/AAC and hardware
+VP9/AV1/HEVC through the system GStreamer, which then needs decoder plugins at
+runtime: `gstreamer1.0-plugins-bad` for VA-API (plus the GPU's VA driver, e.g.
+`intel-media-driver`) or `gstreamer1.0-libav`. `-Dgstreamer=disabled` drops it.
 
 Optional: `libenchant-2-dev` (plus a dictionary such as `hunspell-en-us`)
 enables on-screen spell-checking of editable text. It is auto-detected —
 the build works without it and simply does no spell-checking. `libavif-dev` is optional too and adds
 AVIF decoding; it drags in a full AV1 decoder for a format that is rare
-on the web, so `-Davif=disabled` drops it.
+on the web, so `-Davif=disabled` drops it. `libjxl-dev` is optional in the
+same way and adds JPEG XL decoding (`src/image_jxl.c`: stills and
+animations, `image/jxl` in `<picture>` and the image `Accept` header);
+`-Djxl=disabled` drops it.
 
 The FFmpeg libav\* dev packages in the command above (MSYS2
-`mingw-w64-x86_64-ffmpeg`, or the LGPL build from
+`mingw-w64-ucrt-x86_64-ffmpeg`, or the LGPL build from
 `scripts/build-ffmpeg-lgpl.sh`) enable inline WebM playback (VP9/VP8 video
 + Opus/Vorbis audio). **Required on Linux and Windows** (`meson setup` fails
 without them, or with a pre-6.0 FFmpeg); auto-detected on macOS, where without
@@ -337,9 +352,9 @@ external-player path. FFmpeg 6.0 or newer is required.
 On Fedora/RHEL:
 
 ```sh
-sudo dnf install gcc pkgconf meson ninja-build gtk4-devel libepoxy-devel libcurl-devel \
+sudo dnf install gcc rust pkgconf meson ninja-build gtk4-devel libepoxy-devel libcurl-devel \
     openssl-devel uchardet-devel libpsl-devel sqlite-devel \
-    libseccomp-devel libwebp-devel SDL2-devel ffmpeg-devel
+    libseccomp-devel libwebp-devel SDL3-devel glslang-devel ffmpeg-devel
 ```
 
 (`ffmpeg-devel` comes from RPM Fusion.)
@@ -347,9 +362,9 @@ sudo dnf install gcc pkgconf meson ninja-build gtk4-devel libepoxy-devel libcurl
 On openSUSE:
 
 ```sh
-sudo zypper install gcc pkgconf meson ninja gtk4-devel libepoxy-devel libcurl-devel \
+sudo zypper install gcc rust pkgconf meson ninja gtk4-devel libepoxy-devel libcurl-devel \
     libopenssl-devel libuchardet-devel libpsl-devel sqlite3-devel \
-    libseccomp-devel libwebp-devel libSDL2-devel ffmpeg-devel
+    libseccomp-devel libwebp-devel SDL3-devel glslang-devel ffmpeg-devel
 ```
 
 (`ffmpeg-devel` comes from Packman.)
@@ -357,12 +372,32 @@ sudo zypper install gcc pkgconf meson ninja gtk4-devel libepoxy-devel libcurl-de
 `libseccomp` is required on Linux — `meson setup` fails without it.
 On macOS and Windows it is not used and the syscall filter is a no-op.
 
+### Building in a Claude cloud container
+
+Claude's cloud containers run Ubuntu 24.04, whose libcurl 8.5 is older
+than the 8.11 floor and has no ws/wss protocols, so a plain `meson setup`
+stops there. Configure with the `claude` profile instead:
+
+```sh
+meson setup builddir -Dprofile=claude
+```
+
+It accepts libcurl 8.5. If that libcurl has no ws/wss, setup prints a
+warning and the build has no WebSocket: the constructor throws.
+Everything else, including the other floors, stays the same. Use it only
+to compile and smoke-test, never for packages or releases.
+
+Ubuntu 24.04 has no SDL3 package, so leave `libsdl3-dev` out of the apt
+command above: setup then warns and builds without the audio helper. To
+build it, compile SDL 3.2 or newer from source with CMake and put its
+`lib/pkgconfig` on `PKG_CONFIG_PATH`.
+
 ### Fast iteration (recommended for AI/Claude loops)
 
 `ccache` is the single biggest build-time win and meson picks it up
 automatically. With `ccache` installed, a clean `meson setup builddir
 && meson compile -C builddir` drops from ~35s to ~1s once the cache
-is warm — in-tree libraries (lexbor, quickjs) hit the cache
+is warm — in-tree libraries (quickjs) hit the cache
 and re-link in negligible time. Install once:
 
 ```sh
@@ -376,6 +411,35 @@ Optionally use the `lld` linker for faster final links
 `./scripts/dev.sh build` runs `meson setup` (only if needed) and
 `meson compile -C builddir` in one shot — use it instead of typing
 the two commands separately.
+
+A plain `meson setup` builds with link-time optimisation (the `lto` option),
+which relinks the whole engine on every change. `scripts/dev.sh build`
+configures `-Dlto=false` for the edit-compile loop; pass it yourself
+when setting up a development tree by hand. `scripts/pgo-build.sh` makes
+the fully optimised build in `builddir-pgo/`: an instrumented build, a
+training run over `data/render-tests/` and the QuickJS microbench, then
+the rebuild from that profile (`-Dpgo=generate` / `-Dpgo=use`; meson's
+own `b_pgo` rejects the Rust targets).
+
+### Security fixes across editions
+
+[Northstar](https://github.com/nordstjernen-web/northstar-browser) and
+[Southstar](https://github.com/nordstjernen-web/southstar-browser) share
+most of this engine, so a memory-safety or denial-of-service fix here
+usually applies there as well. Give every such commit a trailer naming
+the bug, and name the source commit when porting one:
+
+```
+Security-Fix: css-grid-auto-repeat-overread
+Ported-From: nordstjernen-web/northstar-browser@<full sha>
+```
+
+Put both lines in the final trailer block, next to `Co-Authored-By`,
+and keep the slug when porting so the same bug carries the same name in
+every tree. `git log --format=%B | sed -n 's/^Security-Fix: //p' | sort -u`
+lists a tree's fixes; a slug that one edition has and another lacks is
+a fix still to check there. Port only commits whose author the
+destination's provenance rules allow (Northstar's `AGENTS.md`).
 
 ### WPT scoreboard
 
@@ -407,7 +471,18 @@ don't add `meson test` targets.
 
 - Don't introduce Mozilla/Gecko code, WebKit code, or any other
   upstream browser engine source. Nordstjernen is an independent
-  implementation, not a fork.
+  implementation, not a fork. The one
+  exception is the PDF viewer: PDF.js (Mozilla, Apache-2.0) is not engine
+  code; it runs as ordinary sandboxed script on the page that shows a PDF
+  (`src/pdf.c`, `data/js/pdf-viewer.js`). It is fetched at build time
+  through `subprojects/pdfjs-dist.wrap`, never committed, and installed
+  as data files in `share/nordstjernen/pdfjs/` (`src/pdfjs/meson.build`;
+  a development build reads the copy in `builddir/src/pdfjs/`, and
+  `NS_PDFJS_DIR` points at another one). The viewer page imports them as
+  `about:pdfjs/<file>`, which the module loader serves through
+  `ns_pdfjs_file()` in `src/pdf.c`. `-Dpdfjs=disabled` drops it, and PDFs then show a
+  notice with a link to the file, as they do when the files are missing.
+  There is no native PDF library in the build.
 - **Don't add site-specific hacks.** No per-site rendering shims, no
   hardcoded hostnames, no grepping a site's private JSON (e.g.
   `ytInitialPlayerResponse`, `mediaDefinitions`, `ytimg`, `movie_player`).
@@ -416,18 +491,16 @@ don't add `meson test` targets.
   the site's own JavaScript rather than reverse-engineering its data. When a
   page renders wrong, fix the engine capability it exercises — never
   special-case the host. The standards-based media metadata extractor in
-  `src/html_lexbor.c` is the pattern; the deleted YouTube scraper was the
+  `src/html_parser.c` is the pattern; the deleted YouTube scraper was the
   anti-pattern.
 - Don't add AI-style web-API surface area, even as stubs. WebGL is a
   deliberate exception — extend `src/webgl.c`, don't re-architect it.
-- WebGPU is an experimental exception layered over external wgpu-native
-  (`src/webgpu.c`, `docs/webgpu.md`). The `webgpu` feature is `auto`: built
-  only when wgpu-native is actually present, so a machine without it still
-  gets a build with no WebGPU surface or dependency. Keep it behind the
-  `--enable-webgpu` / `NS_WEBGPU_ALLOW` runtime gate, and don't make
-  wgpu-native a hard/default dependency or vendor its library into the tree
-  (headers only) — a stock `meson setup builddir` on a clean machine must
-  still produce a WebGPU-free binary.
+- WebGPU is layered over external wgpu-native (`src/webgpu.c`,
+  `docs/webgpu.md`): required on glibc Linux, macOS and Windows (fetched by
+  the pinned wraps when not installed), optional on the platforms wgpu-native
+  does not ship for. Keep the Settings switch / `--enable-webgpu` /
+  `NS_WEBGPU_ALLOW` runtime gate working (WebGPU is on by default), and never
+  commit its library into the tree (headers only).
 - Don't add telemetry, crash reporters, update pingers, or "studies"
   infrastructure. UI translation goes through `src/i18n.c` and the
   `data/i18n/*.lang` catalogues — don't introduce gettext or `.po`

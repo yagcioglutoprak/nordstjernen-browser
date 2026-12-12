@@ -1,6 +1,6 @@
-/* Nordstjernen — the quickjs-ng API the engine is written against, on either QuickJS.
+/* Nordstjernen — the quickjs-ng-style API the engine is written against, over Bellard's QuickJS.
  * Copyright 2026 Andreas Røsdal
- * SPDX-License-Identifier: LicenseRef-NSL-1.0
+ * SPDX-License-Identifier: LicenseRef-NSL-1.0 OR GPL-3.0-or-later
  */
 
 #ifndef NS_QUICKJS_H
@@ -8,13 +8,13 @@
 
 #include <quickjs.h>
 
-#ifdef NS_QUICKJS_ORIGINAL
-
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 typedef JS_BOOL ns_js_bool;
+typedef JSRuntime ns_js_interrupt_arg;
 
 #define JS_EVAL_OPTIONS_VERSION 1
 
@@ -30,8 +30,6 @@ typedef void *JSReallocArrayBufferDataFunc(JSRuntime *rt, void *opaque,
                                            void *ptr, size_t size);
 
 JSContext *ns_quickjs_new_context(JSRuntime *rt);
-bool ns_quickjs_is_array(JSValueConst val);
-bool ns_quickjs_is_error(JSValueConst val);
 JSValue ns_quickjs_new_array_buffer(JSContext *ctx, uint8_t *buf, size_t len,
                                     size_t max_len,
                                     JSReallocArrayBufferDataFunc *realloc_func,
@@ -39,33 +37,21 @@ JSValue ns_quickjs_new_array_buffer(JSContext *ctx, uint8_t *buf, size_t len,
 JSValue ns_quickjs_new_typed_array(JSContext *ctx, int argc, JSValueConst *argv,
                                    JSTypedArrayEnum type);
 
-#define JS_EVAL_FLAG_HIDE_SOURCE 0
 
-enum {
-    JS_BOXED_NONE, JS_BOXED_NUMBER, JS_BOXED_STRING, JS_BOXED_BOOLEAN,
-    JS_BOXED_BIGINT, JS_BOXED_SYMBOL,
-};
-
-bool JS_IsArrayBuffer(JSValueConst val);
-bool JS_IsDate(JSValueConst val);
-bool JS_IsRegExp(JSValueConst val);
-bool JS_IsMap(JSValueConst val);
-bool JS_IsSet(JSValueConst val);
-int JS_GetBoxedPrimitiveKind(JSValueConst val);
 bool JS_IsRunningScript(JSContext *ctx);
 int JS_FreezeObject(JSContext *ctx, JSValueConst obj);
-JSContext *JS_GetPendingJobRealm(JSRuntime *rt);
-bool JS_IsDataView(JSValueConst val);
-int JS_GetTypedArrayType(JSValueConst val);
-bool JS_AtomIsArrayIndex(JSContext *ctx, uint32_t *pval, JSAtom atom);
 JSValue JS_EvalThis2(JSContext *ctx, JSValueConst this_obj, const char *input,
                      size_t input_len, JSEvalOptions *options);
-JSValue JS_ToObject(JSContext *ctx, JSValueConst val);
 JSValue JS_NewStringUTF16(JSContext *ctx, const uint16_t *buf, size_t len);
 JSValue __js_printf_like(3, 4) JS_ThrowDOMException(JSContext *ctx,
                                                     const char *name,
                                                     const char *fmt, ...);
 const char *JS_GetVersion(void);
+JSValue JS_ToNumber(JSContext *ctx, JSValueConst val);
+JSValue JS_GetPropertyInt64(JSContext *ctx, JSValueConst obj, int64_t idx);
+int JS_GetClassCount(JSRuntime *rt);
+JSValue JS_NewForwarder(JSContext *ctx, JSValueConst target, const char *name,
+                        int length, bool constructor);
 
 static inline bool
 ns_quickjs_is_big_int(JSValueConst val)
@@ -80,43 +66,20 @@ JS_IsStrictEqual(JSContext *ctx, JSValueConst op1, JSValueConst op2)
     return JS_StrictEq(ctx, op1, op2);
 }
 
-static inline JSContext *
-JS_GetCallerRealm(JSContext *ctx)
+static inline JSValue
+JS_GetArrayBufferViewBuffer(JSContext *ctx, JSValueConst obj,
+                            size_t *pbyte_offset, size_t *pbyte_length)
 {
-    return ctx;
-}
-
-static inline JSContext *
-JS_GetFunctionRealm(JSContext *ctx, JSValueConst func_obj)
-{
-    (void)func_obj;
-    return ctx;
-}
-
-static inline int
-JS_RepointArrayBuffer(JSContext *ctx, JSValueConst obj, uint8_t *data,
-                      size_t byte_length)
-{
-    (void)ctx;
-    (void)obj;
-    (void)data;
-    (void)byte_length;
-    return -1;
+    return JS_GetTypedArrayBuffer(ctx, obj, pbyte_offset, pbyte_length, NULL);
 }
 
 #define JS_NewContext(rt) ns_quickjs_new_context(rt)
-#define JS_IsArray(val)   ns_quickjs_is_array(val)
-#define JS_IsError(val)   ns_quickjs_is_error(val)
+#define JS_IsArray(val)   JS_IsArrayObject(val)
+#define JS_IsError(val)   JS_IsErrorObject(val)
 #define JS_IsBigInt(val)  ns_quickjs_is_big_int(val)
 #define JS_NewArrayBuffer(ctx, buf, len, max_len, realloc_func, opaque, shared) \
     ns_quickjs_new_array_buffer(ctx, buf, len, max_len, realloc_func, opaque, shared)
 #define JS_NewTypedArray(ctx, argc, argv, type) \
     ns_quickjs_new_typed_array(ctx, argc, argv, type)
 
-#else
-
-typedef bool ns_js_bool;
-
 #endif
-
-#endif /* NS_QUICKJS_H */

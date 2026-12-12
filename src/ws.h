@@ -1,6 +1,6 @@
 /* Nordstjernen — minimal WebSocket client (libcurl-backed).
  * Copyright 2026 Andreas Røsdal
- * SPDX-License-Identifier: LicenseRef-NSL-1.0
+ * SPDX-License-Identifier: LicenseRef-NSL-1.0 OR GPL-3.0-or-later
  */
 
 #ifndef NS_WS_H
@@ -32,6 +32,7 @@ gboolean ns_ws_available(void);
 
 ns_ws *ns_ws_new(const char        *url,
                  const char        *origin,
+                 const char        *top_url,
                  const char *const *protocols,
                  const ns_ws_callbacks *cbs,
                  gpointer           user_data);
@@ -42,6 +43,8 @@ gboolean ns_ws_send_binary(ns_ws *ws, const guint8 *data, gsize len);
 void     ns_ws_close(ns_ws *ws, int code, const char *reason);
 
 int      ns_ws_state_get(ns_ws *ws);
+
+const char *ns_ws_protocol(ns_ws *ws);
 
 void     ns_ws_free(ns_ws *ws);
 

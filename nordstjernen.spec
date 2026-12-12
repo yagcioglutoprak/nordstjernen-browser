@@ -3,56 +3,68 @@
 #
 # Copyright 2026 Andreas Røsdal
 #
-# The Nordstjernen Source License v1.0 (NSL-1.0) is source-available but
-# NOT an OSI-approved / free license: it forbids "Competing Use" and limits
-# some purposes to non-commercial use. It is therefore tagged SUSE-NonFree
-# and this package belongs in a non-free repository (a home: project or
-# openSUSE's non-free area), never in openSUSE:Factory. NSL-1.0 converts to
-# the MIT license ten years after each release.
+# Nordstjernen is dual-licensed under the Nordstjernen Source License v1.0
+# (NSL-1.0) or the GNU General Public License version 3 or later, at the
+# recipient's option. The GPL option is a free, OSI-approved license, so the package
+# can be distributed under it, including in openSUSE:Factory.
 #
 
 
 Name:           nordstjernen
-Version:        1.0.26
+Version:        1.0.56
 Release:        0
 Summary:        Small, hand-written GTK web browser
-License:        SUSE-NonFree
-Group:          Productivity/Networking/Web/Browsers
+License:        (LicenseRef-NSL-1.0 OR GPL-3.0-or-later) AND Apache-2.0
 URL:            https://nordstjernen.org
+Source0:        https://github.com/nordstjernen-web/nordstjernen-sol-browser/archive/refs/tags/%{version}.tar.gz#/%{name}-%{version}.tar.gz
+# PDF.js (Apache-2.0), the PDF viewer. meson takes it from this pinned
+# tarball (subprojects/pdfjs-dist.wrap) instead of downloading it.
+Source1:        https://registry.npmjs.org/pdfjs-dist/-/pdfjs-dist-6.5.438.tgz
+# Wuffs (Apache-2.0 OR MIT) and WAMR (Apache-2.0 WITH LLVM-exception), from
+# subprojects/wuffs.wrap and subprojects/wamr.wrap.
+Source2:        https://github.com/google/wuffs/archive/refs/tags/v0.4.0-alpha.12.tar.gz#/wuffs-0.4.0-alpha.12.tar.gz
+Source3:        https://github.com/bytecodealliance/wasm-micro-runtime/archive/refs/tags/WAMR-2.4.6.tar.gz#/wasm-micro-runtime-WAMR-2.4.6.tar.gz
+ExcludeArch:    %ix86 %arm
 
 BuildRequires:  gcc
-BuildRequires:  gcc-c++
-BuildRequires:  meson >= 1.0
+BuildRequires:  meson >= 1.3
 BuildRequires:  ninja
 BuildRequires:  pkgconfig
-BuildRequires:  update-desktop-files
+BuildRequires:  hicolor-icon-theme
 BuildRequires:  pkgconfig(epoxy)
 BuildRequires:  pkgconfig(enchant-2)
+BuildRequires:  pkgconfig(gstreamer-1.0) >= 1.20
+BuildRequires:  pkgconfig(gstreamer-app-1.0) >= 1.20
+BuildRequires:  pkgconfig(gstreamer-video-1.0) >= 1.20
 BuildRequires:  pkgconfig(gtk4)
 BuildRequires:  pkgconfig(libcrypto)
-BuildRequires:  pkgconfig(libcurl) >= 7.85
+BuildRequires:  pkgconfig(libcurl) >= 8.11
 BuildRequires:  pkgconfig(libpsl)
 BuildRequires:  pkgconfig(libseccomp)
 BuildRequires:  pkgconfig(libavif)
+BuildRequires:  pkgconfig(libjxl)
 BuildRequires:  pkgconfig(libavcodec) >= 60
 BuildRequires:  pkgconfig(libavformat) >= 60
 BuildRequires:  pkgconfig(libavutil) >= 58
 BuildRequires:  pkgconfig(libswresample) >= 4
 BuildRequires:  pkgconfig(libswscale) >= 7
 BuildRequires:  pkgconfig(libwebp)
-BuildRequires:  pkgconfig(sdl2)
+BuildRequires:  pkgconfig(simde)
+BuildRequires:  pkgconfig(sdl3) >= 3.2.0
+BuildRequires:  glslang-devel
 BuildRequires:  pkgconfig(sqlite3)
 BuildRequires:  pkgconfig(uchardet)
 BuildRequires:  pkgconfig(fontconfig)
 BuildRequires:  pkgconfig(pango)
 BuildRequires:  pkgconfig(pangocairo)
 BuildRequires:  pkgconfig(pangoft2)
-Requires:       hicolor-icon-theme
 Recommends:     mpv
 Recommends:     myspell-en_US
+Requires(post): update-alternatives
+Requires(postun): update-alternatives
 
 %description
-Nordstjernen is a clean-room web browser written from scratch in C, with a
+Nordstjernen is a clean-room web browser written in C, with a
 GTK 4 user interface and a libcurl network stack. It is built to be small,
 secure, and readable by a single person end to end.
 
@@ -64,31 +76,20 @@ secure, and readable by a single person end to end.
   * No telemetry: it does not phone home and does not track the user.
 
 %prep
-%setup -q -c -T
-top=$(find "%{_sourcedir}" -name meson.build 2>/dev/null \
-      | awk '{ print length, $0 }' | sort -n | head -1 | cut -d' ' -f2-)
-echo "DIAG: top meson.build = ${top:-<none>}"
-echo "DIAG: %{_sourcedir} ="; ls -la "%{_sourcedir}"
-if [ -z "$top" ]; then
-    echo "DIAG: no meson.build under SOURCES; listing %{_builddir}:"
-    ls -laR "%{_builddir}" | head -80
-    exit 1
-fi
-cp -a "$(dirname "$top")"/. .
-test -f meson.build
+%autosetup -n nordstjernen-sol-browser-%{version}
+mkdir -p subprojects/packagecache
+cp %{SOURCE1} %{SOURCE2} %{SOURCE3} subprojects/packagecache/
 
 %build
-%ifarch i386 i486 i586 i686
-%global extra_meson -Dwasm=disabled
-%endif
 %meson \
-    -Dwebgpu=disabled \
-    -Dns-pango=disabled \
-    %{?extra_meson}
+    -Dwebgpu=disabled
 %meson_build
 
 %install
 %meson_install
+mkdir -p %{buildroot}%{_sysconfdir}/alternatives
+ln -sf %{_sysconfdir}/alternatives/open-browser-nordstjernen %{buildroot}%{_bindir}/open-browser-nordstjernen
+touch %{buildroot}%{_sysconfdir}/alternatives/open-browser-nordstjernen
 
 # The GTK browser statically compiles the engine; the embedding shared
 # library and its development header are only needed by external embedders,
@@ -98,15 +99,26 @@ rm -f %{buildroot}%{_libdir}/libnordstjernen.so
 rm -f %{buildroot}%{_includedir}/nordstjernen/libnordstjernen.h
 rmdir %{buildroot}%{_includedir}/nordstjernen 2>/dev/null || :
 
-%suse_update_desktop_file org.nordstjernen.WebBrowser
+%post
+%{_sbindir}/update-alternatives --remove internet-browser %{_bindir}/nordstjernen \
+    >/dev/null 2>&1 || :
+%{_sbindir}/update-alternatives --install %{_bindir}/open-browser-nordstjernen \
+    open-browser-nordstjernen %{_bindir}/nordstjernen 60
+
+%postun
+if [ ! -f %{_bindir}/nordstjernen ]; then
+    %{_sbindir}/update-alternatives --remove open-browser-nordstjernen %{_bindir}/nordstjernen
+fi
 
 %files
 %doc README.md
 %license %{_datadir}/nordstjernen/License.md
+%license %{_datadir}/nordstjernen/COPYING
 %{_bindir}/nordstjernen
+%{_bindir}/open-browser-nordstjernen
+%ghost %{_sysconfdir}/alternatives/open-browser-nordstjernen
 %{_bindir}/nordstjernen-renderer
 %{_bindir}/nordstjernen-audio
-%{_bindir}/nordstjernen-video
 %{_datadir}/applications/org.nordstjernen.WebBrowser.desktop
 %{_datadir}/metainfo/org.nordstjernen.WebBrowser.metainfo.xml
 %{_datadir}/nordstjernen/

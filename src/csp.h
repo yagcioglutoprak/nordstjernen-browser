@@ -1,6 +1,6 @@
 /* Nordstjernen — Content-Security-Policy parser + check.
  * Copyright 2026 Andreas Røsdal
- * SPDX-License-Identifier: LicenseRef-NSL-1.0
+ * SPDX-License-Identifier: LicenseRef-NSL-1.0 OR GPL-3.0-or-later
  */
 
 #ifndef NS_CSP_H
@@ -49,6 +49,15 @@ gboolean ns_csp_inline_script_allowed(const ns_csp *csp,
                                       const char *nonce);
 
 gboolean ns_csp_inline_event_handler_allowed(const ns_csp *csp);
+
+gboolean ns_csp_inline_style_allowed(const ns_csp *csp,
+                                     const char *body, gsize body_len,
+                                     const char *nonce,
+                                     gboolean is_attribute);
+
+gboolean ns_csp_eval_allowed(const ns_csp *csp, gboolean wasm);
+
+gboolean ns_csp_upgrades_insecure_requests(const ns_csp *csp);
 
 
 G_END_DECLS

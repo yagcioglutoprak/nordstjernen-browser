@@ -1,6 +1,6 @@
-/* Nordstjernen — Content-Security-Policy parser + check (CSP1+CSP2 subset).
+/* Nordstjernen — Content-Security-Policy parser + check (most of CSP Level 3, no reporting).
  * Copyright 2026 Andreas Røsdal
- * SPDX-License-Identifier: LicenseRef-NSL-1.0
+ * SPDX-License-Identifier: LicenseRef-NSL-1.0 OR GPL-3.0-or-later
  */
 
 #include "csp.h"
@@ -12,6 +12,12 @@
 typedef struct {
     GPtrArray *sources[NS_CSP_KIND_COUNT];
     gboolean   set[NS_CSP_KIND_COUNT];
+    int        rank[NS_CSP_KIND_COUNT];
+    GPtrArray *script_base;
+    GPtrArray *script_attr;
+    GPtrArray *style_base;
+    GPtrArray *style_attr;
+    gboolean   upgrade_insecure_requests;
 } ns_csp_policy;
 
 struct ns_csp {
@@ -23,9 +29,29 @@ policy_frame_ancestors_allows(const ns_csp_policy *p,
                               const char *parent_url,
                               const char *document_url);
 
+#define NS_CSP_RANK_ATTR 1
+#define NS_CSP_RANK_BASE 2
+#define NS_CSP_RANK_ELEM 3
+
 static ns_csp_kind
-directive_kind(const char *name)
+directive_kind(const char *name, int *rank)
 {
+    static const struct {
+        const char *name;
+        ns_csp_kind kind;
+        int         rank;
+    } refined[] = {
+        { "script-src-elem", NS_CSP_SCRIPT, NS_CSP_RANK_ELEM },
+        { "script-src-attr", NS_CSP_SCRIPT, NS_CSP_RANK_ATTR },
+        { "style-src-elem",  NS_CSP_STYLE,  NS_CSP_RANK_ELEM },
+        { "style-src-attr",  NS_CSP_STYLE,  NS_CSP_RANK_ATTR },
+    };
+    *rank = NS_CSP_RANK_BASE;
+    for (gsize i = 0; i < G_N_ELEMENTS(refined); i++) {
+        if (g_ascii_strcasecmp(name, refined[i].name) != 0) continue;
+        *rank = refined[i].rank;
+        return refined[i].kind;
+    }
     static const struct { const char *name; ns_csp_kind kind; } map[] = {
         { "default-src",     NS_CSP_DEFAULT },
         { "script-src",      NS_CSP_SCRIPT },
@@ -47,6 +73,32 @@ directive_kind(const char *name)
     return NS_CSP_KIND_COUNT;
 }
 
+static char *
+csp_normalize_source(const char *t)
+{
+    char *out = g_strdup(t);
+    if (out[0] != '\'') return out;
+    char *dash = strchr(out, '-');
+    gboolean has_value = dash && (g_ascii_strncasecmp(out, "'nonce-", 7) == 0 ||
+                                  g_ascii_strncasecmp(out, "'sha256-", 8) == 0 ||
+                                  g_ascii_strncasecmp(out, "'sha384-", 8) == 0 ||
+                                  g_ascii_strncasecmp(out, "'sha512-", 8) == 0);
+    for (char *c = out; *c && (!has_value || c <= dash); c++)
+        *c = g_ascii_tolower(*c);
+    return out;
+}
+
+static GPtrArray *
+policy_source_list(char **toks)
+{
+    GPtrArray *list = g_ptr_array_new_with_free_func(g_free);
+    for (int j = 1; toks[j]; j++) {
+        char *t = g_strstrip(toks[j]);
+        if (*t) g_ptr_array_add(list, csp_normalize_source(t));
+    }
+    return list;
+}
+
 static ns_csp_policy *
 policy_parse(const char *policy_text)
 {
@@ -55,17 +107,45 @@ policy_parse(const char *policy_text)
     for (int i = 0; clauses[i]; i++) {
         char *clause = g_strstrip(clauses[i]);
         if (!*clause) continue;
-        char **toks = g_strsplit_set(clause, " \t", -1);
+        char **toks = g_strsplit_set(clause, " \t\n\r\f", -1);
         if (!toks || !toks[0]) { g_strfreev(toks); continue; }
-        ns_csp_kind k = directive_kind(toks[0]);
-        if (k == NS_CSP_KIND_COUNT || p->set[k]) { g_strfreev(toks); continue; }
+        if (g_ascii_strcasecmp(toks[0], "upgrade-insecure-requests") == 0) {
+            p->upgrade_insecure_requests = TRUE;
+            g_strfreev(toks);
+            continue;
+        }
+        int rank = 0;
+        ns_csp_kind k = directive_kind(toks[0], &rank);
+        if (k == NS_CSP_SCRIPT && rank != NS_CSP_RANK_ELEM) {
+            GPtrArray **refined = rank == NS_CSP_RANK_ATTR ? &p->script_attr
+                                                           : &p->script_base;
+            if (!*refined) *refined = policy_source_list(toks);
+            if (rank == NS_CSP_RANK_ATTR) {
+                g_strfreev(toks);
+                continue;
+            }
+        }
+        if (k == NS_CSP_STYLE && rank != NS_CSP_RANK_ELEM) {
+            GPtrArray **refined = rank == NS_CSP_RANK_ATTR ? &p->style_attr
+                                                           : &p->style_base;
+            if (!*refined) *refined = policy_source_list(toks);
+            if (rank == NS_CSP_RANK_ATTR) {
+                g_strfreev(toks);
+                continue;
+            }
+        }
+        if (k == NS_CSP_KIND_COUNT || (p->set[k] && rank <= p->rank[k])) {
+            g_strfreev(toks);
+            continue;
+        }
         p->set[k] = TRUE;
-        if (!p->sources[k])
-            p->sources[k] = g_ptr_array_new_with_free_func(g_free);
+        p->rank[k] = rank;
+        if (p->sources[k]) g_ptr_array_free(p->sources[k], TRUE);
+        p->sources[k] = g_ptr_array_new_with_free_func(g_free);
         for (int j = 1; toks[j]; j++) {
             char *t = g_strstrip(toks[j]);
             if (!*t) continue;
-            g_ptr_array_add(p->sources[k], g_strdup(t));
+            g_ptr_array_add(p->sources[k], csp_normalize_source(t));
         }
         g_strfreev(toks);
     }
@@ -79,6 +159,10 @@ policy_free(ns_csp_policy *p)
     if (!p) return;
     for (int i = 0; i < NS_CSP_KIND_COUNT; i++)
         if (p->sources[i]) g_ptr_array_free(p->sources[i], TRUE);
+    if (p->script_base) g_ptr_array_free(p->script_base, TRUE);
+    if (p->script_attr) g_ptr_array_free(p->script_attr, TRUE);
+    if (p->style_base) g_ptr_array_free(p->style_base, TRUE);
+    if (p->style_attr) g_ptr_array_free(p->style_attr, TRUE);
     g_free(p);
 }
 
@@ -205,6 +289,7 @@ source_matches(const char *src, const char *resource_url, const char *doc_url)
     if (strcmp(src, "'self'") == 0) return ns_url_same_origin(resource_url, doc_url);
     if (strcmp(src, "'unsafe-inline'") == 0 ||
         strcmp(src, "'unsafe-eval'") == 0   ||
+        strcmp(src, "'wasm-unsafe-eval'") == 0 ||
         strcmp(src, "'strict-dynamic'") == 0)
         return FALSE;
 
@@ -251,6 +336,7 @@ source_matches(const char *src, const char *resource_url, const char *doc_url)
     else if (path_p)                            host_end = path_p;
 
     gsize host_len = (gsize)(host_end - src_host_start);
+    if (host_len == 0) return FALSE;
     gboolean host_ok;
     if (host_len >= 2 && strncmp(src_host_start, "*.", 2) == 0) {
         const char *suffix = src_host_start + 1;
@@ -462,13 +548,76 @@ ns_csp_inline_script_allowed(const ns_csp *csp,
 static gboolean
 policy_inline_event_handler_allowed(const ns_csp_policy *p)
 {
-    ns_csp_kind k = inline_script_kind(p);
-    if (k == NS_CSP_KIND_COUNT) return TRUE;
-    const GPtrArray *list = p->sources[k];
+    const GPtrArray *list = NULL;
+    if (p->script_attr) list = p->script_attr;
+    else if (p->script_base) list = p->script_base;
+    else {
+        ns_csp_kind k = inline_script_kind(p);
+        if (k == NS_CSP_KIND_COUNT) return TRUE;
+        list = p->sources[k];
+    }
     if (!list) return FALSE;
     if (list_has_token(list, "'strict-dynamic'")) return FALSE;
     if (list_has_nonce_or_hash(list)) return FALSE;
     return list_has_token(list, "'unsafe-inline'");
+}
+
+static const GPtrArray *
+policy_inline_style_list(const ns_csp_policy *p, gboolean is_attribute,
+                         gboolean *restricted)
+{
+    *restricted = TRUE;
+    if (is_attribute && p->style_attr) return p->style_attr;
+    if (is_attribute && p->style_base) return p->style_base;
+    if (p->set[NS_CSP_STYLE]) return p->sources[NS_CSP_STYLE];
+    if (p->set[NS_CSP_DEFAULT]) return p->sources[NS_CSP_DEFAULT];
+    *restricted = FALSE;
+    return NULL;
+}
+
+static gboolean
+list_hash_matches(const GPtrArray *list, const char *body, gsize body_len)
+{
+    for (guint i = 0; body && i < list->len; i++)
+        if (hash_token_matches(g_ptr_array_index(list, i), body, body_len))
+            return TRUE;
+    return FALSE;
+}
+
+static gboolean
+policy_inline_style_allowed(const ns_csp_policy *p, const char *body,
+                            gsize body_len, const char *nonce,
+                            gboolean is_attribute)
+{
+    gboolean restricted = FALSE;
+    const GPtrArray *list = policy_inline_style_list(p, is_attribute,
+                                                     &restricted);
+    if (!restricted) return TRUE;
+    if (!list) return FALSE;
+    if (!is_attribute && nonce && *nonce) {
+        g_autofree char *want = g_strdup_printf("'nonce-%s'", nonce);
+        if (list_has_token(list, want)) return TRUE;
+    }
+    if ((!is_attribute || list_has_token(list, "'unsafe-hashes'")) &&
+        list_hash_matches(list, body, body_len))
+        return TRUE;
+    if (list_has_nonce_or_hash(list)) return FALSE;
+    return list_has_token(list, "'unsafe-inline'");
+}
+
+gboolean
+ns_csp_inline_style_allowed(const ns_csp *csp, const char *body,
+                            gsize body_len, const char *nonce,
+                            gboolean is_attribute)
+{
+    if (!csp) return TRUE;
+    for (guint i = 0; i < csp->policies->len; i++) {
+        const ns_csp_policy *p = g_ptr_array_index(csp->policies, i);
+        if (!policy_inline_style_allowed(p, body, body_len, nonce,
+                                         is_attribute))
+            return FALSE;
+    }
+    return TRUE;
 }
 
 gboolean
@@ -478,6 +627,39 @@ ns_csp_inline_event_handler_allowed(const ns_csp *csp)
     for (guint i = 0; i < csp->policies->len; i++) {
         const ns_csp_policy *p = g_ptr_array_index(csp->policies, i);
         if (!policy_inline_event_handler_allowed(p))
+            return FALSE;
+    }
+    return TRUE;
+}
+
+gboolean
+ns_csp_upgrades_insecure_requests(const ns_csp *csp)
+{
+    if (!csp) return FALSE;
+    for (guint i = 0; i < csp->policies->len; i++) {
+        const ns_csp_policy *p = g_ptr_array_index(csp->policies, i);
+        if (p->upgrade_insecure_requests) return TRUE;
+    }
+    return FALSE;
+}
+
+static gboolean
+policy_eval_allowed(const ns_csp_policy *p, gboolean wasm)
+{
+    ns_csp_kind k = inline_script_kind(p);
+    if (k == NS_CSP_KIND_COUNT) return TRUE;
+    const GPtrArray *list = p->sources[k];
+    return list_has_token(list, "'unsafe-eval'") ||
+           (wasm && list_has_token(list, "'wasm-unsafe-eval'"));
+}
+
+gboolean
+ns_csp_eval_allowed(const ns_csp *csp, gboolean wasm)
+{
+    if (!csp) return TRUE;
+    for (guint i = 0; i < csp->policies->len; i++) {
+        const ns_csp_policy *p = g_ptr_array_index(csp->policies, i);
+        if (!policy_eval_allowed(p, wasm))
             return FALSE;
     }
     return TRUE;

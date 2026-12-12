@@ -1,6 +1,6 @@
 /* Nordstjernen — headless engine driver.
  * Copyright 2026 Andreas Røsdal
- * SPDX-License-Identifier: LicenseRef-NSL-1.0
+ * SPDX-License-Identifier: LicenseRef-NSL-1.0 OR GPL-3.0-or-later
  */
 
 #include "headless.h"
@@ -8,6 +8,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #ifdef G_OS_WIN32
 #include <windows.h>
@@ -16,6 +17,7 @@
 #endif
 
 #include "anim.h"
+#include "smil.h"
 #include "cache.h"
 #include "config.h"
 #include "css.h"
@@ -39,6 +41,98 @@
 #include "wpt_hook.h"
 
 static char *g_headless_doc_charset;
+
+typedef struct headless_timing {
+    gint64 start_us;
+    gint64 start_cpu_us;
+    gint64 fetch_us;
+    gint64 parse_us;
+    gint64 style_us;
+    gint64 script_us;
+    gint64 settle_us;
+    gint64 images_us;
+    gint64 paint_us;
+    gint64 encode_us;
+    gint64 first_render_us;
+    gint64 first_render_cpu_us;
+    gint64 first_paint_us;
+    gint64 first_paint_cpu_us;
+    int    hops;
+    int    status;
+    guint  nodes;
+} headless_timing;
+
+static headless_timing g_timing;
+
+static gint64
+headless_thread_cpu_us(void)
+{
+#ifdef CLOCK_THREAD_CPUTIME_ID
+    struct timespec ts;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0)
+        return (gint64)ts.tv_sec * G_USEC_PER_SEC + ts.tv_nsec / 1000;
+#endif
+    return 0;
+}
+
+static guint
+headless_count_elements(const ns_node *n)
+{
+    guint count = 0;
+    for (const ns_node *c = n ? n->first_child : NULL; c; c = c->next_sibling)
+        count += (c->kind == NS_NODE_ELEMENT) + headless_count_elements(c);
+    return count;
+}
+
+static void
+headless_time_first_paint(const ns_box *layout, int width, int height)
+{
+    if (!layout || width <= 0 || height <= 0) return;
+    cairo_surface_t *surf =
+        cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height);
+    cairo_t *cr = cairo_create(surf);
+    ns_paint(cr, layout, NULL);
+    cairo_destroy(cr);
+    cairo_surface_destroy(surf);
+    g_timing.first_paint_us =
+        g_get_monotonic_time() - g_timing.start_us - g_timing.settle_us;
+    g_timing.first_paint_cpu_us =
+        headless_thread_cpu_us() - g_timing.start_cpu_us;
+}
+
+static void
+headless_print_timing(void)
+{
+    gint64 total = g_get_monotonic_time() - g_timing.start_us;
+    gint64 cpu = headless_thread_cpu_us() - g_timing.start_cpu_us;
+    guint64 relayouts = 0, net_waits = 0;
+    double relayout_ms = 0, net_wait_ms = 0;
+    ns_engine_layout_perf(&relayouts, &relayout_ms);
+    ns_engine_blocking_perf(&net_waits, &net_wait_ms);
+    fprintf(stdout,
+            "timing: {\"total_ms\":%.1f,\"busy_ms\":%.1f,\"cpu_ms\":%.1f,"
+            "\"first_paint_ms\":%.1f,\"first_paint_cpu_ms\":%.1f,"
+            "\"first_render_ms\":%.1f,\"first_render_cpu_ms\":%.1f,"
+            "\"fetch_ms\":%.1f,\"parse_ms\":%.1f,\"style_ms\":%.1f,"
+            "\"script_ms\":%.1f,\"images_ms\":%.1f,\"paint_ms\":%.1f,"
+            "\"encode_ms\":%.1f,"
+            "\"settle_ms\":%.1f,\"relayouts\":%" G_GUINT64_FORMAT ","
+            "\"relayout_ms\":%.1f,\"net_waits\":%" G_GUINT64_FORMAT ","
+            "\"net_wait_ms\":%.1f,\"hops\":%d,\"status\":%d,"
+            "\"nodes\":%u}\n",
+            total / 1000.0, (total - g_timing.settle_us) / 1000.0, cpu / 1000.0,
+            g_timing.first_paint_us / 1000.0,
+            g_timing.first_paint_cpu_us / 1000.0,
+            g_timing.first_render_us / 1000.0,
+            g_timing.first_render_cpu_us / 1000.0,
+            g_timing.fetch_us / 1000.0, g_timing.parse_us / 1000.0,
+            g_timing.style_us / 1000.0, g_timing.script_us / 1000.0,
+            g_timing.images_us / 1000.0, g_timing.paint_us / 1000.0,
+            g_timing.encode_us / 1000.0,
+            g_timing.settle_us / 1000.0, relayouts, relayout_ms, net_waits,
+            net_wait_ms, g_timing.hops, g_timing.status, g_timing.nodes);
+    fflush(stdout);
+}
 
 static gboolean
 settle_quit_cb(gpointer user_data)
@@ -98,15 +192,9 @@ fetch_videos_into_layout(ns_box **root_slot, const char *base_url)
         g_ptr_array_free(vids, TRUE);
 
         ns_video *made = NULL;
-        gsize sn = want_src ? strcspn(want_src, "?#") : 0;
         gboolean inline_video = want_src &&
-            ((sn >= 4 && g_ascii_strncasecmp(want_src + sn - 4, ".mpg", 4) == 0) ||
-             (sn >= 4 && g_ascii_strncasecmp(want_src + sn - 4, ".m1v", 4) == 0) ||
-             (sn >= 5 && g_ascii_strncasecmp(want_src + sn - 5, ".mpeg", 5) == 0)
-#ifdef NS_HAVE_LIBAV
-             || (sn >= 5 && g_ascii_strncasecmp(want_src + sn - 5, ".webm", 5) == 0)
-#endif
-             );
+            !g_str_has_prefix(want_src, "blob:") &&
+            ns_video_url_is_inline(want_src);
         if (inline_video) {
             ns_response *resp = ns_engine_fetch_blocking(want_src, base_url, NULL);
             if (resp && !resp->error && resp->body && resp->body->len > 0) {
@@ -174,11 +262,35 @@ fetch_videos_into_layout(ns_box **root_slot, const char *base_url)
 
 static ns_print_setup g_headless_print_setup;
 
-static int
-write_capture(const ns_box *root, const char *path, ns_headless_dump kind)
+static char *
+headless_document_title(ns_node *doc)
 {
-    if (kind == NS_DUMP_PRINT)
-        return ns_engine_write_pdf_paged(root, path, &g_headless_print_setup);
+    ns_node *title = doc ? ns_node_find_first_element(doc, "title") : NULL;
+    char *raw = title ? ns_node_collect_text(title) : NULL;
+    if (!raw) return NULL;
+    char **words = g_strsplit_set(g_strstrip(raw), " \t\n\r\f", -1);
+    GString *out = g_string_new(NULL);
+    for (char **w = words; *w; w++) {
+        if (!**w) continue;
+        if (out->len) g_string_append_c(out, ' ');
+        g_string_append(out, *w);
+    }
+    g_strfreev(words);
+    g_free(raw);
+    return g_string_free(out, FALSE);
+}
+
+static int
+write_capture(const ns_box *root, const char *path, ns_headless_dump kind,
+              ns_node *doc, const char *url)
+{
+    if (kind == NS_DUMP_PRINT) {
+        char *title = headless_document_title(doc);
+        ns_engine_pdf job = { .content_scale = 1.0, .title = title, .url = url };
+        int rc = ns_engine_write_pdf_job(root, path, &g_headless_print_setup, &job);
+        g_free(title);
+        return rc;
+    }
     if (kind == NS_DUMP_PDF) return ns_engine_write_pdf(root, path);
     return ns_engine_write_png(root, path);
 }
@@ -193,6 +305,7 @@ headless_js_log(const char *line, gpointer user_data)
 
 static gboolean g_headless_layout_dirty;
 static gboolean g_headless_styles_stale;
+static gboolean g_headless_images_arrived;
 
 static void
 headless_js_mutated(gpointer user_data) { (void)user_data; g_headless_layout_dirty = TRUE; }
@@ -202,6 +315,8 @@ typedef struct headless_nav_capture {
     char *pending_post_body;
     gsize pending_post_len;
     char *pending_post_ct;
+    ns_js *js;
+    const char *page_url;
 } headless_nav_capture;
 
 static void
@@ -270,19 +385,28 @@ headless_reveal_fragment(ns_node *doc, const char *frag)
     g_array_free(items, TRUE);
 }
 
-static void
-headless_js_form_submit(const ns_node *form, const ns_node *submitter,
-                        gpointer user_data)
+static gboolean
+headless_form_submission(headless_nav_capture *cap, const ns_node *form,
+                         const ns_node *submitter, ns_js_form_submission *sub)
 {
-    headless_nav_capture *cap = user_data;
-    if (!cap || !form) return;
+    if (cap->js) return ns_js_form_prepare_submission(cap->js, form, submitter,
+                                                      sub);
+    memset(sub, 0, sizeof *sub);
+    gboolean from_button = submitter && submitter != form &&
+                           ns_form_is_submit_trigger(submitter);
     const char *method = ns_element_get_attr(form, "method");
-    gboolean is_post = method && g_ascii_strcasecmp(method, "post") == 0;
+    const char *formmethod = from_button
+        ? ns_element_get_attr(submitter, "formmethod") : NULL;
+    if (formmethod && *formmethod) method = formmethod;
+    sub->is_post = method && g_ascii_strcasecmp(method, "post") == 0;
+    sub->is_dialog = method && g_ascii_strcasecmp(method, "dialog") == 0;
     const char *action = ns_element_get_attr(form, "action");
-    if (!action) action = "";
+    const char *formaction = from_button
+        ? ns_element_get_attr(submitter, "formaction") : NULL;
+    sub->action = g_strdup(formaction && *formaction ? formaction : action);
     GString *q = g_string_new(NULL);
     gboolean first = TRUE;
-    const ns_node *doc = ns_node_root(form);
+    const ns_node *doc = ns_node_document_or_root(form);
     const ns_node *root = doc ? doc : form;
     const char *accept_charset = ns_element_get_attr(form, "accept-charset");
     ns_form_set_submission_charset(
@@ -291,23 +415,74 @@ headless_js_form_submit(const ns_node *form, const ns_node *submitter,
     ns_form_collect_inputs(form, root, root, q, &first,
                            submitter != form ? submitter : NULL);
     ns_form_set_submission_charset(NULL);
-    headless_nav_capture_clear_post(cap);
-    g_free(cap->pending_url);
-    if (is_post) {
-        cap->pending_url = g_strdup(action);
-        cap->pending_post_len = q->len;
-        cap->pending_post_body = g_string_free(q, FALSE);
-        cap->pending_post_ct = g_strdup("application/x-www-form-urlencoded");
+    sub->body_len = q->len;
+    sub->body = g_string_free(q, FALSE);
+    sub->content_type = g_strdup("application/x-www-form-urlencoded");
+    return TRUE;
+}
+
+static void
+headless_js_form_submit(const ns_node *form, const ns_node *submitter,
+                        gpointer user_data)
+{
+    headless_nav_capture *cap = user_data;
+    if (!cap || !form) return;
+    ns_js_form_submission sub;
+    if (!headless_form_submission(cap, form, submitter, &sub) || sub.is_dialog) {
+        ns_js_form_submission_clear(&sub);
         return;
     }
-    char *url;
-    if (q->len > 0) {
-        const char *sep = strchr(action, '?') ? "&" : "?";
-        url = g_strdup_printf("%s%s%s", action, sep, q->str);
-    } else {
-        url = g_strdup(action);
+    const char *frame_url = cap->js ? ns_js_node_frame_url(cap->js, form) : NULL;
+    const char *doc_url = frame_url ? frame_url : cap->page_url;
+    const ns_node *doc = ns_node_document_or_root(form);
+    g_autofree char *base = cap->js && doc && doc->kind == NS_NODE_DOCUMENT
+        ? ns_js_base_url_for_document(cap->js, doc, doc_url) : NULL;
+    const char *resolve_base = base ? base : doc_url;
+    if (!resolve_base || g_str_has_prefix(resolve_base, "about:"))
+        resolve_base = cap->page_url;
+    char *action = (sub.action && *sub.action)
+        ? (resolve_base ? ns_url_resolve(resolve_base, sub.action)
+                        : g_strdup(sub.action))
+        : g_strdup(doc_url ? doc_url : "");
+    if (!action) {
+        ns_js_form_submission_clear(&sub);
+        return;
     }
-    g_string_free(q, TRUE);
+    if (cap->js && !ns_js_csp_form_action_allowed(cap->js, form, action)) {
+        g_free(action);
+        ns_js_form_submission_clear(&sub);
+        return;
+    }
+    if (sub.is_post) {
+        if (cap->js && ns_js_form_submit_into_frame(cap->js, form, sub.target,
+                                                    action, sub.body,
+                                                    sub.body_len,
+                                                    sub.content_type)) {
+            sub.body = NULL;
+            g_free(action);
+            ns_js_form_submission_clear(&sub);
+            return;
+        }
+        headless_nav_capture_clear_post(cap);
+        g_free(cap->pending_url);
+        cap->pending_url = action;
+        cap->pending_post_len = sub.body_len;
+        cap->pending_post_body = g_steal_pointer(&sub.body);
+        cap->pending_post_ct = g_steal_pointer(&sub.content_type);
+        ns_js_form_submission_clear(&sub);
+        return;
+    }
+    char *url = ns_js_form_get_action_url(action, sub.body);
+    g_free(action);
+    if (cap->js && ns_js_form_submit_into_frame(cap->js, form, sub.target, url,
+                                                NULL, 0, NULL)) {
+        g_free(url);
+        ns_js_form_submission_clear(&sub);
+        return;
+    }
+    ns_js_form_submission_clear(&sub);
+    headless_nav_capture_clear_post(cap);
+    g_free(cap->pending_url);
     cap->pending_url = url;
 }
 
@@ -320,17 +495,49 @@ static int ns_headless_run_one(const ns_headless_opts *opts,
 typedef struct {
     const char *name;
     const char *jskey;
+    const char *jscode;
     int         code;
 } rdrv_keymap;
 
 static const rdrv_keymap rdrv_keys[] = {
-    {"Enter", "Enter", 13}, {"Return", "Enter", 13},
-    {"Backspace", "Backspace", 8}, {"Delete", "Delete", 46},
-    {"Tab", "Tab", 9}, {"Escape", "Escape", 27},
-    {"Left", "ArrowLeft", 37}, {"Right", "ArrowRight", 39},
-    {"Up", "ArrowUp", 38}, {"Down", "ArrowDown", 40},
-    {"Home", "Home", 36}, {"End", "End", 35},
+    {"Enter", "Enter", "Enter", 13}, {"Return", "Enter", "Enter", 13},
+    {"Backspace", "Backspace", "Backspace", 8},
+    {"Delete", "Delete", "Delete", 46},
+    {"Tab", "Tab", "Tab", 9}, {"Escape", "Escape", "Escape", 27},
+    {"Left", "ArrowLeft", "ArrowLeft", 37},
+    {"Right", "ArrowRight", "ArrowRight", 39},
+    {"Up", "ArrowUp", "ArrowUp", 38}, {"Down", "ArrowDown", "ArrowDown", 40},
+    {"Home", "Home", "Home", 36}, {"End", "End", "End", 35},
+    {"Space", " ", "Space", 32},
 };
+
+static void
+rdrv_key_resolve(const char *name, const char **jskey, char jscode[16],
+                 int *code, gboolean *printable)
+{
+    *jskey = name;
+    *code = 0;
+    *printable = FALSE;
+    g_strlcpy(jscode, name, 16);
+    for (gsize k = 0; k < G_N_ELEMENTS(rdrv_keys); k++)
+        if (g_ascii_strcasecmp(name, rdrv_keys[k].name) == 0) {
+            *jskey = rdrv_keys[k].jskey;
+            g_strlcpy(jscode, rdrv_keys[k].jscode, 16);
+            *code = rdrv_keys[k].code;
+            *printable = rdrv_keys[k].code == 32;
+            return;
+        }
+    if (name[0] && !name[1] && g_ascii_isgraph(name[0])) {
+        *printable = TRUE;
+        if (g_ascii_isalpha(name[0])) {
+            *code = g_ascii_toupper(name[0]);
+            g_snprintf(jscode, 16, "Key%c", g_ascii_toupper(name[0]));
+        } else if (g_ascii_isdigit(name[0])) {
+            *code = name[0];
+            g_snprintf(jscode, 16, "Digit%c", name[0]);
+        }
+    }
+}
 
 static void
 rdrv_drain_console(ns_rproc_http *r)
@@ -390,6 +597,7 @@ rdrv_run_actions(ns_rproc_http *r, const char *spec, int vw, int vh,
                  int settle_ms)
 {
     char **acts = g_strsplit(spec, ";", -1);
+    int sx = 0, sy = 0;
     for (int i = 0; acts[i]; i++) {
         char *a = g_strstrip(acts[i]);
         if (!*a) continue;
@@ -410,37 +618,46 @@ rdrv_run_actions(ns_rproc_http *r, const char *spec, int vw, int vh,
             double x = 0, y = 0;
             if (sscanf(a + 7, "%d %lf , %lf", &kind, &x, &y) != 3) continue;
             char *text = ns_rproc_http_select(r, kind, (int)x, (int)y);
-            if (kind == 4)
+            if (kind == 4 || kind == 7)
                 fprintf(stdout, "act-select: %s\n", text ? text : "");
             g_free(text);
         } else if (g_str_has_prefix(a, "rightclick ")) {
             double x = 0, y = 0;
             if (sscanf(a + 11, "%lf , %lf", &x, &y) != 2) continue;
-            int prevented = 0;
-            ns_rproc_http_contextmenu(r, (int)x, (int)y, &prevented);
-            fprintf(stderr, "[headless] rightclick %g,%g prevented=%d\n",
-                    x, y, prevented);
+            int prevented = 0, edit = 0;
+            ns_rproc_http_contextmenu(r, (int)x, (int)y, &prevented, &edit);
+            fprintf(stderr,
+                    "[headless] rightclick %g,%g prevented=%d edit=%d\n",
+                    x, y, prevented, edit);
         } else if (g_str_has_prefix(a, "type ")) {
             const char *text = a + 5;
             fprintf(stderr, "[headless] type \"%s\"\n", text);
             char *h = ns_rproc_http_key(r, 2, text, "", 0, 0);
             g_free(h);
+        } else if (g_str_has_prefix(a, "paste ")) {
+            char *text = g_strcompress(a + 6);
+            fprintf(stderr, "[headless] paste \"%s\"\n", a + 6);
+            char *h = ns_rproc_http_key(r, 4, text, "", 0, 0);
+            g_free(h);
+            g_free(text);
         } else if (g_str_has_prefix(a, "key ")) {
             const char *name = g_strstrip(a + 4);
             fprintf(stderr, "[headless] key %s\n", name);
-            const char *jskey = name;
+            const char *jskey = NULL;
+            char jscode[16];
             int code = 0;
-            for (gsize k = 0; k < G_N_ELEMENTS(rdrv_keys); k++)
-                if (g_ascii_strcasecmp(name, rdrv_keys[k].name) == 0) {
-                    jskey = rdrv_keys[k].jskey;
-                    code = rdrv_keys[k].code;
-                    break;
-                }
-            char *h = ns_rproc_http_key(r, 0, jskey, jskey, code, 0);
+            gboolean printable = FALSE;
+            rdrv_key_resolve(name, &jskey, jscode, &code, &printable);
+            char *h = ns_rproc_http_key(r, 0, jskey, jscode, code,
+                                        NS_KEY_MOD_TEXT_SEPARATE);
             if (h && *h)
                 rdrv_follow_nav(r, g_strdup(h), vw, vh, settle_ms);
             g_free(h);
-            char *hu = ns_rproc_http_key(r, 1, jskey, jskey, code, 0);
+            if (printable) {
+                g_free(ns_rproc_http_key(r, 3, jskey, jscode, code, 0));
+                g_free(ns_rproc_http_key(r, 2, jskey, "", 0, 0));
+            }
+            char *hu = ns_rproc_http_key(r, 1, jskey, jscode, code, 0);
             g_free(hu);
         } else if (g_str_has_prefix(a, "eval ")) {
             char *res = ns_rproc_http_eval(r, a + 5);
@@ -465,7 +682,7 @@ rdrv_run_actions(ns_rproc_http *r, const char *spec, int vw, int vh,
             ns_rproc_http_frame fr;
             char *inv = ns_rproc_http_eval(r, "0");
             free(inv);
-            int shot_rc = *path ? ns_rproc_http_render(r, vw, vh, 0, 0, 1.0, 0, &fr)
+            int shot_rc = *path ? ns_rproc_http_render(r, vw, vh, sx, sy, 1.0, 0, &fr)
                                 : -2;
             if (shot_rc == 0) {
                 if (fr.ok && fr.pixels && fr.width > 0 && fr.height > 0) {
@@ -502,7 +719,7 @@ rdrv_run_actions(ns_rproc_http *r, const char *spec, int vw, int vh,
                 ns_rproc_http_page pg;
                 ns_rproc_http_set_viewport(r, vw, vh, &pg);
                 ns_rproc_http_frame fr;
-                if (ns_rproc_http_render(r, vw, vh, 0, 0, 1.0, 0, &fr) == 0) {
+                if (ns_rproc_http_render(r, vw, vh, sx, sy, 1.0, 0, &fr) == 0) {
                     free(fr.nav);
                     free(fr.webgl);
                     free(fr.camera);
@@ -511,13 +728,30 @@ rdrv_run_actions(ns_rproc_http *r, const char *spec, int vw, int vh,
                     free(fr.window_action);
                     }
             }
+        } else if (g_str_has_prefix(a, "scroll ")) {
+            double x = 0, y = 0;
+            if (sscanf(a + 7, "%lf , %lf", &x, &y) != 2) continue;
+            fprintf(stderr, "[headless] scroll %g,%g\n", x, y);
+            sx = (int)x;
+            sy = (int)y;
+            ns_rproc_http_frame fr;
+            if (ns_rproc_http_render(r, vw, vh, sx, sy, 1.0, 0, &fr) == 0) {
+                free(fr.nav);
+                free(fr.webgl);
+                free(fr.camera);
+                free(fr.download);
+                free(fr.audio);
+                free(fr.window_action);
+            }
+        } else if (strcmp(a, "plugin") == 0) {
+            g_free(ns_rproc_http_extension_action(r, ""));
         } else if (g_str_has_prefix(a, "wait ")) {
             gint64 ms = g_ascii_strtoll(a + 5, NULL, 10);
             fprintf(stderr, "[headless] wait %" G_GINT64_FORMAT "ms\n", ms);
             gint64 end = g_get_monotonic_time() + ms * 1000;
             while (g_get_monotonic_time() < end) {
                 ns_rproc_http_frame fr;
-                if (ns_rproc_http_render(r, vw, vh, 0, 0, 1.0, 0, &fr) == 0) {
+                if (ns_rproc_http_render(r, vw, vh, sx, sy, 1.0, 0, &fr) == 0) {
                     char *nav = (fr.nav && *fr.nav) ? g_strdup(fr.nav) : NULL;
                     free(fr.nav);
                     free(fr.webgl);
@@ -539,6 +773,7 @@ rdrv_run_actions(ns_rproc_http *r, const char *spec, int vw, int vh,
 
 typedef struct {
     const ns_headless_opts *opts;
+    const char             *renderer_path;
     GMainLoop              *loop;
     int                     rc;
 } rdrv_ctx;
@@ -558,12 +793,14 @@ rdrv_thread(gpointer data)
     int vw = o->viewport_width > 0 ? o->viewport_width : 1000;
     int vh = o->viewport_height > 0 ? o->viewport_height
                                     : (int)((double)vw * 0.75);
-    ns_rproc_http *r = ns_rproc_http_spawn_shm(NULL, vw, vh);
+    ns_rproc_http *r = ns_rproc_http_spawn_shm(c->renderer_path, vw, vh);
     if (!r) {
         c->rc = 2;
         g_idle_add(rdrv_quit, c->loop);
         return NULL;
     }
+    if (ns_css_device_pixel_ratio() != 1.0)
+        ns_rproc_http_set_device_pixel_ratio(r, ns_css_device_pixel_ratio());
 
     ns_rproc_http_page pg;
     if (ns_rproc_http_open(r, o->url, vw, vh, o->settle_ms, &pg) != 0) {
@@ -613,8 +850,12 @@ rdrv_thread(gpointer data)
 static int
 ns_headless_run_via_renderer(const ns_headless_opts *opts)
 {
-    ns_rproc_single_process_enable();
-    rdrv_ctx ctx = { opts, g_main_loop_new(NULL, FALSE), 0 };
+    const char *renderer = g_getenv("NS_HEADLESS_RENDERER");
+    if (!renderer || !*renderer) {
+        renderer = NULL;
+        ns_rproc_single_process_enable();
+    }
+    rdrv_ctx ctx = { opts, renderer, g_main_loop_new(NULL, FALSE), 0 };
     GThread *t = g_thread_new("ns-headless-drv", rdrv_thread, &ctx);
     g_main_loop_run(ctx.loop);
     g_thread_join(t);
@@ -626,7 +867,7 @@ static gboolean
 ns_headless_renderer_capable(const ns_headless_opts *opts)
 {
     if (g_getenv("NS_HEADLESS_LEGACY")) return FALSE;
-    if (opts->wpt) return FALSE;
+    if (opts->wpt || opts->timing) return FALSE;
     if (opts->inspect && *opts->inspect) return FALSE;
     if (opts->inspect_at && *opts->inspect_at) return FALSE;
     if (opts->dump == NS_DUMP_PNG || opts->dump == NS_DUMP_PDF ||
@@ -651,10 +892,15 @@ ns_headless_run(const ns_headless_opts *opts)
     if (opts->debug_levels)
         dlog_sub = ns_debug_log_subscribe(headless_dlog_listener,
                                           GUINT_TO_POINTER(opts->debug_levels));
-    int rc = ns_headless_renderer_capable(opts)
+    memset(&g_timing, 0, sizeof g_timing);
+    g_timing.start_us = g_get_monotonic_time();
+    g_timing.start_cpu_us = headless_thread_cpu_us();
+    gboolean via_renderer = ns_headless_renderer_capable(opts);
+    int rc = via_renderer
              ? ns_headless_run_via_renderer(opts)
              : ns_headless_run_one(opts, opts->url, 0, NULL,
                                    NULL, 0, NULL);
+    if (opts->timing) headless_print_timing();
     if (dlog_sub) ns_debug_log_unsubscribe(dlog_sub);
     return rc;
 }
@@ -665,6 +911,37 @@ headless_video_event(const void *node, const char *kind, double value,
 {
     ns_js *js = ud;
     if (js) ns_js_video_event(js, node, kind, value);
+}
+
+static gboolean
+headless_media_seek(const void *node, double seconds, gpointer ud)
+{
+    ns_video_cache *cache = ud;
+    return cache && ns_video_cache_seek_node(cache, node, seconds,
+                                             g_get_monotonic_time());
+}
+
+static void
+headless_media_play(const void *node, gboolean play, gpointer ud)
+{
+    ns_video_cache *cache = ud;
+    if (cache)
+        ns_video_cache_set_node_playing(cache, node, play,
+                                        g_get_monotonic_time());
+}
+
+static void
+headless_media_muted(const void *node, gboolean muted, gpointer ud)
+{
+    ns_video_cache *cache = ud;
+    if (cache) ns_video_cache_set_node_muted(cache, node, muted);
+}
+
+static void
+headless_media_volume(const void *node, double volume, gpointer ud)
+{
+    ns_video_cache *cache = ud;
+    if (cache) ns_video_cache_set_node_volume(cache, node, volume);
 }
 
 static gboolean
@@ -681,14 +958,15 @@ headless_mse_data(guint stream_id, char kind, const guint8 *data, gsize len,
 }
 
 static double
-headless_mse_buffered(guint stream_id, char kind, double *start, gpointer ud)
+headless_mse_buffered(guint stream_id, char kind, int index, double *start,
+                      gpointer ud)
 {
     ns_video_cache *cache = ud;
     if (!cache) {
         if (start) *start = 0.0;
         return 0.0;
     }
-    return ns_video_cache_mse_buffered(cache, stream_id, kind, start);
+    return ns_video_cache_mse_buffered(cache, stream_id, kind, index, start);
 }
 
 static gboolean
@@ -707,6 +985,16 @@ headless_mse_bytes(guint stream_id, char kind, gpointer ud)
     return cache ? ns_video_cache_mse_bytes(cache, stream_id, kind) : 0;
 }
 
+static ns_texture *
+headless_media_frame(const void *node, const char **out_url,
+                     const char **out_cors, gpointer ud)
+{
+    ns_video_cache *cache = ud;
+    return cache ? ns_video_cache_frame_for_node(cache, node, out_url,
+                                                 out_cors)
+                 : NULL;
+}
+
 typedef struct headless_flush_ctx {
     ns_node           *doc;
     ns_js             *js;
@@ -716,6 +1004,7 @@ typedef struct headless_flush_ctx {
     ns_image_cache    *image_cache;
     ns_video_cache    *video_cache;
     ns_anim           *anim;
+    ns_smil           *smil;
     GHashTable        *css_cache;
     GHashTable       **styles;
     ns_box           **layout;
@@ -723,6 +1012,13 @@ typedef struct headless_flush_ctx {
     gsize              caret;
     gsize              anchor;
     gboolean           relaying;
+    gboolean           scroll_pass;
+    GHashTable        *retired_styles;
+    guint64            styles_serial;
+    guint64            layout_serial;
+    guint64            images_scanned_serial;
+    GHashTable        *images_requested;
+    GPtrArray         *image_sessions;
 } headless_flush_ctx;
 
 static const ns_node *
@@ -730,6 +1026,20 @@ headless_focus(const headless_flush_ctx *c)
 {
     const ns_node *focused = c->js ? ns_js_focused_node(c->js) : NULL;
     return focused ? focused : c->focused;
+}
+
+static void headless_relayout(headless_flush_ctx *c);
+
+static void
+headless_relayout_scroll_pass(headless_flush_ctx *c)
+{
+    gboolean layout = FALSE;
+    if (c->scroll_pass || !ns_anim_scroll_fresh(c->anim) ||
+        !ns_engine_anim_scroll_sync(c->anim, *c->layout, c->vw, c->vh, &layout))
+        return;
+    c->scroll_pass = TRUE;
+    headless_relayout(c);
+    c->scroll_pass = FALSE;
 }
 
 static void
@@ -742,8 +1052,10 @@ headless_relayout(headless_flush_ctx *c)
     }
     c->relaying = TRUE;
     if (g_getenv("NS_ANIM_DEBUG")) g_printerr("[anim] headless_relayout\n");
+    GHashTable *scroll_save = ns_box_scroll_save(*c->layout);
     if (c->js && *c->layout) ns_js_set_layout_root(c->js, NULL);
     if (*c->layout) { ns_paint_3d_invalidate(); ns_box_free(*c->layout); *c->layout = NULL; }
+    g_clear_pointer(&c->retired_styles, g_hash_table_destroy);
     if (c->js && *c->styles) ns_js_set_style_table(c->js, NULL);
     if (*c->styles) { g_hash_table_destroy(*c->styles); *c->styles = NULL; }
 
@@ -751,7 +1063,91 @@ headless_relayout(headless_flush_ctx *c)
                                     c->image_cache, c->anim, c->js,
                                     c->css_cache, headless_focus(c), NULL,
                                     c->caret, c->anchor, c->layout);
+    ns_box_scroll_restore(*c->layout, scroll_save);
     c->relaying = FALSE;
+    c->layout_serial++;
+    c->styles_serial = c->js ? ns_js_mutation_serial(c->js) : 0;
+    headless_relayout_scroll_pass(c);
+}
+
+static void
+headless_image_arrived(gpointer user_data)
+{
+    (void)user_data;
+    g_headless_layout_dirty = TRUE;
+    g_headless_images_arrived = TRUE;
+}
+
+static void
+headless_stream_images(headless_flush_ctx *c)
+{
+    if (!c->image_cache || !*c->layout ||
+        c->images_scanned_serial == c->layout_serial)
+        return;
+    c->images_scanned_serial = c->layout_serial;
+    if (!c->images_requested)
+        c->images_requested = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                    g_free, NULL);
+    if (!c->image_sessions)
+        c->image_sessions = g_ptr_array_new_with_free_func(
+            (GDestroyNotify)ns_engine_img_session_close);
+    g_autofree char *img_base = ns_js_base_url_for_document(c->js, c->doc,
+                                                            c->base);
+    ns_engine_img_session *session =
+        ns_engine_fetch_images_start(*c->layout, img_base ? img_base : c->base,
+                                     c->base, c->image_cache,
+                                     c->images_requested, 0.0, c->vh, NULL,
+                                     headless_image_arrived, c);
+    if (session) g_ptr_array_add(c->image_sessions, session);
+}
+
+static void
+headless_stop_images(headless_flush_ctx *c)
+{
+    g_clear_pointer(&c->image_sessions, g_ptr_array_unref);
+    g_clear_pointer(&c->images_requested, g_hash_table_destroy);
+}
+
+static void
+headless_sync_scroll_timelines(headless_flush_ctx *fc)
+{
+    gboolean layout = FALSE;
+    if (!ns_engine_anim_scroll_sync(fc->anim, *fc->layout, fc->vw, fc->vh, &layout))
+        return;
+    g_headless_styles_stale = TRUE;
+    if (layout) g_headless_layout_dirty = TRUE;
+}
+
+static void headless_flush_layout(gpointer ud);
+
+static void
+headless_flush_style(gpointer ud)
+{
+    headless_flush_ctx *c = ud;
+    if (!c || !c->js || c->relaying) return;
+    if (!*c->layout || !*c->styles) {
+        headless_flush_layout(ud);
+        return;
+    }
+    if (ns_js_consume_mutated(c->js)) g_headless_layout_dirty = TRUE;
+    if (!g_headless_styles_stale &&
+        c->styles_serial == ns_js_mutation_serial(c->js))
+        return;
+    g_headless_styles_stale = FALSE;
+    g_headless_layout_dirty = TRUE;
+    c->relaying = TRUE;
+    GHashTable *fresh = ns_engine_restyle(c->doc, c->base, c->vw, c->vh,
+                                          c->image_cache, c->anim, c->js,
+                                          c->css_cache, headless_focus(c),
+                                          NULL);
+    c->relaying = FALSE;
+    if (!fresh) return;
+    if (c->retired_styles)
+        g_hash_table_destroy(*c->styles);
+    else
+        c->retired_styles = *c->styles;
+    *c->styles = fresh;
+    c->styles_serial = ns_js_mutation_serial(c->js);
 }
 
 static void
@@ -774,36 +1170,74 @@ typedef struct {
     gboolean            pending_mutation;
 } settle_state;
 
-static gboolean
-settle_raf_tick(gpointer user_data)
+static void
+settle_tick_media(headless_flush_ctx *fc, gint64 now)
 {
-    settle_state *s = user_data;
-    headless_flush_ctx *fc = s->fc;
-    gint64 now = g_get_monotonic_time();
     if (fc->image_cache) ns_image_cache_tick(fc->image_cache, now);
     if (fc->video_cache) {
         if (*fc->layout)
             ns_video_cache_discover(fc->video_cache, *fc->layout, fc->doc, now);
         ns_video_cache_tick(fc->video_cache, now);
     }
+}
+
+static void
+headless_tick_smil(headless_flush_ctx *fc, gint64 now)
+{
+    ns_smil_tick(fc->smil, fc->js ? ns_js_mutation_serial(fc->js) : 0, now);
+    ns_js_dispatch_smil_events(fc->js, fc->smil);
+}
+
+static gboolean
+settle_tick_scripts(headless_flush_ctx *fc, gint64 now)
+{
+    headless_sync_scroll_timelines(fc);
     if (fc->anim && ns_anim_tick(fc->anim, now)) {
         g_headless_styles_stale = TRUE;
         if (ns_anim_needs_layout(fc->anim)) g_headless_layout_dirty = TRUE;
     }
     if (fc->anim && fc->js) ns_js_dispatch_anim_events(fc->js, fc->anim);
+    headless_tick_smil(fc, now);
     if (fc->js) ns_js_run_animation_frame(fc->js);
-    if (fc->js && ns_js_consume_mutated(fc->js)) {
-        s->pending_mutation = TRUE;
-        g_headless_styles_stale = TRUE;
-    }
+    if (!fc->js || !ns_js_consume_mutated(fc->js)) return FALSE;
+    g_headless_styles_stale = TRUE;
+    return TRUE;
+}
+
+static void
+settle_tick_flush(settle_state *s, gint64 now)
+{
     if (g_headless_layout_dirty) s->pending_mutation = TRUE;
-    if (s->pending_mutation && now - s->last_flush_us >= 200000) {
-        g_headless_layout_dirty = FALSE;
-        g_headless_styles_stale = FALSE;
-        headless_relayout(fc);
-        s->pending_mutation = FALSE;
-        s->last_flush_us = g_get_monotonic_time();
-    }
+    if (!s->pending_mutation || now - s->last_flush_us < 200000) return;
+    g_headless_layout_dirty = FALSE;
+    g_headless_styles_stale = FALSE;
+    headless_relayout(s->fc);
+    s->pending_mutation = FALSE;
+    s->last_flush_us = g_get_monotonic_time();
+}
+
+static void
+settle_tick_media_loads(settle_state *s)
+{
+    headless_flush_ctx *fc = s->fc;
+    if (!g_headless_images_arrived || s->pending_mutation ||
+        g_headless_layout_dirty || !*fc->layout)
+        return;
+    g_headless_images_arrived = FALSE;
+    if (fc->js) ns_js_fire_media_load_events(fc->js, *fc->layout);
+}
+
+static gboolean
+settle_raf_tick(gpointer user_data)
+{
+    settle_state *s = user_data;
+    if (ns_js_page_busy(s->fc->js)) return G_SOURCE_CONTINUE;
+    gint64 now = g_get_monotonic_time();
+    settle_tick_media(s->fc, now);
+    if (settle_tick_scripts(s->fc, now)) s->pending_mutation = TRUE;
+    settle_tick_flush(s, now);
+    settle_tick_media_loads(s);
+    headless_stream_images(s->fc);
     return G_SOURCE_CONTINUE;
 }
 
@@ -811,6 +1245,7 @@ static void
 settle_main_loop(int ms, headless_flush_ctx *fc)
 {
     if (ms <= 0 || !fc) return;
+    gint64 started = g_get_monotonic_time();
     GMainLoop *loop = g_main_loop_new(NULL, FALSE);
     g_timeout_add(ms, settle_quit_cb, loop);
     settle_state st = { .fc = fc, .last_flush_us = g_get_monotonic_time() };
@@ -818,6 +1253,7 @@ settle_main_loop(int ms, headless_flush_ctx *fc)
     g_main_loop_run(loop);
     g_source_remove(raf_id);
     g_main_loop_unref(loop);
+    g_timing.settle_us += g_get_monotonic_time() - started;
 }
 
 static const char *const ns_wpt_poll_js =
@@ -853,7 +1289,8 @@ static gboolean
 wpt_poll_cb(gpointer user_data)
 {
     wpt_wait_state *w = user_data;
-    if (!wpt_results_ready(w->fc->js)) return G_SOURCE_CONTINUE;
+    if (ns_js_page_busy(w->fc->js) || !wpt_results_ready(w->fc->js))
+        return G_SOURCE_CONTINUE;
     w->done = TRUE;
     g_main_loop_quit(w->loop);
     return G_SOURCE_REMOVE;
@@ -867,26 +1304,47 @@ wpt_eval(ns_js *js, const char *src)
     return r;
 }
 
+static gboolean
+wpt_wait_for_results(headless_flush_ctx *fc, int timeout_ms)
+{
+    if (wpt_results_ready(fc->js)) return TRUE;
+    GMainLoop *loop = g_main_loop_new(NULL, FALSE);
+    wpt_wait_state w = { .loop = loop, .fc = fc };
+    settle_state st = { .fc = fc, .last_flush_us = g_get_monotonic_time() };
+    guint raf_id = g_timeout_add(16, settle_raf_tick, &st);
+    guint poll_id = g_timeout_add(50, wpt_poll_cb, &w);
+    guint stop_id = g_timeout_add(timeout_ms, settle_quit_cb, loop);
+    g_main_loop_run(loop);
+    g_source_remove(raf_id);
+    if (w.done) g_source_remove(stop_id);
+    else        g_source_remove(poll_id);
+    g_main_loop_unref(loop);
+    return w.done;
+}
+
+static gboolean
+wpt_force_harness_timeout(headless_flush_ctx *fc)
+{
+    char *forced = wpt_eval(fc->js,
+        "(function () {"
+        "    var f = globalThis.__ns_wpt_timeout;"
+        "    if (typeof f !== \"function\") return \"0\";"
+        "    try { f(); } catch (e) {}"
+        "    return \"1\";"
+        "})()");
+    gboolean ok = forced && strcmp(forced, "1") == 0;
+    g_free(forced);
+    return ok;
+}
+
 static int
 headless_wpt_finish(headless_flush_ctx *fc, const ns_headless_opts *opts)
 {
     if (!fc->js) return 2;
     int timeout_ms = opts->wpt_timeout_ms > 0 ? opts->wpt_timeout_ms : 15000;
-    gboolean done = wpt_results_ready(fc->js);
-    if (!done) {
-        GMainLoop *loop = g_main_loop_new(NULL, FALSE);
-        wpt_wait_state w = { .loop = loop, .fc = fc };
-        settle_state st = { .fc = fc, .last_flush_us = g_get_monotonic_time() };
-        guint raf_id = g_timeout_add(16, settle_raf_tick, &st);
-        guint poll_id = g_timeout_add(50, wpt_poll_cb, &w);
-        guint stop_id = g_timeout_add(timeout_ms, settle_quit_cb, loop);
-        g_main_loop_run(loop);
-        g_source_remove(raf_id);
-        if (w.done) g_source_remove(stop_id);
-        else        g_source_remove(poll_id);
-        g_main_loop_unref(loop);
-        done = w.done;
-    }
+    gboolean done = wpt_wait_for_results(fc, timeout_ms);
+    if (!done && wpt_force_harness_timeout(fc))
+        done = wpt_wait_for_results(fc, 2000);
     if (!done) {
         char *seen = wpt_eval(fc->js,
                               "globalThis.__ns_wpt_seen_harness ? \"1\" : \"0\"");
@@ -913,6 +1371,23 @@ headless_wpt_finish(headless_flush_ctx *fc, const ns_headless_opts *opts)
     g_free(json);
     g_free(fails);
     return rc;
+}
+
+static void
+headless_follow_js_focus(headless_flush_ctx *fc)
+{
+    if (!fc->js) return;
+    const ns_node *focused = ns_js_focused_node(fc->js);
+    if (focused == fc->focused) return;
+    if (!focused || !ns_node_is_editable(focused)) {
+        fc->focused = NULL;
+        return;
+    }
+    ns_node_flatten_editable((ns_node *)focused);
+    fc->focused = focused;
+    const char *v = ns_node_editable_value(focused);
+    fc->caret = v ? strlen(v) : 0;
+    fc->anchor = fc->caret;
 }
 
 static void
@@ -962,7 +1437,7 @@ headless_edit_replace(headless_flush_ctx *fc, gsize lo, gsize hi, const char *in
         ns_js_dispatch_event(fc->js, t, "beforeinput", &prevented);
         if (prevented) { g_string_free(s, TRUE); return; }
     }
-    ns_node_set_editable_value(t, s->str);
+    ns_js_set_editable_value(fc->js, t, s->str);
     fc->caret = lo + ins_len;
     fc->anchor = fc->caret;
     g_string_free(s, TRUE);
@@ -982,6 +1457,13 @@ headless_submit_form_from(headless_flush_ctx *fc, headless_nav_capture *nav,
     const ns_node *form = ns_form_owner(trigger, doc);
     if (!form) return;
     const ns_node *root = doc ? doc : form;
+    if (ns_node_is_text_input(trigger)) {
+        const ns_node *def = ns_form_default_button(form, root);
+        if (def) {
+            if (ns_element_effectively_disabled(def)) return;
+            trigger = def;
+        }
+    }
     if (!ns_element_get_attr(form, "novalidate") &&
         !ns_element_get_attr(trigger, "formnovalidate")) {
         const ns_node *bad = ns_form_first_invalid(form, root, root);
@@ -997,6 +1479,7 @@ headless_submit_form_from(headless_flush_ctx *fc, headless_nav_capture *nav,
         ns_js_dispatch_submit_event(fc->js, form, trigger, &prevented);
         ns_js_consume_mutated(fc->js);
         if (prevented) return;
+        if (ns_js_form_dialog_submit(fc->js, form, trigger)) return;
     }
     headless_js_form_submit(form, trigger, nav);
 }
@@ -1019,7 +1502,7 @@ headless_click(headless_flush_ctx *fc, headless_nav_capture *nav,
     if (!dom) { fc->focused = NULL; return; }
     if (!form_target) {
         for (const ns_node *lc = dom; lc; lc = lc->parent) {
-            if (!ns_node_is_element_named(lc, "label")) continue;
+            if (!ns_node_is_tag(lc, NS_TAG_LABEL)) continue;
             const ns_node *tgt = NULL;
             const char *for_id = ns_element_get_attr(lc, "for");
             if (for_id && *for_id && fc->doc)
@@ -1031,10 +1514,10 @@ headless_click(headless_flush_ctx *fc, headless_nav_capture *nav,
                 while (!g_queue_is_empty(&q) && !tgt) {
                     const ns_node *d = g_queue_pop_head(&q);
                     if (d->kind == NS_NODE_ELEMENT && d->name &&
-                        (strcmp(d->name, "input") == 0 ||
-                         strcmp(d->name, "select") == 0 ||
-                         strcmp(d->name, "textarea") == 0 ||
-                         strcmp(d->name, "button") == 0))
+                        (ns_node_is_tag(d, NS_TAG_INPUT) ||
+                         ns_node_is_tag(d, NS_TAG_SELECT) ||
+                         ns_node_is_tag(d, NS_TAG_TEXTAREA) ||
+                         ns_node_is_tag(d, NS_TAG_BUTTON)))
                         tgt = d;
                     else
                         for (const ns_node *e = d->first_child; e; e = e->next_sibling)
@@ -1046,6 +1529,20 @@ headless_click(headless_flush_ctx *fc, headless_nav_capture *nav,
             break;
         }
     }
+    const ns_node *hit_img = hit && hit->dom &&
+                             ns_node_is_tag(hit->dom, NS_TAG_IMG)
+                             ? hit->dom : NULL;
+    double img_x0 = 0, img_y0 = 0, img_w = 0, img_h = 0;
+    if (hit_img) {
+        img_x0 = hit->x + hit->margin.left + hit->border.left +
+                 hit->padding.left;
+        img_y0 = hit->y + hit->margin.top + hit->border.top +
+                 hit->padding.top;
+        img_w = hit->content_width;
+        img_h = hit->content_height;
+    }
+    g_autofree char *link_href = link && link->href && *link->href
+                                 ? g_strdup(link->href) : NULL;
     fprintf(stderr, "[headless] click hit <%s>\n",
             dom->name ? dom->name : "(text)");
     const ns_node *editable = NULL;
@@ -1079,16 +1576,12 @@ headless_click(headless_flush_ctx *fc, headless_nav_capture *nav,
         headless_submit_form_from(fc, nav, cur);
         return;
     }
-    if (hit && hit->dom && ns_node_is_element_named(hit->dom, "img") && nav) {
-        const char *usemap = ns_element_get_attr(hit->dom, "usemap");
+    if (hit_img && nav) {
+        const char *usemap = ns_element_get_attr(hit_img, "usemap");
         if (usemap && *usemap && fc->doc) {
-            double cx0 = hit->x + hit->margin.left +
-                         hit->border.left + hit->padding.left;
-            double cy0 = hit->y + hit->margin.top +
-                         hit->border.top + hit->padding.top;
-            char *ahref = ns_image_map_resolve(fc->doc, usemap, x - cx0, y - cy0,
-                                               hit->content_width,
-                                               hit->content_height, NULL);
+            char *ahref = ns_image_map_resolve(fc->doc, usemap,
+                                               x - img_x0, y - img_y0,
+                                               img_w, img_h, NULL);
             if (ahref) {
                 g_free(nav->pending_url);
                 nav->pending_url = ahref;
@@ -1096,25 +1589,20 @@ headless_click(headless_flush_ctx *fc, headless_nav_capture *nav,
             }
         }
     }
-    if (link && link->href && *link->href && nav) {
+    if (link_href && nav) {
         g_free(nav->pending_url);
-        nav->pending_url = g_strdup(link->href);
+        nav->pending_url = g_steal_pointer(&link_href);
         return;
     }
     if (nav) {
         for (const ns_node *cur = dom; cur; cur = cur->parent) {
-            if (!ns_node_is_element_named(cur, "a")) continue;
+            if (!ns_node_is_tag(cur, NS_TAG_A)) continue;
             const char *href = ns_element_get_attr(cur, "href");
             if (!href || !*href) break;
             char *url;
-            if (hit && hit->dom && ns_node_is_element_named(hit->dom, "img") &&
-                ns_element_get_attr(hit->dom, "ismap")) {
-                double cx0 = hit->x + hit->margin.left +
-                             hit->border.left + hit->padding.left;
-                double cy0 = hit->y + hit->margin.top +
-                             hit->border.top + hit->padding.top;
-                int ix = (int)(x - cx0); if (ix < 0) ix = 0;
-                int iy = (int)(y - cy0); if (iy < 0) iy = 0;
+            if (hit_img && ns_element_get_attr(hit_img, "ismap")) {
+                int ix = (int)(x - img_x0); if (ix < 0) ix = 0;
+                int iy = (int)(y - img_y0); if (iy < 0) iy = 0;
                 url = g_strdup_printf("%s?%d,%d", href, ix, iy);
             } else {
                 url = g_strdup(href);
@@ -1125,9 +1613,8 @@ headless_click(headless_flush_ctx *fc, headless_nav_capture *nav,
         }
     }
     for (const ns_node *cur = dom; cur; cur = cur->parent) {
-        if (cur->kind == NS_NODE_ELEMENT && cur->name &&
-            strcmp(cur->name, "summary") == 0 && cur->parent &&
-            ns_node_is_element_named(cur->parent, "details")) {
+        if (cur->kind == NS_NODE_ELEMENT && ns_node_is_tag(cur, NS_TAG_SUMMARY) && cur->parent &&
+            ns_node_is_tag(cur->parent, NS_TAG_DETAILS)) {
             ns_node *details = (ns_node *)cur->parent;
             gboolean now_open;
             if (ns_element_get_attr(details, "open")) {
@@ -1141,8 +1628,7 @@ headless_click(headless_flush_ctx *fc, headless_nav_capture *nav,
             }
             return;
         }
-        if (cur->kind == NS_NODE_ELEMENT && cur->name &&
-            strcmp(cur->name, "input") == 0) {
+        if (cur->kind == NS_NODE_ELEMENT && ns_node_is_tag(cur, NS_TAG_INPUT)) {
             const char *type = ns_element_get_attr(cur, "type");
             if (type && g_ascii_strcasecmp(type, "checkbox") == 0) {
                 ns_element_set_attr((ns_node *)cur, "data-nd-checked",
@@ -1185,11 +1671,11 @@ headless_drag_source_at(ns_box *layout, double x, double y)
         if (p->kind != NS_NODE_ELEMENT || !p->name) continue;
         if (headless_attr_true(p, "draggable")) return p;
         if (headless_attr_false(p, "draggable")) continue;
-        if (strcmp(p->name, "a") == 0) {
+        if (ns_node_is_tag(p, NS_TAG_A)) {
             const char *href = ns_element_get_attr(p, "href");
             if (href && *href) return p;
         }
-        if (strcmp(p->name, "img") == 0) {
+        if (ns_node_is_tag(p, NS_TAG_IMG)) {
             const char *src = ns_element_get_attr(p, "src");
             if (src && *src) return p;
         }
@@ -1214,9 +1700,9 @@ headless_seed_drag_data(headless_flush_ctx *fc, ns_js_drag_session *session,
 {
     if (!fc || !session || !source) return;
     const char *raw = NULL;
-    if (ns_node_is_element_named(source, "a"))
+    if (ns_node_is_tag(source, NS_TAG_A))
         raw = ns_element_get_attr(source, "href");
-    else if (ns_node_is_element_named(source, "img"))
+    else if (ns_node_is_tag(source, NS_TAG_IMG))
         raw = ns_element_get_attr(source, "src");
     if (!raw || !*raw) return;
     char *abs = fc->base ? ns_url_resolve(fc->base, raw) : g_strdup(raw);
@@ -1340,15 +1826,6 @@ headless_key(headless_flush_ctx *fc, headless_nav_capture *nav,
     ns_js_note_pointer_input(fc->js, FALSE);
     if (!fc->focused || !name || !*name) return;
     ns_node *t = (ns_node *)fc->focused;
-    const char *cur = ns_node_editable_value(t);
-    gsize clen = strlen(cur);
-    if (fc->caret > clen) fc->caret = clen;
-    if (fc->anchor > clen) fc->anchor = clen;
-    gsize lo = MIN(fc->caret, fc->anchor);
-    gsize hi = MAX(fc->caret, fc->anchor);
-    gboolean has_sel = lo != hi;
-    gboolean multiline = (t->name && strcmp(t->name, "textarea") == 0) ||
-                         ns_node_is_contenteditable_host(t);
     gboolean key_prevented = FALSE;
     if (fc->js) {
         int key_code = 0;
@@ -1369,11 +1846,24 @@ headless_key(headless_flush_ctx *fc, headless_nav_capture *nav,
             ns_js_dispatch_key_event(fc->js, t, "keydown", jskey, jskey,
                                      key_code, FALSE, FALSE, FALSE, FALSE,
                                      &key_prevented);
+            if (key_code == 13 && !key_prevented)
+                ns_js_dispatch_key_event_full(fc->js, t, "keypress", jskey,
+                                              jskey, 13, 13, FALSE, FALSE,
+                                              FALSE, FALSE, &key_prevented);
             ns_js_dispatch_key_event(fc->js, t, "keyup", jskey, jskey,
                                      key_code, FALSE, FALSE, FALSE, FALSE, NULL);
             ns_js_consume_mutated(fc->js);
         }
     }
+    const char *cur = ns_node_editable_value(t);
+    gsize clen = strlen(cur);
+    if (fc->caret > clen) fc->caret = clen;
+    if (fc->anchor > clen) fc->anchor = clen;
+    gsize lo = MIN(fc->caret, fc->anchor);
+    gsize hi = MAX(fc->caret, fc->anchor);
+    gboolean has_sel = lo != hi;
+    gboolean multiline = (ns_node_is_tag(t, NS_TAG_TEXTAREA)) ||
+                         ns_node_is_contenteditable_host(t);
     if (g_ascii_strcasecmp(name, "Tab") == 0) {
         if (!key_prevented && fc->js) {
             const ns_node *next =
@@ -1393,9 +1883,11 @@ headless_key(headless_flush_ctx *fc, headless_nav_capture *nav,
     }
     if (g_ascii_strcasecmp(name, "Enter") == 0 ||
         g_ascii_strcasecmp(name, "Return") == 0) {
+        if (key_prevented)
+            return;
         if (multiline)
             headless_edit_replace(fc, lo, hi, "\n");
-        else if (!key_prevented && t->name && strcmp(t->name, "input") == 0)
+        else if (!key_prevented && ns_node_is_tag(t, NS_TAG_INPUT))
             headless_submit_form_from(fc, nav, t);
         return;
     }
@@ -1434,7 +1926,7 @@ headless_key(headless_flush_ctx *fc, headless_nav_capture *nav,
     if (g_ascii_strcasecmp(name, "Home") == 0) { fc->caret = 0; fc->anchor = 0; return; }
     if (g_ascii_strcasecmp(name, "End") == 0)  { fc->caret = clen; fc->anchor = clen; return; }
     if (g_ascii_strcasecmp(name, "Up") == 0 || g_ascii_strcasecmp(name, "Down") == 0) {
-        const char *itype = t->name && strcmp(t->name, "input") == 0
+        const char *itype = ns_node_is_tag(t, NS_TAG_INPUT)
             ? ns_element_get_attr(t, "type") : NULL;
         if (itype && g_ascii_strcasecmp(itype, "number") == 0) {
             const char *sv = ns_element_get_attr(t, "step");
@@ -1448,7 +1940,7 @@ headless_key(headless_flush_ctx *fc, headless_nav_capture *nav,
             if (mx && *mx) { double m = g_ascii_strtod(mx, NULL); if (val > m) val = m; }
             char buf[32];
             g_snprintf(buf, sizeof buf, "%g", val);
-            ns_node_set_editable_value(t, buf);
+            ns_js_set_editable_value(fc->js, t, buf);
             fc->caret = strlen(buf); fc->anchor = fc->caret;
             if (fc->js) {
                 ns_js_dispatch_event(fc->js, t, "input",  NULL);
@@ -1532,10 +2024,12 @@ headless_run_actions(headless_flush_ctx *fc, headless_nav_capture *nav,
             }
         } else if (g_str_has_prefix(a, "type ")) {
             fprintf(stderr, "[headless] type \"%s\"\n", a + 5);
+            headless_follow_js_focus(fc);
             headless_edit_replace(fc, MIN(fc->caret, fc->anchor),
                                   MAX(fc->caret, fc->anchor), a + 5);
         } else if (g_str_has_prefix(a, "key ")) {
             fprintf(stderr, "[headless] key %s\n", a + 4);
+            headless_follow_js_focus(fc);
             headless_key(fc, nav, g_strstrip(a + 4));
         } else if (g_str_has_prefix(a, "eval ")) {
             char *result = ns_js_eval_source(fc->js, a + 5, "headless-act-eval");
@@ -1566,6 +2060,8 @@ headless_run_actions(headless_flush_ctx *fc, headless_nav_capture *nav,
                 ns_js_note_viewport_scroll(fc->js, x, y);
                 ns_js_consume_mutated(fc->js);
             }
+        } else if (strcmp(a, "plugin") == 0) {
+            ns_js_extension_action(fc->js, "");
         } else if (g_str_has_prefix(a, "wait ")) {
             gint64 ms = g_ascii_strtoll(a + 5, NULL, 10);
             if (ms < 0) ms = 0;
@@ -1848,10 +2344,15 @@ ns_headless_run_one(const ns_headless_opts *opts, const char *fetch_url, int hop
                     gsize post_len, const char *post_ct)
 {
     GError *err = NULL;
+    gint64 phase_t0 = g_get_monotonic_time();
     ns_response *resp = post_body
-        ? ns_engine_navigate_post_blocking(fetch_url, top_url, post_body,
+        ? ns_engine_navigate_post_blocking(fetch_url, top_url, NULL, post_body,
                                            post_len, post_ct, hop == 0, &err)
-        : ns_engine_navigate_blocking(fetch_url, top_url, hop == 0, &err);
+        : ns_engine_navigate_blocking(fetch_url, top_url, NULL, hop == 0,
+                                      &err);
+    g_timing.fetch_us += g_get_monotonic_time() - phase_t0;
+    g_timing.hops++;
+    g_timing.status = resp ? (int)resp->status : 0;
     if (!resp) {
         const char *emsg = err ? err->message : "unknown error";
         fprintf(stderr, "headless: fetch failed: %s\n", emsg);
@@ -1907,63 +2408,32 @@ ns_headless_run_one(const ns_headless_opts *opts, const char *fetch_url, int hop
         }
     }
 
-    if (resp->content_type &&
-        g_ascii_strncasecmp(resp->content_type, "image/", 6) == 0 &&
-        resp->body && resp->body->len > 0) {
-        char *html = ns_html_image_document(
-            resp->final_url ? resp->final_url : fetch_url);
-        g_byte_array_set_size(resp->body, 0);
-        g_byte_array_append(resp->body, (const guint8 *)html, strlen(html));
-        g_free(html);
-        g_free(resp->content_type);
-        resp->content_type = g_strdup("text/html; charset=utf-8");
-    }
+    if (!resp->final_url)
+        resp->final_url = g_strdup(fetch_url);
+    ns_html_prepare_document_response(resp);
 
-    if (resp->content_type && resp->body && resp->body->len > 0) {
-        const char *ct = resp->content_type;
-        gboolean is_json = strstr(ct, "json") != NULL;
-        gboolean is_xml = !strstr(ct, "xhtml") && !strstr(ct, "svg") &&
-                          (g_str_has_prefix(ct, "text/xml") ||
-                           g_str_has_prefix(ct, "application/xml") ||
-                           strstr(ct, "+xml") != NULL);
-        if (is_json || is_xml) {
-            char *decoded = ns_html_decode_body_full(
-                (const char *)resp->body->data, resp->body->len, ct, NULL);
-            char *html = is_json
-                ? ns_html_json_document(resp->final_url ? resp->final_url
-                                        : fetch_url, decoded,
-                                        decoded ? strlen(decoded) : 0)
-                : ns_html_xml_document(resp->final_url ? resp->final_url
-                                       : fetch_url, decoded,
-                                       decoded ? strlen(decoded) : 0);
-            g_free(decoded);
-            if (html) {
-                g_byte_array_set_size(resp->body, 0);
-                g_byte_array_append(resp->body, (const guint8 *)html,
-                                    strlen(html));
-                g_free(html);
-                g_free(resp->content_type);
-                resp->content_type = g_strdup("text/html; charset=utf-8");
-            }
-        }
-    }
-
+    phase_t0 = g_get_monotonic_time();
     const char *raw = resp->body ? (const char *)resp->body->data : "";
     gsize raw_len = resp->body ? resp->body->len : 0;
     g_free(g_headless_doc_charset);
     g_headless_doc_charset = NULL;
-    char *decoded = ns_html_decode_body_full(raw, raw_len,
-                                             resp->content_type,
-                                             &g_headless_doc_charset);
     const ns_config *parse_cfg = ns_config_get();
     gboolean scripting_on = !parse_cfg || parse_cfg->javascript_enabled;
-    ns_node *doc = scripting_on
-        ? ns_html_parse(decoded ? decoded : "",
-                        decoded ? (gssize)strlen(decoded) : 0)
-        : ns_html_parse_with_scripting(decoded ? decoded : "",
-                                       decoded ? (gssize)strlen(decoded) : 0,
-                                       FALSE);
+    char *decoded = NULL;
+    ns_node *doc = ns_html_take_loaded_document(resp, scripting_on);
+    if (doc) {
+        g_headless_doc_charset = g_strdup("UTF-8");
+    } else {
+        gsize decoded_len = 0;
+        decoded = ns_html_decode_body_len(raw, raw_len, resp->content_type,
+                                          &g_headless_doc_charset,
+                                          &decoded_len);
+        doc = ns_parse_document_for_type(
+            decoded ? decoded : "", decoded ? (gssize)decoded_len : 0,
+            resp->content_type, scripting_on);
+    }
     const char *page_url = resp->final_url ? resp->final_url : opts->url;
+    g_timing.parse_us += g_get_monotonic_time() - phase_t0;
 
     ns_print_setup_default(&g_headless_print_setup);
     ns_css_set_print_media(opts->dump == NS_DUMP_PRINT);
@@ -1977,6 +2447,8 @@ ns_headless_run_one(const ns_headless_opts *opts, const char *fetch_url, int hop
         vh = ps->height - ps->margin_top - ps->margin_bottom;
     }
     ns_css_set_viewport((double)vw, vh);
+    if (parse_cfg && parse_cfg->speculative_preload)
+        ns_engine_speculative_preload(doc, page_url, FALSE);
     const char *frag = opts->url ? strchr(opts->url, '#') : NULL;
     const char *target_frag = frag && *(frag + 1) ? frag + 1 : NULL;
     ns_css_set_target_fragment(target_frag);
@@ -1985,38 +2457,44 @@ ns_headless_run_one(const ns_headless_opts *opts, const char *fetch_url, int hop
     GHashTable *css_cache =
         g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
                               (GDestroyNotify)g_bytes_unref);
+    phase_t0 = g_get_monotonic_time();
     GHashTable *styles = ns_engine_compute_cascade(doc, page_url, css_cache, NULL);
 
     ns_anim *anim = ns_anim_new();
     ns_engine_load_keyframes(anim, doc, page_url, css_cache);
     ns_engine_anim_observe(anim, styles, g_get_monotonic_time());
+    gint64 smil_origin_us = g_get_monotonic_time();
+    ns_smil *smil = ns_smil_new(doc, smil_origin_us);
+    g_timing.style_us += g_get_monotonic_time() - phase_t0;
 
     headless_nav_capture nav_cap = {0};
-    ns_js_navigation_timing navigation_timing = {
-        .origin_us = resp->request_start_us,
-        .origin_real_ms = resp->request_start_real_ms,
-        .domain_lookup_start_ms = 0,
-        .domain_lookup_end_ms = resp->domain_lookup_ms,
-        .connect_start_ms = resp->domain_lookup_ms,
-        .connect_end_ms = resp->connect_ms,
-        .secure_connection_start_ms = resp->connect_ms < resp->tls_ms
-            ? resp->connect_ms : 0,
-        .request_start_ms = resp->pretransfer_ms,
-        .response_start_ms = resp->response_start_ms,
-        .response_end_ms = resp->response_end_ms,
-    };
+    ns_js_navigation_timing navigation_timing =
+        ns_engine_navigation_timing(resp);
     ns_js *js = ns_js_new(headless_js_log, NULL,
                           headless_js_mutated, NULL,
                           headless_js_navigate, &nav_cap,
                           &navigation_timing);
+    nav_cap.js = js;
+    nav_cap.page_url = page_url;
     if (js) ns_js_set_form_submit_cb(js, headless_js_form_submit, &nav_cap);
+    ns_js_set_document_charset(js, g_headless_doc_charset);
+    const char *isolation_url = resp->final_url ? resp->final_url : opts->url;
+    gboolean cross_origin_isolated =
+        js && ns_net_document_cross_origin_isolated(isolation_url,
+                                                    resp->raw_headers);
+    if (cross_origin_isolated) {
+        ns_net_coep_register(js, isolation_url);
+        ns_js_set_cross_origin_isolated(js, TRUE);
+    }
     ns_image_cache *image_cache = ns_image_cache_new();
     ns_video_cache *video_cache = ns_video_cache_new();
     ns_box *layout = NULL;
+    ns_engine_anim_track_layout(anim, &layout);
     const char *flush_base = resp->final_url ? resp->final_url : opts->url;
     headless_flush_ctx flush_ctx = {
         .doc = doc, .js = js, .base = flush_base, .vw = vw, .vh = vh,
         .image_cache = image_cache, .video_cache = video_cache, .anim = anim,
+        .smil = smil,
         .css_cache = css_cache, .styles = &styles, .layout = &layout,
     };
     if (js) {
@@ -2024,15 +2502,25 @@ ns_headless_run_one(const ns_headless_opts *opts, const char *fetch_url, int hop
         ns_js_set_image_cache(js, image_cache);
         ns_js_set_anim(js, anim);
         ns_js_set_layout_flush_cb(js, headless_flush_layout, &flush_ctx);
+        if (!g_getenv("NS_NO_STYLE_FLUSH"))
+            ns_js_set_style_flush_cb(js, headless_flush_style);
         ns_js_set_mse_cb(js, headless_mse_data, video_cache);
         ns_js_set_mse_buffered_cb(js, headless_mse_buffered, video_cache);
         ns_js_set_mse_remove_cb(js, headless_mse_remove, video_cache);
         ns_js_set_mse_bytes_cb(js, headless_mse_bytes, video_cache);
+        ns_js_set_media_frame_cb(js, headless_media_frame, video_cache);
+        ns_js_set_media_seek_cb(js, headless_media_seek, video_cache);
+        ns_js_set_media_play_cb(js, headless_media_play, video_cache);
+        ns_js_set_media_muted_cb(js, headless_media_muted, video_cache);
+        ns_js_set_media_volume_cb(js, headless_media_volume, video_cache);
         ns_video_cache_set_js_cb(video_cache, headless_video_event, js);
         ns_video_cache_set_base(video_cache, flush_base);
         if (opts->wpt) ns_js_set_early_inject_src(js, ns_wpt_hook_src);
-        if (scripting_on)
+        if (scripting_on) {
+            phase_t0 = g_get_monotonic_time();
             ns_js_run_scripts_in_doc(js, doc, resp->final_url);
+            g_timing.script_us += g_get_monotonic_time() - phase_t0;
+        }
     }
 
     if (opts->settle_ms > 0) settle_main_loop(opts->settle_ms, &flush_ctx);
@@ -2062,14 +2550,20 @@ ns_headless_run_one(const ns_headless_opts *opts, const char *fetch_url, int hop
         g_free(nav_cap.pending_url);
         nav_cap.pending_url = NULL;
         if (js)            ns_js_set_layout_flush_cb(js, NULL, NULL);
+        if (js)            ns_js_set_style_flush_cb(js, NULL);
         if (js)            ns_js_set_layout_root(js, NULL);
         if (js)            ns_js_set_style_table(js, NULL);
+        if (js)            ns_js_set_anim(js, NULL);
         if (anim)          ns_anim_free(anim);
+        ns_smil_free(smil);
         if (layout)        { ns_paint_3d_invalidate(); ns_box_free(layout); }
         if (styles)        g_hash_table_destroy(styles);
+        g_clear_pointer(&flush_ctx.retired_styles, g_hash_table_destroy);
         if (css_cache)     g_hash_table_destroy(css_cache);
+        if (js) ns_net_coep_unregister(js);
         if (js)            ns_js_free(js);
         if (doc)           ns_node_free(doc);
+        headless_stop_images(&flush_ctx);
         if (image_cache)   ns_image_cache_free(image_cache);
         if (video_cache)   ns_video_cache_free(video_cache);
         g_free(decoded);
@@ -2088,6 +2582,7 @@ ns_headless_run_one(const ns_headless_opts *opts, const char *fetch_url, int hop
     }
 
     headless_relayout(&flush_ctx);
+    if (opts->timing) headless_time_first_paint(layout, vw, (int)vh);
     if (js && opts->settle_ms > 0) {
         settle_main_loop(opts->settle_ms, &flush_ctx);
         headless_relayout(&flush_ctx);
@@ -2132,8 +2627,10 @@ ns_headless_run_one(const ns_headless_opts *opts, const char *fetch_url, int hop
     case NS_DUMP_PRINT: {
         const char *base = resp->final_url ? resp->final_url : opts->url;
         if (!image_cache) image_cache = ns_image_cache_new();
+        phase_t0 = g_get_monotonic_time();
         ns_engine_fetch_images(layout, base, image_cache);
         headless_relayout(&flush_ctx);
+        g_timing.images_us += g_get_monotonic_time() - phase_t0;
         if (opts->dump == NS_DUMP_PRINT) {
             ns_print_setup_apply_page_rule(&g_headless_print_setup,
                                            ns_render_page_rule());
@@ -2153,10 +2650,25 @@ ns_headless_run_one(const ns_headless_opts *opts, const char *fetch_url, int hop
 
         ns_anim_rebase(anim, 0);
         ns_anim_tick(anim, 0);
+        headless_tick_smil(&flush_ctx, smil_origin_us);
         ns_paint_set_anim(anim);
         char *initial_path = ns_engine_suffix_before_ext(opts->out_path, "-initial");
-        rc = write_capture(layout, initial_path, opts->dump);
-        fprintf(stderr, "[headless] initial render -> %s\n", initial_path);
+        phase_t0 = g_get_monotonic_time();
+        gint64 encode_before_us = (gint64)(ns_engine_encode_ms() * 1000.0);
+        if (!opts->export_pdf) {
+            rc = write_capture(layout, initial_path, opts->dump, doc, base);
+            fprintf(stderr, "[headless] initial render -> %s\n", initial_path);
+        }
+        gint64 encode_us =
+            (gint64)(ns_engine_encode_ms() * 1000.0) - encode_before_us;
+        gint64 painted = g_get_monotonic_time() - encode_us;
+        g_timing.paint_us += painted - phase_t0;
+        g_timing.encode_us += encode_us;
+        g_timing.first_render_us = painted - g_timing.start_us -
+                                   g_timing.settle_us;
+        g_timing.first_render_cpu_us = headless_thread_cpu_us() -
+                                       g_timing.start_cpu_us - encode_us;
+        g_timing.nodes = headless_count_elements(doc);
         g_free(initial_path);
 
         if (js) ns_js_fire_media_load_events(js, layout);
@@ -2167,8 +2679,9 @@ ns_headless_run_one(const ns_headless_opts *opts, const char *fetch_url, int hop
         for (gint64 t = 0; t <= (gint64)time_ms * 1000; t += 16000)
             ns_anim_tick(anim, t);
         ns_anim_tick(anim, (gint64)time_ms * 1000);
+        headless_tick_smil(&flush_ctx, smil_origin_us + (gint64)time_ms * 1000);
         ns_paint_set_anim(anim);
-        int rc2 = write_capture(layout, opts->out_path, opts->dump);
+        int rc2 = write_capture(layout, opts->out_path, opts->dump, doc, base);
         fprintf(stderr, "[headless] after %dms -> %s\n", time_ms, opts->out_path);
         if (rc == 0) rc = rc2;
         break;
@@ -2200,14 +2713,19 @@ ns_headless_run_one(const ns_headless_opts *opts, const char *fetch_url, int hop
     g_free(nav_cap.pending_url);
     headless_nav_capture_clear_post(&nav_cap);
     ns_paint_set_anim(NULL);
+    if (js)            ns_js_set_anim(js, NULL);
     if (anim)          ns_anim_free(anim);
+    ns_smil_free(smil);
     if (js)            ns_js_set_layout_root(js, NULL);
     if (js)            ns_js_set_style_table(js, NULL);
     if (layout)        { ns_paint_3d_invalidate(); ns_box_free(layout); }
     if (styles)        g_hash_table_destroy(styles);
+    g_clear_pointer(&flush_ctx.retired_styles, g_hash_table_destroy);
     if (css_cache)     g_hash_table_destroy(css_cache);
+    if (js) ns_net_coep_unregister(js);
     if (js)            ns_js_free(js);
     if (doc)           ns_node_free(doc);
+    headless_stop_images(&flush_ctx);
     if (image_cache)   ns_image_cache_free(image_cache);
     if (video_cache)   ns_video_cache_free(video_cache);
     ns_response_free(resp);

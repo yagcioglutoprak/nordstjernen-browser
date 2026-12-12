@@ -1,10 +1,11 @@
 /* Nordstjernen — SQLite-indexed HTTP cache with on-disk bodies.
  * Copyright 2026 Andreas Røsdal
- * SPDX-License-Identifier: LicenseRef-NSL-1.0
+ * SPDX-License-Identifier: LicenseRef-NSL-1.0 OR GPL-3.0-or-later
  */
 
 #include "cache.h"
 #include "config.h"
+#include "db.h"
 #include "net.h"
 
 #include <glib/gstdio.h>
@@ -80,11 +81,97 @@ restrict_to_owner(const char *path, gboolean is_dir)
 }
 
 #define NS_CACHE_MAX_AGE_SECONDS (30 * 24 * 60 * 60)
+#define NS_CACHE_HEURISTIC_MAX_SECONDS (24 * 60 * 60)
+#define NS_CACHE_STALE_WHILE_REVALIDATE_MAX_SECONDS (7 * 24 * 60 * 60)
 
 static void delete_key(const char *key);
 static void cache_rmrf(const char *path);
 static void evict_aged_out(void);
 static void evict_to_cap(void);
+
+#define NS_CACHE_RECENT_BUDGET_BYTES (16 * 1024 * 1024)
+#define NS_CACHE_RECENT_BODY_BYTES   (2 * 1024 * 1024)
+
+typedef struct {
+    GBytes *body;
+    gint64  fetched_at;
+} ns_recent_body;
+
+static GHashTable *g_recent_bodies;
+static GQueue      g_recent_order = G_QUEUE_INIT;
+static gsize       g_recent_bytes;
+
+static void
+recent_body_free(gpointer p)
+{
+    ns_recent_body *r = p;
+    g_recent_bytes -= g_bytes_get_size(r->body);
+    g_bytes_unref(r->body);
+    g_free(r);
+}
+
+static void
+recent_drop(const char *key)
+{
+    if (!g_recent_bodies || !g_hash_table_contains(g_recent_bodies, key))
+        return;
+    GList *link = g_queue_find_custom(&g_recent_order, key,
+                                      (GCompareFunc)strcmp);
+    if (link) {
+        g_free(link->data);
+        g_queue_delete_link(&g_recent_order, link);
+    }
+    g_hash_table_remove(g_recent_bodies, key);
+}
+
+static void
+recent_clear(void)
+{
+    g_clear_pointer(&g_recent_bodies, g_hash_table_destroy);
+    g_queue_clear_full(&g_recent_order, g_free);
+    g_recent_bytes = 0;
+}
+
+static void
+recent_put(const char *key, const void *body, gsize len, gint64 fetched_at)
+{
+    recent_drop(key);
+    if (len > NS_CACHE_RECENT_BODY_BYTES) return;
+    if (!g_recent_bodies)
+        g_recent_bodies = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                g_free, recent_body_free);
+    ns_recent_body *r = g_new0(ns_recent_body, 1);
+    r->body = g_bytes_new(body, len);
+    r->fetched_at = fetched_at;
+    g_recent_bytes += len;
+    g_hash_table_insert(g_recent_bodies, g_strdup(key), r);
+    g_queue_push_tail(&g_recent_order, g_strdup(key));
+    while (g_recent_bytes > NS_CACHE_RECENT_BUDGET_BYTES) {
+        char *oldest = g_queue_pop_head(&g_recent_order);
+        if (!oldest) break;
+        g_hash_table_remove(g_recent_bodies, oldest);
+        g_free(oldest);
+    }
+}
+
+static GBytes *
+recent_get(const char *key, gint64 fetched_at, gint64 body_size)
+{
+    ns_recent_body *r = g_recent_bodies
+        ? g_hash_table_lookup(g_recent_bodies, key) : NULL;
+    if (!r || r->fetched_at != fetched_at ||
+        (gint64)g_bytes_get_size(r->body) != body_size)
+        return NULL;
+    return r->body;
+}
+
+static void
+recent_restamp(const char *key, gint64 fetched_at)
+{
+    ns_recent_body *r = g_recent_bodies
+        ? g_hash_table_lookup(g_recent_bodies, key) : NULL;
+    if (r) r->fetched_at = fetched_at;
+}
 
 static guint64
 cache_cap_bytes(void)
@@ -112,6 +199,7 @@ base_key_for_url(const char *url, const char *partition)
 static char *
 body_path_for_key(const char *key, gboolean ensure_dir)
 {
+    if (!g_cache_dir || !key || !key[0] || !key[1]) return NULL;
     char prefix[3] = { key[0], key[1], '\0' };
     char *sub = g_build_filename(g_cache_dir, "bodies", prefix, NULL);
     if (ensure_dir) {
@@ -187,14 +275,7 @@ row_key_for(const char *base_key, const char *selector)
 static gboolean
 cache_exec(const char *sql)
 {
-    if (!g_cache_db) return FALSE;
-    char *err = NULL;
-    int rc = sqlite3_exec(g_cache_db, sql, NULL, NULL, &err);
-    if (rc != SQLITE_OK)
-        g_warning("cache: sqlite exec failed: %s",
-                  err ? err : sqlite3_errstr(rc));
-    if (err) sqlite3_free(err);
-    return rc == SQLITE_OK;
+    return ns_db_exec(g_cache_db, sql, "cache");
 }
 
 static void
@@ -217,25 +298,7 @@ cache_drop_if_legacy(void)
         cache_exec("DROP TABLE entries");
 }
 
-static void
-cache_harden(sqlite3 *db)
-{
-#ifdef SQLITE_DBCONFIG_DEFENSIVE
-    sqlite3_db_config(db, SQLITE_DBCONFIG_DEFENSIVE, 1, NULL);
-#endif
-    sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 0, NULL);
-#ifdef SQLITE_DBCONFIG_TRUSTED_SCHEMA
-    sqlite3_db_config(db, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, NULL);
-#endif
-#ifdef SQLITE_DBCONFIG_DQS_DDL
-    sqlite3_db_config(db, SQLITE_DBCONFIG_DQS_DDL, 0, NULL);
-#endif
-#ifdef SQLITE_DBCONFIG_DQS_DML
-    sqlite3_db_config(db, SQLITE_DBCONFIG_DQS_DML, 0, NULL);
-#endif
-}
-
-#define NS_CACHE_SCHEMA_VERSION 2
+#define NS_CACHE_SCHEMA_VERSION 4
 
 static int
 cache_user_version(void)
@@ -272,13 +335,15 @@ cache_schema(void)
                       "status INTEGER NOT NULL,"
                       "content_type TEXT,"
                       "cors_allow_origin TEXT,"
+                      "policy_headers TEXT,"
                       "etag TEXT,"
                       "last_modified TEXT,"
                       "vary TEXT,"
                       "expires_at INTEGER NOT NULL,"
                       "fetched_at INTEGER NOT NULL,"
                       "last_used INTEGER NOT NULL,"
-                      "body_size INTEGER NOT NULL DEFAULT 0)") &&
+                      "body_size INTEGER NOT NULL DEFAULT 0,"
+                      "stale_until INTEGER NOT NULL DEFAULT 0)") &&
            cache_exec("CREATE INDEX IF NOT EXISTS idx_entries_last_used "
                       "ON entries(last_used)") &&
            cache_exec("CREATE INDEX IF NOT EXISTS idx_entries_base_key "
@@ -322,18 +387,13 @@ ns_cache_init(void)
     restrict_to_owner(g_cache_dir, TRUE);
 
     char *db_path = g_build_filename(g_cache_dir, "http-cache.sqlite", NULL);
-    int rc = sqlite3_open_v2(db_path, &g_cache_db,
-                             SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL);
-    if (rc != SQLITE_OK) {
-        g_warning("cache: could not open %s: %s", db_path,
-                  g_cache_db ? sqlite3_errmsg(g_cache_db) : sqlite3_errstr(rc));
-        if (g_cache_db) { sqlite3_close(g_cache_db); g_cache_db = NULL; }
+    g_cache_db = ns_db_open(db_path, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
+                            "cache");
+    if (!g_cache_db) {
         g_free(db_path);
         g_cache_disabled = TRUE;
         return;
     }
-    cache_harden(g_cache_db);
-    sqlite3_busy_timeout(g_cache_db, 2500);
     cache_drop_if_legacy();
     if (!cache_schema()) {
         sqlite3_close(g_cache_db);
@@ -350,26 +410,29 @@ ns_cache_init(void)
 void
 ns_cache_shutdown(void)
 {
+    G_GNUC_UNUSED g_autoptr(GMutexLocker) locker = g_mutex_locker_new(&g_cache_mutex);
     if (g_cache_db) {
         sqlite3_close(g_cache_db);
         g_cache_db = NULL;
     }
     g_clear_pointer(&g_cache_dir, g_free);
+    recent_clear();
 }
 
 static void
 cache_rmrf(const char *path)
 {
+    if (g_file_test(path, G_FILE_TEST_IS_SYMLINK) ||
+        !g_file_test(path, G_FILE_TEST_IS_DIR)) {
+        g_unlink(path);
+        return;
+    }
     GDir *dir = g_dir_open(path, 0, NULL);
     if (dir) {
         const char *name;
         while ((name = g_dir_read_name(dir))) {
             char *child = g_build_filename(path, name, NULL);
-            if (g_file_test(child, G_FILE_TEST_IS_DIR) &&
-                !g_file_test(child, G_FILE_TEST_IS_SYMLINK))
-                cache_rmrf(child);
-            else
-                g_unlink(child);
+            cache_rmrf(child);
             g_free(child);
         }
         g_dir_close(dir);
@@ -382,6 +445,7 @@ ns_cache_clear(void)
 {
     G_GNUC_UNUSED g_autoptr(GMutexLocker) locker =
         g_mutex_locker_new(&g_cache_mutex);
+    recent_clear();
     if (g_cache_db)
         cache_exec("DELETE FROM entries");
     if (g_cache_dir) {
@@ -404,6 +468,7 @@ ns_cache_entry_free(ns_cache_entry *e)
     g_free(e->final_url);
     g_free(e->content_type);
     g_free(e->cors_allow_origin);
+    g_free(e->policy_headers);
     g_free(e->etag);
     g_free(e->last_modified);
     if (e->body) g_byte_array_unref(e->body);
@@ -462,30 +527,101 @@ parse_http_date(const char *s)
     return r;
 }
 
-static gint64
-freshness_from_headers(const char *cache_control, const char *expires_header)
+static gboolean
+cache_control_directive(const char *cache_control, const char *name,
+                        gint64 *number)
 {
-    if (cache_control) {
-        if (strstr(cache_control, "no-store")) return -1;
-        if (strstr(cache_control, "no-cache")) return 0;
-        const char *p = strstr(cache_control, "max-age");
-        if (p) {
-            p = strchr(p, '=');
-            if (p) {
-                gint64 ma = g_ascii_strtoll(p + 1, NULL, 10);
-                if (ma < 0) ma = 0;
-                if (ma > 86400LL * 3650) ma = 86400LL * 3650;
-                return g_get_real_time() / G_USEC_PER_SEC + ma;
+    if (!cache_control) return FALSE;
+    size_t name_len = strlen(name);
+    const char *p = cache_control;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == ',') p++;
+        const char *end = strchr(p, ',');
+        size_t len = end ? (size_t)(end - p) : strlen(p);
+        const char *eq = memchr(p, '=', len);
+        size_t klen = eq ? (size_t)(eq - p) : len;
+        while (klen && (p[klen - 1] == ' ' || p[klen - 1] == '\t')) klen--;
+        if (klen == name_len && g_ascii_strncasecmp(p, name, name_len) == 0) {
+            if (number) {
+                *number = -1;
+                if (eq) {
+                    const char *v = eq + 1;
+                    while (*v == ' ' || *v == '\t' || *v == '"') v++;
+                    char *stop = NULL;
+                    gint64 n = g_ascii_strtoll(v, &stop, 10);
+                    if (stop != v && n >= 0) *number = n;
+                }
             }
+            return TRUE;
         }
-        if (strstr(cache_control, "immutable"))
-            return g_get_real_time() / G_USEC_PER_SEC + 86400 * 30;
+        p += len;
     }
+    return FALSE;
+}
+
+static gboolean
+heuristic_freshness_allowed(long status)
+{
+    return status == 200 || status == 203 || status == 204 ||
+           status == 301 || status == 308 || status == 404 ||
+           status == 405 || status == 410 || status == 414 ||
+           status == 501;
+}
+
+static gint64
+freshness_lifetime(const char *cache_control, const char *expires_header,
+                   gint64 date, const char *last_modified, long status)
+{
+    gint64 max_age = -1;
+    if (cache_control_directive(cache_control, "max-age", &max_age) &&
+        max_age >= 0)
+        return MIN(max_age, 86400LL * 3650);
+    if (cache_control_directive(cache_control, "immutable", NULL))
+        return 86400LL * 30;
     if (expires_header) {
-        gint64 t = parse_http_date(expires_header);
-        if (t > 0) return t;
+        gint64 expires = parse_http_date(expires_header);
+        return expires > date ? expires - date : 0;
     }
-    return 0;
+    if (!heuristic_freshness_allowed(status) || !last_modified) return 0;
+    gint64 modified = parse_http_date(last_modified);
+    if (modified <= 0 || modified >= date) return 0;
+    return MIN((date - modified) / 10, NS_CACHE_HEURISTIC_MAX_SECONDS);
+}
+
+static gint64
+stale_until_from_headers(const char *cache_control, gint64 expires_at)
+{
+    gint64 window = -1;
+    if (expires_at <= 0 ||
+        cache_control_directive(cache_control, "must-revalidate", NULL) ||
+        !cache_control_directive(cache_control, "stale-while-revalidate",
+                                 &window) ||
+        window <= 0)
+        return 0;
+    return expires_at + MIN(window, NS_CACHE_STALE_WHILE_REVALIDATE_MAX_SECONDS);
+}
+
+static gint64
+freshness_from_headers(const char *cache_control, const char *expires_header,
+                       const char *date_header, const char *age_header,
+                       const char *last_modified, long status)
+{
+    if (cache_control_directive(cache_control, "no-store", NULL)) return -1;
+    if (cache_control_directive(cache_control, "no-cache", NULL)) return 0;
+    gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+    gint64 date = date_header ? parse_http_date(date_header) : 0;
+    if (date <= 0) date = now;
+    gint64 lifetime = freshness_lifetime(cache_control, expires_header, date,
+                                        last_modified, status);
+    if (lifetime <= 0) return 0;
+    gint64 age = 0;
+    if (age_header) {
+        char *stop = NULL;
+        gint64 declared = g_ascii_strtoll(age_header, &stop, 10);
+        if (stop != age_header && declared > 0) age = declared;
+    }
+    if (now > date) age = MAX(age, now - date);
+    return age < lifetime ? now + lifetime - age : 0;
 }
 
 static gboolean
@@ -510,8 +646,9 @@ column_dup(sqlite3_stmt *st, int col)
 static void
 delete_key(const char *key)
 {
+    recent_drop(key);
     char *bp = body_path_for_key(key, FALSE);
-    g_unlink(bp);
+    if (bp) g_unlink(bp);
     g_free(bp);
     if (!g_cache_db) return;
     sqlite3_stmt *st = NULL;
@@ -550,8 +687,8 @@ ns_cache_get(const char *url, const char *partition,
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(g_cache_db,
             "SELECT final_url,status,content_type,cors_allow_origin,"
-            "etag,last_modified,expires_at,fetched_at,body_size "
-            "FROM entries WHERE key=?",
+            "etag,last_modified,expires_at,fetched_at,body_size,"
+            "policy_headers,stale_until FROM entries WHERE key=?",
             -1, &st, NULL) != SQLITE_OK)
         return NULL;
     sqlite3_bind_text(st, 1, key, -1, SQLITE_TRANSIENT);
@@ -581,14 +718,26 @@ ns_cache_get(const char *url, const char *partition,
     e->last_modified    = column_dup(st, 5);
     e->expires_at       = sqlite3_column_int64(st, 6);
     e->fetched_at       = sqlite3_column_int64(st, 7);
+    e->policy_headers   = column_dup(st, 9);
+    e->stale_until      = sqlite3_column_int64(st, 10);
     if (!e->final_url) e->final_url = g_strdup(url);
     sqlite3_finalize(st);
+
+    GBytes *recent = recent_get(key, e->fetched_at, body_size);
+    if (recent) {
+        gsize rlen = 0;
+        const guint8 *rdata = g_bytes_get_data(recent, &rlen);
+        e->body = g_byte_array_new();
+        if (rlen > 0) g_byte_array_append(e->body, rdata, (guint)rlen);
+        touch_key(key);
+        return e;
+    }
 
     g_autofree char *bp = body_path_for_key(key, FALSE);
     char *data = NULL;
     gsize dlen = 0;
     GStatBuf stbuf;
-    if (g_stat(bp, &stbuf) != 0 || stbuf.st_size < 0 ||
+    if (!bp || g_stat(bp, &stbuf) != 0 || stbuf.st_size < 0 ||
         (guint64)stbuf.st_size > cache_cap_bytes()) {
         ns_cache_entry_free(e);
         delete_key(key);
@@ -608,6 +757,7 @@ ns_cache_get(const char *url, const char *partition,
     e->body = g_byte_array_new();
     if (dlen > 0)
         g_byte_array_append(e->body, (const guint8 *)data, (guint)dlen);
+    recent_put(key, data, dlen, e->fetched_at);
     g_free(data);
 
     touch_key(key);
@@ -619,6 +769,14 @@ ns_cache_is_fresh(const ns_cache_entry *e)
 {
     if (!e) return FALSE;
     return e->expires_at > now_seconds();
+}
+
+gboolean
+ns_cache_may_serve_stale(const ns_cache_entry *e)
+{
+    if (!e) return FALSE;
+    gint64 now = now_seconds();
+    return e->expires_at <= now && e->stale_until > now;
 }
 
 static gboolean
@@ -638,22 +796,26 @@ ns_cache_put(const char *url,
              long status,
              const char *content_type,
              const char *cors_allow_origin,
+             const char *policy_headers,
              const char *etag,
              const char *last_modified,
              const char *cache_control,
              const char *expires_header,
+             const char *date_header,
+             const char *age_header,
              const char *vary,
              const char *const *request_headers,
              const void *body, gsize body_len)
 {
     G_GNUC_UNUSED g_autoptr(GMutexLocker) locker = g_mutex_locker_new(&g_cache_mutex);
     if (!ns_cache_enabled() || !url_should_cache(url)) return;
-    if (cache_control && (strstr(cache_control, "no-store") ||
-                          strstr(cache_control, "private"))) return;
     if (!is_cacheable_status(status)) return;
     if (body_len > G_MAXINT || (guint64)body_len > cache_cap_bytes()) return;
-    gint64 expires_at = freshness_from_headers(cache_control, expires_header);
+    gint64 expires_at = freshness_from_headers(cache_control, expires_header,
+                                               date_header, age_header,
+                                               last_modified, status);
     if (expires_at < 0) return;
+    gint64 stale_until = stale_until_from_headers(cache_control, expires_at);
     g_autofree char *selector = NULL;
     if (!vary_selector(vary, request_headers, &selector)) return;
     g_autofree char *base = base_key_for_url(url, partition);
@@ -663,7 +825,8 @@ ns_cache_put(const char *url,
     if (sqlite3_prepare_v2(g_cache_db,
             "INSERT INTO entries(key,base_key,url,final_url,status,content_type,"
             "cors_allow_origin,etag,last_modified,vary,expires_at,fetched_at,"
-            "last_used,body_size) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+            "last_used,body_size,policy_headers,stale_until) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT(key) DO UPDATE SET "
             "url=excluded.url,final_url=excluded.final_url,status=excluded.status,"
             "content_type=excluded.content_type,"
@@ -671,7 +834,9 @@ ns_cache_put(const char *url,
             "last_modified=excluded.last_modified,vary=excluded.vary,"
             "expires_at=excluded.expires_at,"
             "fetched_at=excluded.fetched_at,last_used=excluded.last_used,"
-            "body_size=excluded.body_size",
+            "body_size=excluded.body_size,"
+            "policy_headers=excluded.policy_headers,"
+            "stale_until=excluded.stale_until",
             -1, &st, NULL) != SQLITE_OK)
         return;
     gint64 now = now_seconds();
@@ -689,11 +854,14 @@ ns_cache_put(const char *url,
     sqlite3_bind_int64(st, 12, now);
     sqlite3_bind_int64(st, 13, now);
     sqlite3_bind_int64(st, 14, (gint64)body_len);
+    sqlite3_bind_text (st, 15, policy_headers,   -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 16, stale_until);
     int rc = sqlite3_step(st);
     sqlite3_finalize(st);
     if (rc != SQLITE_DONE) return;
 
     g_autofree char *bp = body_path_for_key(key, TRUE);
+    if (!bp) return;
     GError *err = NULL;
     if (!g_file_set_contents_full(bp, body ? body : "", (gssize)body_len,
                                   G_FILE_SET_CONTENTS_CONSISTENT, 0600, &err)) {
@@ -702,6 +870,7 @@ ns_cache_put(const char *url,
         delete_key(key);
         return;
     }
+    recent_put(key, body ? body : "", body_len, now);
     evict_to_cap();
 }
 
@@ -710,7 +879,10 @@ ns_cache_promote_304(const char *url,
                      const char *partition,
                      const char *const *request_headers,
                      const char *cache_control,
-                     const char *expires_header)
+                     const char *expires_header,
+                     const char *date_header,
+                     const char *age_header,
+                     const char *last_modified)
 {
     G_GNUC_UNUSED g_autoptr(GMutexLocker) locker = g_mutex_locker_new(&g_cache_mutex);
     if (!ns_cache_enabled() || !url_should_cache(url)) return;
@@ -720,7 +892,7 @@ ns_cache_promote_304(const char *url,
 
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(g_cache_db,
-            "SELECT expires_at FROM entries WHERE key=?",
+            "SELECT status,last_modified FROM entries WHERE key=?",
             -1, &st, NULL) != SQLITE_OK)
         return;
     sqlite3_bind_text(st, 1, key, -1, SQLITE_TRANSIENT);
@@ -728,23 +900,35 @@ ns_cache_promote_304(const char *url,
         sqlite3_finalize(st);
         return;
     }
-    gint64 old_expires = sqlite3_column_int64(st, 0);
+    long status = (long)sqlite3_column_int64(st, 0);
+    g_autofree char *stored_last_modified = column_dup(st, 1);
     sqlite3_finalize(st);
 
-    gint64 expires_at = freshness_from_headers(cache_control, expires_header);
-    if (expires_at < 0) expires_at = 0;
-    if (expires_at <= old_expires) return;
+    const char *effective_last_modified =
+        last_modified ? last_modified : stored_last_modified;
+    gint64 expires_at = freshness_from_headers(cache_control, expires_header,
+                                               date_header, age_header,
+                                               effective_last_modified, status);
+    if (expires_at < 0) {
+        delete_key(key);
+        return;
+    }
+    gint64 stale_until = stale_until_from_headers(cache_control, expires_at);
 
     if (sqlite3_prepare_v2(g_cache_db,
-            "UPDATE entries SET expires_at=?,fetched_at=?,last_used=? WHERE key=?",
+            "UPDATE entries SET expires_at=?,stale_until=?,fetched_at=?,"
+            "last_used=?,last_modified=COALESCE(?,last_modified) WHERE key=?",
             -1, &st, NULL) != SQLITE_OK)
         return;
     gint64 now = now_seconds();
     sqlite3_bind_int64(st, 1, expires_at);
-    sqlite3_bind_int64(st, 2, now);
+    sqlite3_bind_int64(st, 2, stale_until);
     sqlite3_bind_int64(st, 3, now);
-    sqlite3_bind_text (st, 4, key, -1, SQLITE_TRANSIENT);
-    sqlite3_step(st);
+    sqlite3_bind_int64(st, 4, now);
+    sqlite3_bind_text (st, 5, last_modified, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text (st, 6, key, -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(st) == SQLITE_DONE)
+        recent_restamp(key, now);
     sqlite3_finalize(st);
 }
 

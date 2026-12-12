@@ -1,6 +1,6 @@
 /* Nordstjernen — CSS transitions and @keyframes animation engine.
  * Copyright 2026 Andreas Røsdal
- * SPDX-License-Identifier: LicenseRef-NSL-1.0
+ * SPDX-License-Identifier: LicenseRef-NSL-1.0 OR GPL-3.0-or-later
  */
 #ifndef NS_ANIM_H
 #define NS_ANIM_H
@@ -12,17 +12,21 @@ typedef struct ns_anim ns_anim;
 ns_anim *ns_anim_new(void);
 void     ns_anim_free(ns_anim *a);
 void     ns_anim_load_from_stylesheet(ns_anim *a, const ns_css_stylesheet *sh);
-void     ns_anim_observe(ns_anim *a, const ns_node *dom,
-                         const ns_style *style, gint64 now_us);
+void     ns_anim_load_from_stylesheets(ns_anim *a,
+                                       const ns_css_stylesheet *const *sheets,
+                                       guint n_sheets);
 void     ns_anim_observe_all(ns_anim *a, GHashTable *styles, gint64 now_us);
-void     ns_anim_apply(ns_anim *a, GHashTable *styles);
 gboolean ns_anim_tick(ns_anim *a, gint64 now_us);
 gboolean ns_anim_has_active(const ns_anim *a);
+gboolean ns_anim_needs_frames(const ns_anim *a);
+gint64   ns_anim_next_due_us(const ns_anim *a, gint64 now_us);
 gboolean ns_anim_needs_layout(const ns_anim *a);
+gboolean ns_anim_paint_only(const ns_anim *a);
 typedef void (*ns_anim_event_cb)(const ns_node *node, const char *type,
                                  const char *name, double elapsed_ms,
                                  gpointer user);
 void     ns_anim_drain_events(ns_anim *a, ns_anim_event_cb cb, gpointer user);
+void     ns_anim_forget_node(ns_anim *a, const ns_node *node);
 gboolean                 ns_anim_get_opacity   (ns_anim *a,
                                                 const ns_node *dom,
                                                 double *out_opacity);
@@ -70,12 +74,32 @@ typedef struct ns_anim_script_timing {
     const char *direction;
     const char *fill;
     const char *easing;
+    const char *composite;
 } ns_anim_script_timing;
 gboolean ns_anim_script_start(ns_anim *a, const ns_node *node,
                               const char *const *stop_css, const double *stop_pct,
                               int n_stops, const ns_anim_script_timing *t,
                               int *out_prop, guint *out_generation);
-void     ns_anim_prune(ns_anim *a, GHashTable *live);
+gboolean ns_anim_is_scroll_source(const ns_anim *a, const ns_node *node);
+gboolean ns_anim_scroll_needs_sync(const ns_anim *a, guint epoch);
+gboolean ns_anim_scroll_fresh(const ns_anim *a);
+gboolean ns_anim_scroll_uses_root(const ns_anim *a);
+gboolean ns_anim_scroll_has_sources(const ns_anim *a);
+void     ns_anim_scroll_reset(ns_anim *a, guint epoch);
+void     ns_anim_note_scroll(ns_anim *a, const ns_node *node, double x,
+                             double y, double max_x, double max_y);
+gboolean ns_anim_scroll_resample(ns_anim *a, gboolean *out_layout);
+typedef gboolean (*ns_anim_scroll_lookup_cb)(const ns_node *node, double pos[2],
+                                             double max[2], gpointer user);
+void     ns_anim_set_scroll_lookup(ns_anim *a, ns_anim_scroll_lookup_cb cb,
+                                   gpointer user);
+typedef void (*ns_anim_size_each_fn)(const ns_node *node, double width,
+                                    double height, gpointer data);
+typedef void (*ns_anim_size_visit_cb)(gpointer user, ns_anim_size_each_fn each,
+                                      gpointer data);
+void     ns_anim_set_size_visitor(ns_anim *a, ns_anim_size_visit_cb cb,
+                                  gpointer user);
+gboolean ns_anim_resolve_pending_sizes(ns_anim *a);
 void     ns_anim_rebase(ns_anim *a, gint64 base_us);
 G_END_DECLS
 #endif

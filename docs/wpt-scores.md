@@ -168,7 +168,7 @@ grep `polyfills.js` first.
 | 4 | **dom/events small clusters** — `relatedTarget.window.html` (6), `EventListener-handleEvent-cross-realm` (5), `event-global-extra.window.html` (5), `AddEventListenerOptions-passive.any.html` (4), `Event-dispatch-detached-input-and-change` (4). | dom/events | ~24 |
 | 5 | ~~**Single activation target**~~ — **landed (2026-07-13).** Click activation resolves the spec's activation target (nearest inclusive ancestor, bubbles-gated for dispatchEvent), label forwarding, summary self-only toggle, fragment navigation + hashchange, submit/reset form-boundary propagation stop, javascript: hrefs. | `Event-dispatch-single-activation-behavior` 85→**132/132** (Edge: 120); `Event-dispatch-click` 26→**33/33** | landed (~90) |
 | 6 | ~~**Prefixed animation/transition event files**~~ — **landed (2026-07-13).** Generic event-only transition channels for arbitrary properties (`NS_CSS_ANIM_TARGET_OTHER`), `ontransition*` window handler props, and the headless settle-loop mutation-flag fix (relayouts every 200 ms instead of eating mutations behind a 2 s + rAF gate). | `webkit-{animation,transition}-*-event` 22→**52/52** | landed (~30) |
-| 7 | ~~**Processing-instruction attributes**~~ — **landed (2026-07-13).** WICG declarative-partial-updates: PI `get/set/has/remove/toggleAttribute` over `data` in polyfills.js; the lexbor fork marks `<?`-origin bogus comments so `<?target data?>` parses to a real PI node (real `<!--?...?-->` comments untouched). | `processing-instruction-attributes` 52→**140/140** (Edge: 124) | landed (~88) |
+| 7 | ~~**Processing-instruction attributes**~~ — **landed (2026-07-13).** WICG declarative-partial-updates: PI `get/set/has/remove/toggleAttribute` over `data` in polyfills.js; the HTML parser turns `<?target data?>` into a real PI node (real `<!--?...?-->` comments untouched). | `processing-instruction-attributes` 52→**140/140** (Edge: 124) | landed (~88) |
 | 8 | ~~**moveBefore-nodeiterator page freeze**~~ — **landed (2026-07-13).** NodeIterator pre-remove steps now run on all four insertion-move paths, and the traversal's detached-ref retry is capped — previously an unbreakable C-side infinite loop that also froze real pages. | `moveBefore-nodeiterator` TIMEOUT→pass | landed |
 | 9 | **`WebCryptoAPI/digest` tentative vectors** — 371 non-passing subtests are `tentative` SHA-3 / cSHAKE / KangarooTwelve / TurboSHAKE vectors for not-yet-standardized algorithms OpenSSL does not provide; the mandatory `digest.https.any.html` surface passes fully. | `digest` tentative vectors | non-goal |
 | 10 | **`dom/ranges/tentative/OpaqueRange-*`** — ~170 subtests for a tentative, not-yet-standardized API; the non-tentative dom/ranges residue is small (shadow-tree edge cases). | `tentative/OpaqueRange-*` | non-goal |
@@ -179,9 +179,13 @@ Not listed by design: the `navigator.*` device APIs are project non-goals.
 
 Full browsers are compared by total passing subtests across the
 entire WPT suite — a scale where Chrome scores roughly 6,000,000.
-Running all of WPT through Nordstjernen is impractical (days of
-wall-clock at the per-test timeout), so this score is estimated by
-sampling: a deterministic random sample of test files drawn from
+Since 2026-11 `scripts/wpt-full.py` runs every testharness.js URL of
+the suite in under an hour by keeping batch browsers running
+(`docs/wpt.md`, "Running the whole suite"); the measured result is in
+[wpt-full-report-2026-11-21.md](wpt-full-report-2026-11-21.md) and
+supersedes the estimates below. Before that a one-process-per-test
+run of all of WPT took days of wall-clock, so the score was estimated
+by sampling: a deterministic random sample of test files drawn from
 every browser-runnable testharness.js test in the checkout, run
 through the headless mode, with the mean passing-subtest count per
 file extrapolated to the whole population. The 95% interval is a
@@ -228,9 +232,10 @@ all-suite run would take about 25 to 26 hours. The timeout-heavy
 upper bound is about 5 days at the browser timeout alone, or about
 8.5 days with the script's 25 second outer timeout. Including worker
 and service-worker variants, reftests, crashtests, and wdspec would
-push a literal all-WPT run toward several days, and some of those
-harness types are not wired into Nordstjernen's current headless
-runner yet.
+push a literal all-WPT run toward several days with `wpt-run.sh`.
+`scripts/wpt-full.py` avoids that cost: its batch mode measured all
+40,472 testharness URLs, worker and service-worker variants included,
+in about 55 minutes on 2026-11-21.
 
 ## Running the slice
 

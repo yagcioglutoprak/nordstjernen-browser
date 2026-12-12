@@ -7,12 +7,12 @@ Nordstjernen on Windows. The Windows CI workflow
 (`.github/workflows/windows.yml`) is the authoritative spec; what
 follows is the same recipe verified on a local Windows 11 box.
 
-The Windows build uses **MSYS2 / MINGW64** with the same toolchain
+The Windows build uses **MSYS2 / UCRT64** with the same toolchain
 the CI workflow installs. No Visual Studio, no MSVC, no vcpkg.
 The rationale is identical to the macOS Homebrew path: one
 package source, audited DLLs, and the resulting binary is a
 single PE32+ executable that links the same GTK 4 / libcurl /
-Cairo / Pango / lexbor libraries shipped to Linux users.
+Cairo / Pango libraries shipped to Linux users.
 
 ## One-time setup
 
@@ -22,36 +22,45 @@ Install MSYS2 (use `winget` if you have it):
 winget install -e --id MSYS2.MSYS2
 ```
 
-Open the **MSYS2 MINGW64** shell (not the plain MSYS shell — the
-window title and prompt must say `MINGW64`) and install the build
+Open the **MSYS2 UCRT64** shell (not the plain MSYS shell — the
+window title and prompt must say `UCRT64`) and install the build
 and runtime dependencies:
 
 ```sh
 pacman -Sy --noconfirm --needed \
     base-devel \
-    mingw-w64-x86_64-clang \
-    mingw-w64-x86_64-pkgconf \
-    mingw-w64-x86_64-meson \
-    mingw-w64-x86_64-ninja \
-    mingw-w64-x86_64-ccache \
-    mingw-w64-x86_64-gtk4 \
-    mingw-w64-x86_64-libepoxy \
-    mingw-w64-x86_64-curl \
-    mingw-w64-x86_64-ca-certificates \
-    mingw-w64-x86_64-uchardet \
-    mingw-w64-x86_64-libpsl \
-    mingw-w64-x86_64-sqlite3 \
-    mingw-w64-x86_64-libwebp \
-    mingw-w64-x86_64-SDL2 \
-    mingw-w64-x86_64-ffmpeg
+    git \
+    mingw-w64-ucrt-x86_64-clang \
+    mingw-w64-ucrt-x86_64-rust \
+    mingw-w64-ucrt-x86_64-pkgconf \
+    mingw-w64-ucrt-x86_64-meson \
+    mingw-w64-ucrt-x86_64-ninja \
+    mingw-w64-ucrt-x86_64-ccache \
+    mingw-w64-ucrt-x86_64-gtk4 \
+    mingw-w64-ucrt-x86_64-libepoxy \
+    mingw-w64-ucrt-x86_64-curl \
+    mingw-w64-ucrt-x86_64-ca-certificates \
+    mingw-w64-ucrt-x86_64-uchardet \
+    mingw-w64-ucrt-x86_64-libpsl \
+    mingw-w64-ucrt-x86_64-sqlite3 \
+    mingw-w64-ucrt-x86_64-libwebp \
+    mingw-w64-ucrt-x86_64-sdl3 \
+    mingw-w64-ucrt-x86_64-glslang \
+    mingw-w64-ucrt-x86_64-ffmpeg
 ```
 
-`mingw-w64-x86_64-ffmpeg` is **required**, not optional: meson fails on
+`mingw-w64-ucrt-x86_64-ffmpeg` is **required**, not optional: meson fails on
 Windows without the `libav*` libraries (version 6.0 or newer), which carry
 inline WebM — VP9/VP8 video plus Opus/Vorbis audio. MSYS2's build is
 GPL-configured, which is fine for a local developer build; the
 redistributable packages instead link the minimal LGPL FFmpeg that
 `scripts/build-ffmpeg-lgpl.sh` builds, as CI does.
+
+The JavaScript engine and the text-shaping Pango fork, web-text-lib,
+are vendored in-tree, so the build clones nothing for them. MSYS2's stock `gtk4` must be
+4.22.1 or newer — meson enforces that floor on Windows.
+`mingw-w64-ucrt-x86_64-libavif` and `mingw-w64-ucrt-x86_64-libjxl` are optional and
+add AVIF and JPEG XL decoding (CI installs both).
 
 This pulls in roughly 600 MB of runtime + headers. `pacman -Syu`
 is intentionally avoided: pin to the packages above rather than the
@@ -60,24 +69,25 @@ rolling latest.
 A few of these pull in transitively but are listed explicitly so a
 fresh box gets them in one command:
 
-- `mingw-w64-x86_64-ca-certificates` is a hard dependency of
-  `mingw-w64-x86_64-curl`, so it always arrives with curl. It's
-  what makes HTTPS work — `src/net.c::ns_net_resolve_ca_bundle`
-  hardcodes `C:/msys64/mingw64/etc/ssl/certs/ca-bundle.crt` in
-  the Windows fallback list. With the package installed, dev
-  builds reach `https://` without any env-var fiddling.
-- `mingw-w64-x86_64-uchardet` is the charset detector used by
-  `ns_html_decode_body`. Per `CLAUDE.md` it's a hard dependency;
+- `mingw-w64-ucrt-x86_64-ca-certificates` is a hard dependency of
+  `mingw-w64-ucrt-x86_64-curl`, so it always arrives with curl. It
+  supplies the CA bundle for dev builds —
+  `src/net.c::ns_net_resolve_ca_bundle` lists
+  `C:/msys64/ucrt64/etc/ssl/certs/ca-bundle.crt` among its Windows
+  fallback paths, so dev builds reach `https://` without any
+  env-var fiddling.
+- `mingw-w64-ucrt-x86_64-uchardet` is the charset detector used by
+  `ns_html_decode_body_full` (`src/html.c`). Per `CLAUDE.md` it's a hard dependency;
   without it `meson setup` fails the `uchardet` pkg-config check.
-- `mingw-w64-x86_64-libwebp` is a hard build dependency for
+- `mingw-w64-ucrt-x86_64-libwebp` is a hard build dependency for
   WebP. Both lossy VP8 — used by the BBC, Wikipedia thumbnails,
   and most modern CDNs — and lossless VP8L decode in-tree via
-  `src/image_webp.c`; no gdk-pixbuf loader or `loaders.cache`
-  registration is involved.
+  `src/image_webp.c` (animated WebP too); no gdk-pixbuf loader or
+  `loaders.cache` registration is involved.
 
 ## Build
 
-From the MINGW64 shell, in the checkout:
+From the UCRT64 shell, in the checkout:
 
 ```sh
 cd /c/dev/nordstjernen
@@ -86,27 +96,37 @@ meson setup builddir
 meson compile -C builddir
 ```
 
-The QuickJS JS engine (forked from
-[quickjs-ng](https://github.com/quickjs-ng/quickjs)) and the lexbor
-HTML / WHATWG-URL parser are both vendored in-tree at
-`src/quickjs/` and `src/lexbor/` respectively, so the first
-`meson setup` no longer touches the network for either of them. The
-only remaining source subproject is Wuffs (image decoders), shipped
-as a single-file release under `subprojects/wuffs/`.
+The QuickJS JS engine (forked from Fabrice Bellard's
+[QuickJS](https://github.com/bellard/quickjs)) is vendored in-tree at
+`src/quickjs-bellard/`; the HTML and WHATWG URL parsers are the project's own
+Rust crates at `src/html5_rs/` and `src/url_rs/`, compiled by meson with
+plain `rustc` (1.100 or newer, no Cargo); pl_mpeg is vendored under
+`subprojects/plmpeg/`; web-text-lib (the text-shaping Pango fork) is
+vendored in-tree at `src/web-text-lib/`. The first `meson setup` needs the
+network for the wraps in `subprojects/`: it downloads the pinned Wuffs,
+WAMR and PDF.js releases, SIMDe when no system copy is
+installed, and the wgpu-native MinGW release for WebGPU
+(`subprojects/wgpu-native-windows-x86_64-gnu.wrap`), which is linked
+statically. Meson checks each against the SHA-256 in its wrap file and
+keeps the archives in `subprojects/packagecache/`, so later setups work
+offline.
 
 Build artifacts:
 
 - `builddir/src/gtk/nordstjernen.exe` — the main binary (the thin GTK
-  shell; ~15 MB).
+  shell).
 - `builddir/src/nordstjernen-renderer.exe` — the out-of-process,
   sandboxed renderer the shell spawns per tab. Ship it next to
   `nordstjernen.exe` (the packaging scripts do).
-- `builddir/src/quickjs/libqjs.a`
-- `builddir/src/lexbor/liblexbor_static.a`
+- `builddir/src/nordstjernen-audio.exe` — the SDL3 audio helper.
+- `builddir/src/nordstjernen-launcher.exe` — the small Win32 launcher
+  that `scripts/pack-windows.sh` installs as the bundle's
+  `nordstjernen.exe`.
+- `builddir/src/quickjs-bellard/libquickjs-bellard.a`
 
 Running the exe directly out of `builddir` works as long as the
-MSYS2 mingw64 `bin` directory is on `PATH` (it is inside the
-MINGW64 shell; from PowerShell, prepend `C:\msys64\mingw64\bin`).
+MSYS2 ucrt64 `bin` directory is on `PATH` (it is inside the
+UCRT64 shell; from PowerShell, prepend `C:\msys64\ucrt64\bin`).
 PowerShell smoke launches should use `scripts\smoke-windows.ps1`,
 which sets that DLL search path before creating the process and
 suppresses Windows loader dialog boxes if a dependency is still
@@ -128,8 +148,9 @@ folder that runs on a Windows machine with no MSYS2 install. It:
 
 1. Copies a tiny Win32 launcher as `nordstjernen.exe`, copies the
    real GTK shell as `app/nordstjernen-ui.exe`, copies
-   `app/nordstjernen-renderer.exe`, and transitively resolves every
-   imported DLL via `objdump -p`, pulling each one from `/mingw64/bin/`
+   `app/nordstjernen-renderer.exe` (and `app/nordstjernen-audio.exe`
+   when built), and transitively resolves every
+   imported DLL via `objdump -p`, pulling each one from `/ucrt64/bin/`
    into `app/` (system DLLs like `KERNEL32.dll` are skipped because
    they aren't found there).
 2. Copies the GTK runtime data the binary needs at startup:
@@ -149,22 +170,16 @@ folder that runs on a Windows machine with no MSYS2 install. It:
    the public executable name and to show a clear error if a user runs
    it from inside the ZIP before extracting the whole folder.
 
-Run it from the MINGW64 shell:
+Run it from the UCRT64 shell:
 
 ```sh
 ./scripts/pack-windows.sh
 ```
 
 The script builds (or reuses) a separate `builddir-release/`
-tree configured with `--buildtype=release`, so `NDEBUG` is
-defined when QuickJS and friends compile. That matters because
-quickjs-ng v0.14.0 has an unconditional `assert(list_empty(&rt->gc_obj_list))`
-in `JS_FreeRuntime` (`quickjs.c:2323`) that fires on any leaked
-JS object at context-teardown time — which is easy to hit when
-real-world JS-heavy pages (e.g., DuckDuckGo) navigate while
-event handlers / in-flight `fetch()` promises still hold
-JSValues. Production builds need that assertion compiled out;
-debugging the actual leak is a separate task.
+tree configured with `--buildtype=release` (set `BUILDDIR` to package
+another tree), and refuses to package a tree that is not a release
+build or that carries debug info or sanitizers.
 
 Typical output: 77 DLLs, ~86 MB. The bundle is portable — extract
 the whole `nordstjernen-win64` folder to another Windows box and
@@ -175,7 +190,8 @@ an "Extract All" message instead of failing with Windows'
 `0xC0000135` missing-DLL status.
 
 The bundle is intentionally *not* code-signed. Authenticode signing
-is a separate, manual step (see Phase 11 / Distribution).
+is a separate, manual step; the MSIX path avoids it, because the
+Microsoft Store signs the package (see `windows-store.md`).
 `scripts/pack-windows-installer.sh` (below) wraps this bundle in a proper
 `.exe` installer with shortcuts and an uninstaller.
 
@@ -191,10 +207,10 @@ LZMA-compressed). It runs `scripts/pack-windows.sh` first to populate
 One-time tooling install — NSIS only, the bundle deps cover the rest:
 
 ```sh
-pacman -S --noconfirm --needed mingw-w64-x86_64-nsis
+pacman -S --noconfirm --needed mingw-w64-ucrt-x86_64-nsis
 ```
 
-Build the installer from the MINGW64 shell:
+Build the installer from the UCRT64 shell:
 
 ```sh
 ./scripts/pack-windows-installer.sh
@@ -203,7 +219,7 @@ Build the installer from the MINGW64 shell:
 The installer is intentionally **per-user**:
 
 - `RequestExecutionLevel user` — no UAC prompt, no Administrator
-  rights. This matches `src/security.c::ns_security_refuse_root`:
+  rights. This matches `src/security_root.c::ns_security_refuse_root`:
   if the browser is launched with an elevated token it drops it by
   relaunching de-elevated (see below), so it never keeps running in an
   Administrator context and a Program-Files install would buy nothing.
@@ -238,7 +254,7 @@ testing and for unattended deployment:
 
 ```sh
 # Silent install to a custom path
-./dist/nordstjernen-1.0.26-win64-setup.exe /S /D=C:\Tools\Nordstjernen
+./dist/nordstjernen-<version>-win64-setup.exe /S /D=C:\Tools\Nordstjernen
 
 # Silent uninstall
 "%LOCALAPPDATA%\Programs\Nordstjernen\uninstall.exe" /S
@@ -288,7 +304,7 @@ using `data/msix/AppxManifest.xml.in` and tile assets rendered from
 the SVG logo. The Store policy situation (an independent engine
 conflicts with policy 10.2.1), the manifest decisions, identity
 overrides, local sideload testing, and the full submission
-procedure are documented in `docs/windows-store.md`.
+procedure are documented in `windows-store.md`.
 
 ## CA bundle (what `app/etc/ssl/certs/ca-bundle.crt` is)
 
@@ -303,17 +319,17 @@ fetch fails with `error adding trust anchors from file:
 ca-bundle.crt` (or the equivalent OpenSSL error).
 
 The file `ca-bundle.crt` we ship is the one packaged by MSYS2 as
-`mingw-w64-x86_64-ca-certificates`, which itself is sourced from
+`mingw-w64-ucrt-x86_64-ca-certificates`, which itself is sourced from
 the Mozilla NSS / `certdata.txt` curated root list — the same
 source Firefox uses. We bundle it because:
 
 - **Windows itself stores roots in the registry (the Windows
-  Certificate Store), not as a PEM file**, and the mingw build
-  of libcurl + OpenSSL we link against does not consult that
-  store. Without the bundled file, libcurl has nowhere to find
-  trusted anchors and refuses every HTTPS fetch.
-- The mingw libcurl is compiled with a default CA path of
-  `C:/msys64/mingw64/etc/ssl/certs/ca-bundle.crt`. That path
+  Certificate Store), not as a PEM file.** On Windows the browser
+  also sets `CURLSSLOPT_NATIVE_CA`, asking libcurl to consult that
+  store, but the bundled file keeps a known root set available
+  regardless of what the store holds.
+- The MSYS2 libcurl is compiled with a default CA path of
+  `C:/msys64/ucrt64/etc/ssl/certs/ca-bundle.crt`. That path
   only exists on a machine with MSYS2 installed; on a fresh
   user box it is missing.
 
@@ -322,10 +338,13 @@ source Firefox uses. We bundle it because:
 
 1. `$CURL_CA_BUNDLE` env var, if set and the path exists.
 2. `$SSL_CERT_FILE` env var, same condition.
-3. On Windows: `<exe_dir>/etc/ssl/certs/ca-bundle.crt`, then
-   `<exe_dir>/ssl/certs/ca-bundle.crt`, then
-   `<exe_dir>/ca-bundle.crt`, then `<exe_dir>/cert.pem`. In the
-   redistributable bundle, `<exe_dir>` is `app/`.
+3. Beside the executable: `<exe_dir>/etc/ssl/certs/ca-bundle.crt`,
+   then `<exe_dir>/ssl/certs/ca-bundle.crt`, then
+   `<exe_dir>/ca-bundle.crt`, then `<exe_dir>/cert.pem` (plus a few
+   Homebrew-style `../etc/...` paths). In the redistributable bundle,
+   `<exe_dir>` is `app/`.
+4. On Windows: the MSYS2 install paths
+   (`C:/msys64/ucrt64/etc/ssl/certs/ca-bundle.crt` and friends).
 
 If found, the resolved path is applied to every `curl_easy`
 handle via `CURLOPT_CAINFO` before `curl_easy_perform`. The
@@ -335,20 +354,25 @@ process. The UI exe also exports `CURL_CA_BUNDLE` /
 but those are redundant now that the binary self-resolves; they
 only matter for third-party tooling that spawns from the same env.
 
-On Linux / macOS the env-var path applies; otherwise libcurl's
-own system-default resolution wins (`/etc/ssl/certs/...` and
-friends). Those distros maintain CA stores out of the box,
-so we don't ship a bundled copy there.
+On Linux, the BSDs and macOS the same function falls back to the
+well-known system bundle paths (`/etc/ssl/certs/ca-certificates.crt`,
+`/etc/pki/tls/certs/ca-bundle.crt`, the Homebrew `cert.pem`, …).
+Those systems maintain CA stores out of the box, so we don't ship a
+bundled copy there.
 
 ## Known Windows-specific differences
 
-- **No Landlock sandbox.** `src/security.c` guards the Landlock
-  syscalls behind `#ifdef __linux__`; on Windows the sandbox init
-  is a no-op. The intentional analogue (AppContainer / Job Object)
-  is not yet implemented.
+- **No Landlock / seccomp sandbox.** `src/security.c` compiles the
+  Landlock and seccomp code only on Linux. On Windows it applies
+  process mitigation policies instead
+  (`ns_security_win32_mitigations_init`: forced ASLR relocation,
+  strict handle checks, extension-point DLLs disabled, no remote or
+  low-integrity image loads, and no child-process creation in the
+  renderer); `NS_NO_WIN32_MITIGATIONS=1` skips them. An AppContainer /
+  Job Object sandbox is not implemented.
 - **Drops Administrator rights.** Elevation is detected via
   `CheckTokenMembership` against the builtin Administrators SID
-  (`src/security.c::ns_security_refuse_root`). Instead of the Linux
+  (`src/security_root.c::ns_security_refuse_root`). Instead of the Linux
   refuse-and-exit, the Windows build relaunches itself with the desktop
   shell's medium-integrity token (`CreateProcessWithTokenW`) and lets
   the elevated instance exit, so the browsing session runs unprivileged.
@@ -366,25 +390,23 @@ so we don't ship a bundled copy there.
   dbus binary not found` warning at startup when no
   `dbus-daemon.exe` is on `PATH`. We intentionally don't ship
   D-Bus — none of the browser's surface uses it on Windows; the
-  warning is benign noise. `main.c` installs a
-  `g_log_set_writer_func` that filters this specific message
-  through `g_log_writer_default`; every other warning still
+  warning is benign noise. `src/gtk/appmain.c` installs a
+  `g_log_set_writer_func` writer that drops this message (and a few
+  other known-benign GTK messages); every other warning still
   prints.
 
 ## Troubleshooting
 
 - *Double-clicking `nordstjernen.exe` does nothing — no window, no
-  error.* The bundled binary is a GUI-subsystem executable with the
-  crash-restart watchdog enabled by default, so a child that dies during
-  startup leaves no console output to read. Two things now make this
-  diagnosable:
-  - A diagnostic log is written to
-    `%LOCALAPPDATA%\Nordstjernen\nordstjernen-debug.log` (override with
-    `NS_LOG_FILE=<path>`, disable with `NS_NO_LOG_FILE=1`). GTK/GLib
-    startup warnings and errors land there even with no console.
-  - When the watchdog gives up after repeated child crashes — or can't
-    spawn the browser at all — it pops a message box pointing at that
-    log instead of exiting silently.
+  error.* The bundled binary is a GUI-subsystem executable, so a browser
+  that dies during startup leaves no console output to read. A
+  diagnostic log is written to
+  `%LOCALAPPDATA%\Nordstjernen\nordstjernen-debug.log` (disable with
+  `NS_NO_LOG_FILE=1`). GTK/GLib startup warnings and errors land there
+  even with no console. By default it keeps only warnings and errors,
+  so no page address or console output reaches the disk, and it starts
+  over once it passes 4 MiB. Setting `NS_LOG_FILE=<path>` writes the
+  full event log, page loads and console lines included, to that path.
 
   The most common cause on a fresh Windows 11 box (especially a VM, an
   RDP session, or a machine with no GPU vendor driver) is GSK renderer

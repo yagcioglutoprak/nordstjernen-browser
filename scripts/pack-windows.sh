@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
 # Build a redistributable Nordstjernen Windows bundle: a root launcher plus the
-# mingw64 DLLs and GTK runtime data under app/ so it runs outside MSYS2.
+# MSYS2 DLLs and GTK runtime data under app/ so it runs outside MSYS2.
 #
 # Builds (or reuses) a separate --buildtype=release tree in $BUILDDIR so the
 # shipped binary has NDEBUG defined — third-party assertions in vendored deps
-# like quickjs-ng are compiled out, and the optimiser runs at -O3.
+# like QuickJS are compiled out, and the optimiser runs at -O3.
+#
+# NS_DLL_DIR names a folder whose DLLs are bundled in place of MSYS2's, such
+# as the bin/ of scripts/build-ffmpeg-lgpl.sh, so a local package ships the
+# LGPL FFmpeg without overwriting the GPL one MSYS2 installs.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -22,8 +26,8 @@ if [ -n "${NS_MESON_SETUP_ARGS:-}" ]; then
 fi
 
 resolve_mingw_prefix() {
-    for cand in "${MINGW_PREFIX:-}" /c/msys64/mingw64 "C:/msys64/mingw64" \
-                /mingw64; do
+    for cand in "${MINGW_PREFIX:-}" /c/msys64/ucrt64 "C:/msys64/ucrt64" \
+                /ucrt64 /c/msys64/mingw64 "C:/msys64/mingw64" /mingw64; do
         [ -n "$cand" ] || continue
         [ -d "$cand/bin" ] || continue
         [ -f "$cand/bin/libgtk-4-1.dll" ] || continue
@@ -33,8 +37,24 @@ resolve_mingw_prefix() {
 }
 
 MINGW_PREFIX=$(resolve_mingw_prefix) || {
-    echo "pack-windows: could not find mingw64/bin; set MINGW_PREFIX." >&2
+    echo "pack-windows: could not find the MSYS2 bin directory; set MINGW_PREFIX." >&2
     exit 1
+}
+
+release_build_or_die() {
+    local cfg
+    cfg=$(meson configure "$1" 2>/dev/null |
+          awk '$1=="buildtype"||$1=="debug"||$1=="b_sanitize"{v=$2; if (v=="[]" || v=="[none]") v="none"; printf " %s=%s", $1, v}')
+    case "$cfg " in
+        *" buildtype=release "*|*" buildtype=minsize "*) ;;
+        *) echo "$(basename "$0"): $1 is not a release build ($cfg ); refusing to package it" >&2
+           exit 1 ;;
+    esac
+    case "$cfg " in
+        *" debug=true "*|*" b_sanitize="[!n]*)
+           echo "$(basename "$0"): $1 carries debug info or sanitizers ($cfg ); refusing to package it" >&2
+           exit 1 ;;
+    esac
 }
 
 if [ ! -d "$BUILDDIR" ]; then
@@ -43,6 +63,7 @@ elif [ ${#EXTRA_MESON_SETUP_ARGS[@]} -gt 0 ]; then
     meson configure "$BUILDDIR" "${EXTRA_MESON_SETUP_ARGS[@]}"
 fi
 meson compile -C "$BUILDDIR"
+release_build_or_die "$BUILDDIR"
 
 if [ ! -x "$BIN_SRC" ]; then
     echo "pack-windows: build did not produce $BIN_SRC" >&2
@@ -64,10 +85,10 @@ cp "$BIN_SRC" "$APP/$BROWSER_EXE"
 # The browser spawns one sandboxed renderer process per tab; ship it next to
 # the browser exe so it is discovered without NS_RENDERER.
 cp "$RENDERER_SRC" "$APP/nordstjernen-renderer.exe"
-# Audio playback helper (MP2/MP3 decode + SDL2 output). Built whenever SDL2
+# Audio playback helper (MP2/MP3 decode + SDL3 output). Built whenever SDL3
 # was present at configure time; ship it beside the browser exe so the shell
 # finds it (ns_proc_audio_helper_path) and seed the DLL chase below with it so
-# SDL2.dll and its transitive deps are bundled (nothing else links SDL2).
+# SDL3.dll and its transitive deps are bundled (nothing else links SDL3).
 if [ -x "$AUDIO_SRC" ]; then
     cp "$AUDIO_SRC" "$APP/nordstjernen-audio.exe"
 else
@@ -93,6 +114,16 @@ validate_launcher_imports() {
 
 validate_launcher_imports
 
+# IANA time zone database for Temporal's named zones (the posix/ and right/
+# duplicates are left out).
+mkdir -p "$APP/share/zoneinfo"
+if [ -f "$MINGW_PREFIX/share/zoneinfo/tzdata.zi" ]; then
+    (cd "$MINGW_PREFIX/share/zoneinfo" && tar cf - --exclude=./posix --exclude=./right .) |
+        (cd "$APP/share/zoneinfo" && tar xf -)
+else
+    echo "pack-windows: warning: no zoneinfo in $MINGW_PREFIX/share; Temporal will know only UTC" >&2
+fi
+
 # GLib settings schemas (compiled). Apps that GSettings-look-up a key crash without these.
 mkdir -p "$APP/share/glib-2.0/schemas"
 if [ -f "$MINGW_PREFIX/share/glib-2.0/schemas/gschemas.compiled" ]; then
@@ -104,7 +135,8 @@ if [ -d "$MINGW_PREFIX/etc/fonts" ]; then
     cp -r "$MINGW_PREFIX/etc/fonts" "$APP/etc/"
 fi
 
-# GDK-PixBuf loader cache + loader DLLs (image decode for <img>). Copied
+# GDK-PixBuf loader cache + loader DLLs (GTK's own icons; page images are
+# decoded in-engine). Copied
 # *before* the DLL chase so the loaders' transitive deps (notably
 # librsvg-2-2.dll, pulled in only by pixbufloader_svg.dll) get bundled too.
 # GdkPixbuf loads these dynamically via loaders.cache, so their import edges
@@ -132,7 +164,9 @@ while [ ${#queue[@]} -gt 0 ]; do
         if [ -n "${seen[$key]:-}" ]; then continue; fi
         seen[$key]=1
         src=$MINGW_PREFIX/bin/$dep
-        if [ ! -f "$src" ]; then
+        if [ -n "${NS_DLL_DIR:-}" ] && [ -f "$NS_DLL_DIR/$dep" ]; then
+            src=$NS_DLL_DIR/$dep
+        elif [ ! -f "$src" ]; then
             # case-insensitive fallback for DLLs whose import name capitalisation
             # differs from the on-disk file name
             alt=$(find "$MINGW_PREFIX/bin" -maxdepth 1 -iname "$dep" -print -quit 2>/dev/null || true)
@@ -178,6 +212,33 @@ validate_ngtcp2_ossl() {
 
 validate_ngtcp2_ossl
 
+# Every page is fetched through the bundled libcurl, so a package must not
+# ship one with known vulnerabilities: curl 8.24.0 fixed 19 found in 8.23.0
+# and earlier. MSYS2 has it; an MSYS2 not updated since may not (update it
+# with pacman -Syu). NS_MIN_CURL raises the floor when curl fixes more.
+NS_MIN_CURL=${NS_MIN_CURL:-8.24.0}
+validate_curl_version() {
+    local dll version
+    dll=$(find "$APP" -maxdepth 1 -iname 'libcurl*.dll' -print -quit 2>/dev/null || true)
+    if [ -z "$dll" ]; then
+        echo "pack-windows: no libcurl DLL in the bundle" >&2
+        exit 1
+    fi
+    version=$(strings "$dll" | grep -m1 -oE '^libcurl/[0-9]+\.[0-9]+\.[0-9]+' | cut -d/ -f2)
+    if [ -z "$version" ]; then
+        printf 'pack-windows: cannot read the version of %s\n' "$(basename "$dll")" >&2
+        exit 1
+    fi
+    if [ "$(printf '%s\n%s\n' "$NS_MIN_CURL" "$version" | sort -V | head -1)" != "$NS_MIN_CURL" ]; then
+        printf 'pack-windows: bundled libcurl is %s; %s or newer is needed (pacman -Syu)\n' \
+            "$version" "$NS_MIN_CURL" >&2
+        exit 1
+    fi
+    printf 'pack-windows: bundled libcurl %s\n' "$version"
+}
+
+validate_curl_version
+
 # Adwaita + hicolor icons for default GTK widget glyphs (back/forward arrows, etc.).
 mkdir -p "$APP/share/icons"
 for theme in Adwaita hicolor; do
@@ -202,10 +263,20 @@ if command -v gtk-update-icon-cache >/dev/null 2>&1; then
         "$APP/share/icons/hicolor" >/dev/null 2>&1 || true
 fi
 
-# Per-application data: license text. The browser reads it relative to
+# Per-application data: license texts. The browser reads them relative to
 # the exe at runtime (see src/net.c::about_read_first).
 mkdir -p "$APP/share/nordstjernen"
 cp "$ROOT/License.md" "$APP/share/nordstjernen/"
+cp "$ROOT/COPYING" "$APP/share/nordstjernen/"
+
+# Runtime data the engine looks up next to the binary: the UI translation
+# catalogues and the PDF.js files the build fetched (absent when -Dpdfjs=disabled).
+mkdir -p "$APP/share/nordstjernen/i18n"
+cp "$ROOT"/data/i18n/*.lang "$APP/share/nordstjernen/i18n/"
+if [ -d "$BUILDDIR/src/pdfjs" ]; then
+    mkdir -p "$APP/share/nordstjernen/pdfjs"
+    cp -R "$BUILDDIR"/src/pdfjs/. "$APP/share/nordstjernen/pdfjs/"
+fi
 
 # Third-party copyright + license notices required by the libraries we ship.
 cp "$ROOT/THIRD-PARTY-LICENSES.md" "$OUT/"
@@ -222,6 +293,7 @@ for ca in \
     fi
 done
 
+"$ROOT/scripts/check-no-profile-data.sh" "$OUT"
 bundled=$(find "$APP" -maxdepth 1 -name '*.dll' | wc -l)
 size=$(du -sh "$OUT" | awk '{print $1}')
 printf 'pack-windows: bundled %s DLLs, total size %s, output: %s\n' "$bundled" "$size" "$OUT"

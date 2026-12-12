@@ -38,6 +38,16 @@ cp "$ROOT/data/nordstjernen.desktop" "$STAGE/data/" 2>/dev/null || true
 cp "$ROOT/README.md" "$STAGE/" 2>/dev/null || true
 cp "$ROOT/THIRD-PARTY-LICENSES.md" "$STAGE/" 2>/dev/null || true
 cp "$ROOT/License.md" "$STAGE/" 2>/dev/null || true
+cp "$ROOT/COPYING" "$STAGE/" 2>/dev/null || true
+
+# Runtime data the engine looks up next to the binary: the UI translation
+# catalogues and the PDF.js files the build fetched (absent when -Dpdfjs=disabled).
+mkdir -p "$STAGE/share/nordstjernen/i18n"
+cp "$ROOT"/data/i18n/*.lang "$STAGE/share/nordstjernen/i18n/"
+if [ -d "$BUILDDIR/src/pdfjs" ]; then
+    mkdir -p "$STAGE/share/nordstjernen/pdfjs"
+    cp -R "$BUILDDIR"/src/pdfjs/. "$STAGE/share/nordstjernen/pdfjs/"
+fi
 
 case "$OS" in
     freebsd)
@@ -51,7 +61,7 @@ esac
 cat > "$STAGE/INSTALL.md" <<EOF
 # Nordstjernen ${VERSION} — ${OS} x86_64
 
-Portable build. The browser engine (lexbor for HTML, quickjs for
+Portable build. The browser engine (its own HTML parser, quickjs for
 JavaScript, wuffs for image decoding, wamr for WebAssembly) is statically
 linked into the binary; GTK 4 and the other shared runtime libraries come
 from your system. The Linux syscall sandbox (seccomp) does not exist on
@@ -66,6 +76,7 @@ ${RUNTIME}
     ./nordstjernen https://example.com
 EOF
 
+"$ROOT/scripts/check-no-profile-data.sh" "$STAGE"
 ( cd "$ROOT/dist" && rm -f "${SLUG}.zip" && zip -r "${SLUG}.zip" "$SLUG" >/dev/null )
 log "wrote $ZIP"
 printf '%s\n' "$ZIP"

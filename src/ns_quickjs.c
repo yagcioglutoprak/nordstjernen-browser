@@ -1,33 +1,26 @@
 /* Nordstjernen — quickjs-ng API entry points built over Bellard's original QuickJS.
  * Copyright 2026 Andreas Røsdal
- * SPDX-License-Identifier: LicenseRef-NSL-1.0
+ * SPDX-License-Identifier: LicenseRef-NSL-1.0 OR GPL-3.0-or-later
  */
 
 #include "ns_quickjs.h"
+#include "js_classid.h"
 
 #include <glib.h>
 #include <stdarg.h>
 #include <string.h>
-
-typedef struct ns_quickjs_class_ids {
-    JSClassID array;
-    JSClassID error;
-    JSClassID array_buffer;
-    JSClassID data_view;
-    JSClassID typed_array[JS_TYPED_ARRAY_FLOAT64 + 1];
-    JSClassID date;
-    JSClassID regexp;
-    JSClassID map;
-    JSClassID set;
-    JSClassID boxed[JS_BOXED_SYMBOL + 1];
-} ns_quickjs_class_ids;
 
 typedef struct ns_quickjs_array_buffer_owner {
     JSReallocArrayBufferDataFunc *realloc_func;
     void *opaque;
 } ns_quickjs_array_buffer_owner;
 
-static ns_quickjs_class_ids ns_quickjs_classes;
+typedef struct ns_quickjs_forwarder {
+    JSValue target;
+} ns_quickjs_forwarder;
+
+static JSClassID ns_quickjs_function_class_id;
+static JSClassID ns_quickjs_forwarder_class_id;
 
 static JSClassID
 ns_quickjs_class_of(JSContext *ctx, JSValue val)
@@ -39,71 +32,13 @@ ns_quickjs_class_of(JSContext *ctx, JSValue val)
     return id;
 }
 
-static JSValue
-ns_quickjs_construct(JSContext *ctx, const char *name, int argc,
-                     JSValueConst *argv)
-{
-    JSValue global = JS_GetGlobalObject(ctx);
-    JSValue ctor = JS_GetPropertyStr(ctx, global, name);
-    JSValue obj = JS_CallConstructor(ctx, ctor, argc, argv);
-    JS_FreeValue(ctx, ctor);
-    JS_FreeValue(ctx, global);
-    return obj;
-}
-
-static JSClassID
-ns_quickjs_boxed_class_of(JSContext *ctx, JSValue primitive)
-{
-    JSClassID id = ns_quickjs_class_of(ctx, JS_ToObject(ctx, primitive));
-    JS_FreeValue(ctx, primitive);
-    return id;
-}
-
-static void
-ns_quickjs_learn_value_class_ids(JSContext *ctx)
-{
-    ns_quickjs_class_ids *ids = &ns_quickjs_classes;
-    ids->date = ns_quickjs_class_of(ctx, ns_quickjs_construct(ctx, "Date", 0, NULL));
-    JSValue pattern = JS_NewString(ctx, "a");
-    ids->regexp = ns_quickjs_class_of(ctx,
-        ns_quickjs_construct(ctx, "RegExp", 1, &pattern));
-    JS_FreeValue(ctx, pattern);
-    ids->map = ns_quickjs_class_of(ctx, ns_quickjs_construct(ctx, "Map", 0, NULL));
-    ids->set = ns_quickjs_class_of(ctx, ns_quickjs_construct(ctx, "Set", 0, NULL));
-    ids->boxed[JS_BOXED_NUMBER] = ns_quickjs_boxed_class_of(ctx, JS_NewInt32(ctx, 0));
-    ids->boxed[JS_BOXED_STRING] = ns_quickjs_boxed_class_of(ctx, JS_NewString(ctx, ""));
-    ids->boxed[JS_BOXED_BOOLEAN] = ns_quickjs_boxed_class_of(ctx, JS_FALSE);
-    ids->boxed[JS_BOXED_BIGINT] = ns_quickjs_boxed_class_of(ctx, JS_NewBigInt64(ctx, 0));
-    JSValue global = JS_GetGlobalObject(ctx);
-    JSValue symbol_fn = JS_GetPropertyStr(ctx, global, "Symbol");
-    ids->boxed[JS_BOXED_SYMBOL] = ns_quickjs_boxed_class_of(ctx,
-        JS_Call(ctx, symbol_fn, JS_UNDEFINED, 0, NULL));
-    JS_FreeValue(ctx, symbol_fn);
-    JS_FreeValue(ctx, global);
-}
-
 static void
 ns_quickjs_learn_class_ids(JSContext *ctx)
 {
-    static const uint8_t one_byte;
-    ns_quickjs_class_ids *ids = &ns_quickjs_classes;
-    ids->array = ns_quickjs_class_of(ctx, JS_NewArray(ctx));
-    ids->error = ns_quickjs_class_of(ctx, JS_NewError(ctx));
-
-    JSValue buffer = JS_NewArrayBufferCopy(ctx, &one_byte, 1);
-    JSValue global = JS_GetGlobalObject(ctx);
-    JSValue data_view = JS_GetPropertyStr(ctx, global, "DataView");
-    ids->data_view = ns_quickjs_class_of(ctx,
-        JS_CallConstructor(ctx, data_view, 1, &buffer));
-    JS_FreeValue(ctx, data_view);
-    JS_FreeValue(ctx, global);
-    ids->array_buffer = ns_quickjs_class_of(ctx, buffer);
-
-    JSValue zero = JS_NewInt32(ctx, 0);
-    for (int type = JS_TYPED_ARRAY_UINT8C; type <= JS_TYPED_ARRAY_FLOAT64; type++)
-        ids->typed_array[type] = ns_quickjs_class_of(ctx,
-            JS_NewTypedArray(ctx, 1, &zero, (JSTypedArrayEnum)type));
-    ns_quickjs_learn_value_class_ids(ctx);
+    static const char probe[] = "(function () {})";
+    ns_quickjs_function_class_id = ns_quickjs_class_of(ctx,
+        JS_Eval(ctx, probe, sizeof(probe) - 1, "<ns_quickjs>",
+                JS_EVAL_TYPE_GLOBAL));
 }
 
 JSContext *
@@ -116,78 +51,6 @@ ns_quickjs_new_context(JSRuntime *rt)
         g_once_init_leave(&learned, 1);
     }
     return ctx;
-}
-
-static bool
-ns_quickjs_has_class(JSValueConst val, JSClassID class_id)
-{
-    return class_id != JS_INVALID_CLASS_ID && JS_GetClassID(val) == class_id;
-}
-
-bool
-ns_quickjs_is_array(JSValueConst val)
-{
-    return ns_quickjs_has_class(val, ns_quickjs_classes.array);
-}
-
-bool
-ns_quickjs_is_error(JSValueConst val)
-{
-    return ns_quickjs_has_class(val, ns_quickjs_classes.error);
-}
-
-bool
-JS_IsArrayBuffer(JSValueConst val)
-{
-    return ns_quickjs_has_class(val, ns_quickjs_classes.array_buffer);
-}
-
-bool
-JS_IsDataView(JSValueConst val)
-{
-    return ns_quickjs_has_class(val, ns_quickjs_classes.data_view);
-}
-
-bool
-JS_IsDate(JSValueConst val)
-{
-    return ns_quickjs_has_class(val, ns_quickjs_classes.date);
-}
-
-bool
-JS_IsRegExp(JSValueConst val)
-{
-    return ns_quickjs_has_class(val, ns_quickjs_classes.regexp);
-}
-
-bool
-JS_IsMap(JSValueConst val)
-{
-    return ns_quickjs_has_class(val, ns_quickjs_classes.map);
-}
-
-bool
-JS_IsSet(JSValueConst val)
-{
-    return ns_quickjs_has_class(val, ns_quickjs_classes.set);
-}
-
-int
-JS_GetBoxedPrimitiveKind(JSValueConst val)
-{
-    for (int kind = JS_BOXED_NUMBER; kind <= JS_BOXED_SYMBOL; kind++)
-        if (ns_quickjs_has_class(val, ns_quickjs_classes.boxed[kind]))
-            return kind;
-    return JS_BOXED_NONE;
-}
-
-int
-JS_GetTypedArrayType(JSValueConst val)
-{
-    for (int type = JS_TYPED_ARRAY_UINT8C; type <= JS_TYPED_ARRAY_FLOAT64; type++)
-        if (ns_quickjs_has_class(val, ns_quickjs_classes.typed_array[type]))
-            return type;
-    return -1;
 }
 
 static void
@@ -231,41 +94,6 @@ ns_quickjs_new_typed_array(JSContext *ctx, int argc, JSValueConst *argv,
     return (JS_NewTypedArray)(ctx, 3, padded, type);
 }
 
-static bool
-ns_quickjs_parse_array_index(const char *s, size_t len, uint32_t *pval)
-{
-    if (len == 0 || len > 10 || (len > 1 && s[0] == '0'))
-        return false;
-    uint64_t value = 0;
-    for (size_t i = 0; i < len; i++) {
-        if (s[i] < '0' || s[i] > '9')
-            return false;
-        value = value * 10 + (uint64_t)(s[i] - '0');
-    }
-    if (value > 0xFFFFFFFEu)
-        return false;
-    *pval = (uint32_t)value;
-    return true;
-}
-
-bool
-JS_AtomIsArrayIndex(JSContext *ctx, uint32_t *pval, JSAtom atom)
-{
-    *pval = 0;
-    JSValue key = JS_AtomToValue(ctx, atom);
-    bool is_index = false;
-    if (JS_IsString(key)) {
-        size_t len = 0;
-        const char *s = JS_ToCStringLen(ctx, &len, key);
-        if (s) {
-            is_index = ns_quickjs_parse_array_index(s, len, pval);
-            JS_FreeCString(ctx, s);
-        }
-    }
-    JS_FreeValue(ctx, key);
-    return is_index;
-}
-
 JSValue
 JS_EvalThis2(JSContext *ctx, JSValueConst this_obj, const char *input,
              size_t input_len, JSEvalOptions *options)
@@ -290,21 +118,6 @@ JS_EvalThis2(JSContext *ctx, JSValueConst this_obj, const char *input,
                                  filename, options->eval_flags);
     g_free(padded);
     return result;
-}
-
-JSValue
-JS_ToObject(JSContext *ctx, JSValueConst val)
-{
-    if (JS_IsObject(val))
-        return JS_DupValue(ctx, val);
-    if (JS_IsNull(val) || JS_IsUndefined(val))
-        return JS_ThrowTypeError(ctx, "Cannot convert undefined or null to object");
-    JSValue global = JS_GetGlobalObject(ctx);
-    JSValue object_ctor = JS_GetPropertyStr(ctx, global, "Object");
-    JS_FreeValue(ctx, global);
-    JSValue obj = JS_Call(ctx, object_ctor, JS_UNDEFINED, 1, &val);
-    JS_FreeValue(ctx, object_ctor);
-    return obj;
 }
 
 static size_t
@@ -431,15 +244,120 @@ JS_FreezeObject(JSContext *ctx, JSValueConst obj)
     return ret;
 }
 
-JSContext *
-JS_GetPendingJobRealm(JSRuntime *rt)
-{
-    (void)rt;
-    return NULL;
-}
-
 const char *
 JS_GetVersion(void)
 {
     return NS_QUICKJS_ORIGINAL_VERSION;
 }
+
+JSValue
+JS_ToNumber(JSContext *ctx, JSValueConst val)
+{
+    double d;
+    if (JS_ToFloat64(ctx, &d, val) < 0)
+        return JS_EXCEPTION;
+    return JS_NewFloat64(ctx, d);
+}
+
+JSValue
+JS_GetPropertyInt64(JSContext *ctx, JSValueConst obj, int64_t idx)
+{
+    if (idx >= 0 && idx <= UINT32_MAX - 1)
+        return JS_GetPropertyUint32(ctx, obj, (uint32_t)idx);
+    JSValue key = JS_NewInt64(ctx, idx);
+    JSAtom atom = JS_ValueToAtom(ctx, key);
+    JS_FreeValue(ctx, key);
+    if (atom == JS_ATOM_NULL)
+        return JS_EXCEPTION;
+    JSValue v = JS_GetProperty(ctx, obj, atom);
+    JS_FreeAtom(ctx, atom);
+    return v;
+}
+
+int
+JS_GetClassCount(JSRuntime *rt)
+{
+    JSClassID id = (1 << 16) - 1;
+    while (id > 0 && !JS_IsRegisteredClass(rt, id))
+        id--;
+    return (int)id + 1;
+}
+
+static void
+ns_quickjs_forwarder_finalize(JSRuntime *rt, JSValue obj)
+{
+    ns_quickjs_forwarder *fw = JS_GetOpaque(obj, ns_quickjs_forwarder_class_id);
+    if (!fw)
+        return;
+    JS_FreeValueRT(rt, fw->target);
+    g_free(fw);
+}
+
+static void
+ns_quickjs_forwarder_mark(JSRuntime *rt, JSValueConst obj,
+                          JS_MarkFunc *mark_func)
+{
+    ns_quickjs_forwarder *fw = JS_GetOpaque(obj, ns_quickjs_forwarder_class_id);
+    if (fw)
+        JS_MarkValue(rt, fw->target, mark_func);
+}
+
+static JSValue
+ns_quickjs_forwarder_call(JSContext *ctx, JSValueConst func_obj,
+                          JSValueConst this_val, int argc, JSValueConst *argv,
+                          int flags)
+{
+    ns_quickjs_forwarder *fw = JS_GetOpaque(func_obj,
+                                            ns_quickjs_forwarder_class_id);
+    if (!fw)
+        return JS_ThrowTypeError(ctx, "not a function");
+    if (flags & JS_CALL_FLAG_CONSTRUCTOR)
+        return JS_CallConstructor2(ctx, fw->target, this_val, argc, argv);
+    if (!JS_IsUndefined(this_val) && !JS_IsNull(this_val))
+        return JS_Call(ctx, fw->target, this_val, argc, argv);
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue ret = JS_Call(ctx, fw->target, global, argc, argv);
+    JS_FreeValue(ctx, global);
+    return ret;
+}
+
+static const JSClassDef ns_quickjs_forwarder_class = {
+    .class_name = "Function",
+    .finalizer = ns_quickjs_forwarder_finalize,
+    .gc_mark = ns_quickjs_forwarder_mark,
+    .call = ns_quickjs_forwarder_call,
+};
+
+static JSClassID
+ns_quickjs_forwarder_class_for(JSRuntime *rt)
+{
+    JSClassID class_id = ns_new_class_id(&ns_quickjs_forwarder_class_id);
+    if (!JS_IsRegisteredClass(rt, class_id) &&
+        JS_NewClass(rt, class_id, &ns_quickjs_forwarder_class) < 0)
+        return JS_INVALID_CLASS_ID;
+    return class_id;
+}
+
+JSValue
+JS_NewForwarder(JSContext *ctx, JSValueConst target, const char *name,
+                int length, bool constructor)
+{
+    JSClassID class_id = ns_quickjs_forwarder_class_for(JS_GetRuntime(ctx));
+    if (class_id == JS_INVALID_CLASS_ID)
+        return JS_ThrowInternalError(ctx, "cannot register the forwarder class");
+    JSValue proto = JS_GetClassProto(ctx, ns_quickjs_function_class_id);
+    JSValue func = JS_NewObjectProtoClass(ctx, proto, class_id);
+    JS_FreeValue(ctx, proto);
+    if (JS_IsException(func))
+        return func;
+    ns_quickjs_forwarder *fw = g_new(ns_quickjs_forwarder, 1);
+    fw->target = JS_DupValue(ctx, target);
+    JS_SetOpaque(func, fw);
+    JS_SetConstructorBit(ctx, func, constructor);
+    JS_DefinePropertyValueStr(ctx, func, "length", JS_NewInt32(ctx, length),
+                              JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, func, "name", JS_NewString(ctx, name),
+                              JS_PROP_CONFIGURABLE);
+    return func;
+}
+

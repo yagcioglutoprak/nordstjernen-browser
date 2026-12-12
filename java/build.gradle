@@ -56,6 +56,10 @@ tasks.withType(Javadoc).configureEach {
 // src/main/resources/native/<os>-<arch>/ and are bundled into the jar.
 
 tasks.named('jar') {
+    from('..') {
+        include 'License.md', 'COPYING', 'THIRD-PARTY-LICENSES.md'
+        into 'META-INF'
+    }
     manifest {
         attributes(
             'Automatic-Module-Name': 'org.nordstjernen',
@@ -94,9 +98,15 @@ publishing {
                 licenses {
                     license {
                         name = 'Nordstjernen Source License v1.0'
-                        url = 'https://raw.githubusercontent.com/nordstjernen-web/nordstjernen-browser/main/License.md'
+                        url = 'https://raw.githubusercontent.com/nordstjernen-web/nordstjernen-sol-browser/main/License.md'
                         distribution = 'repo'
-                        comments = 'LicenseRef-NSL-1.0'
+                        comments = 'LicenseRef-NSL-1.0; dual-licensed, at your option, with GPL-3.0-or-later'
+                    }
+                    license {
+                        name = 'GNU General Public License, version 3 or later'
+                        url = 'https://www.gnu.org/licenses/gpl-3.0.txt'
+                        distribution = 'repo'
+                        comments = 'GPL-3.0-or-later; dual-licensed, at your option, with LicenseRef-NSL-1.0'
                     }
                 }
                 developers {
@@ -108,13 +118,13 @@ publishing {
                     }
                 }
                 scm {
-                    connection = 'scm:git:https://github.com/nordstjernen-web/nordstjernen-browser.git'
-                    developerConnection = 'scm:git:ssh://git@github.com/nordstjernen-web/nordstjernen-browser.git'
-                    url = 'https://github.com/nordstjernen-web/nordstjernen-browser'
+                    connection = 'scm:git:https://github.com/nordstjernen-web/nordstjernen-sol-browser.git'
+                    developerConnection = 'scm:git:ssh://git@github.com/nordstjernen-web/nordstjernen-sol-browser.git'
+                    url = 'https://github.com/nordstjernen-web/nordstjernen-sol-browser'
                 }
                 issueManagement {
                     system = 'GitHub Issues'
-                    url = 'https://github.com/nordstjernen-web/nordstjernen-browser/issues'
+                    url = 'https://github.com/nordstjernen-web/nordstjernen-sol-browser/issues'
                 }
             }
         }

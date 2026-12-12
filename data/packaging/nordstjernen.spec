@@ -1,14 +1,14 @@
 Name:           nordstjernen
-Version:        1.0.26
+Version:        1.0.29
 Release:        1%{?dist}
-Summary:        Clean-room, hardened web browser written from scratch in C
+Summary:        Clean-room, hardened web browser written in C
 
-License:        LicenseRef-NSL-1.0
-URL:            https://github.com/nordstjernen-web/nordstjernen-browser
+License:        LicenseRef-NSL-1.0 OR GPL-3.0-or-later
+URL:            https://github.com/nordstjernen-web/nordstjernen-sol-browser
 Source0:        %{name}-%{version}.tar.gz
 
 BuildRequires:  gcc
-BuildRequires:  gcc-c++
+BuildRequires:  rust >= 1.100
 BuildRequires:  meson >= 1.0
 %if 0%{?fedora} || 0%{?rhel}
 BuildRequires:  ninja-build
@@ -26,7 +26,8 @@ BuildRequires:  pkgconfig(libpsl)
 BuildRequires:  pkgconfig(libseccomp)
 BuildRequires:  pkgconfig(sqlite3)
 BuildRequires:  pkgconfig(libwebp)
-BuildRequires:  pkgconfig(sdl2)
+BuildRequires:  pkgconfig(sdl3) >= 3.2.0
+BuildRequires:  glslang-devel
 BuildRequires:  pkgconfig(libavcodec) >= 60
 BuildRequires:  pkgconfig(libavformat) >= 60
 BuildRequires:  pkgconfig(libavutil) >= 58
@@ -42,11 +43,11 @@ Recommends:     mpv
 ExclusiveOS:    linux
 
 %description
-Nordstjernen is an independent, lightweight web browser built entirely
-from scratch in C, using GTK 4 for the UI and libcurl for networking.
+Nordstjernen is an independent, lightweight web browser written
+in C, using GTK 4 for the UI and libcurl for networking.
 It is a clean-room implementation with no upstream browser engine: the
-HTML parser (lexbor), the JavaScript interpreter (QuickJS), and the
-image decoder (Wuffs) are all integrated in-tree. The engine is a
+HTML parser (its own, in safe Rust), the JavaScript interpreter (QuickJS),
+and the image decoder (Wuffs) are all integrated in-tree. The engine is a
 hardened, zero-JIT HTML/CSS renderer aimed at secure general web
 browsing, document reading, embedded systems, and embedding in other
 applications. It does not phone home and does not telemeter the user.
@@ -55,10 +56,8 @@ applications. It does not phone home and does not telemeter the user.
 %autosetup -n %{name}-%{version}
 
 %build
-# mock builds have no network, so the ns-pango subproject cannot be cloned:
-# shape text through the system Pango. wgpu-native is not packaged.
+# wgpu-native is not packaged.
 %meson \
-    -Dns-pango=disabled \
     -Dwebgpu=disabled
 %meson_build
 
@@ -74,11 +73,11 @@ rmdir %{buildroot}%{_includedir}/nordstjernen 2>/dev/null || :
 
 %files
 %license %{_datadir}/nordstjernen/License.md
+%license %{_datadir}/nordstjernen/COPYING
 %doc README.md
 %{_bindir}/nordstjernen
 %{_bindir}/nordstjernen-renderer
 %{_bindir}/nordstjernen-audio
-%{_bindir}/nordstjernen-video
 %{_datadir}/applications/org.nordstjernen.WebBrowser.desktop
 %{_datadir}/metainfo/org.nordstjernen.WebBrowser.metainfo.xml
 %{_datadir}/nordstjernen/
@@ -86,6 +85,15 @@ rmdir %{buildroot}%{_includedir}/nordstjernen 2>/dev/null || :
 %{_datadir}/icons/hicolor/scalable/apps/nordstjernen*.svg
 
 %changelog
+* Mon Oct 05 2026 Andreas Røsdal <andreas.rosdal@gmail.com> - 1.0.29-1
+- Release 1.0.29.
+
+* Sun Oct 04 2026 Andreas Røsdal <andreas.rosdal@gmail.com> - 1.0.28-1
+- Release 1.0.28.
+
+* Fri Oct 02 2026 Andreas Røsdal <andreas.rosdal@gmail.com> - 1.0.27-1
+- Release 1.0.27.
+
 * Sat Sep 26 2026 Andreas Røsdal <andreas.rosdal@gmail.com> - 1.0.26-1
 - Release 1.0.26.
 

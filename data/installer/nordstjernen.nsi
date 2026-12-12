@@ -19,7 +19,7 @@ SetCompressor /SOLID lzma
 !endif
 
 !define APP_NAME "Nordstjernen"
-!define APP_DISPLAY "Nordstjernen Web Navigator"
+!define APP_DISPLAY "Nordstjernen Web Browser"
 !define APP_PUBLISHER "Andreas Rosdal"
 !define APP_URL "https://nordstjernen.org"
 !define APP_REGKEY "Software\Nordstjernen"
@@ -27,6 +27,7 @@ SetCompressor /SOLID lzma
 !define APP_SMIKEY "Software\Clients\StartMenuInternet\Nordstjernen"
 !define APP_PROGID "NordstjernenHTML"
 !define APP_CLASSKEY "Software\Classes\${APP_PROGID}"
+!define APP_PATHKEY "Software\Microsoft\Windows\CurrentVersion\App Paths\open-browser-nordstjernen.exe"
 
 Name "${APP_NAME} ${VERSION}"
 OutFile "${OUTFILE}"
@@ -120,6 +121,10 @@ Section "Nordstjernen (required)" SecMain
 
   WriteRegStr HKCU "Software\RegisteredApplications" "${APP_NAME}" "${APP_SMIKEY}\Capabilities"
 
+  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\App Paths\internet-browser.exe"
+  WriteRegStr HKCU "${APP_PATHKEY}" ""     "$INSTDIR\nordstjernen.exe"
+  WriteRegStr HKCU "${APP_PATHKEY}" "Path" "$INSTDIR"
+
   WriteUninstaller "$INSTDIR\uninstall.exe"
 SectionEnd
 
@@ -147,4 +152,7 @@ Section "Uninstall"
   DeleteRegKey   HKCU "${APP_SMIKEY}"
   DeleteRegKey   HKCU "${APP_CLASSKEY}"
   DeleteRegValue HKCU "Software\RegisteredApplications" "${APP_NAME}"
+  ReadRegStr $0 HKCU "${APP_PATHKEY}" ""
+  StrCmp $0 "$INSTDIR\nordstjernen.exe" 0 +2
+    DeleteRegKey HKCU "${APP_PATHKEY}"
 SectionEnd

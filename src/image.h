@@ -1,6 +1,6 @@
 /* Nordstjernen — image cache API (PNG/JPEG/GIF).
  * Copyright 2026 Andreas Røsdal
- * SPDX-License-Identifier: LicenseRef-NSL-1.0
+ * SPDX-License-Identifier: LicenseRef-NSL-1.0 OR GPL-3.0-or-later
  */
 
 #ifndef NS_IMAGE_H
@@ -34,17 +34,18 @@ struct ns_image {
     char        *url;
     char        *final_url;
     char        *cors_allow_origin;
+    gboolean     cors_allow_credentials;
     ns_texture  *texture;
     void        *render_surface;
+    GBytes      *svg_source;
     int          natural_width;
     int          natural_height;
+    double       natural_ratio_only;
     long         http_status;
     char        *error;
     gint64       failed_at_us;
-    gint64       request_us;    /* monotonic time the fetch started */
-    gint64       response_us;   /* and the time its response arrived */
-    /* For resource timing: the connection's ALPN id, the response's
-     * Timing-Allow-Origin values and its body size. */
+    gint64       request_us;
+    gint64       response_us;
     char        *next_hop_protocol;
     char        *timing_allow_origin;
     gint64       body_size;
@@ -52,12 +53,15 @@ struct ns_image {
     gboolean     loaded;
     gboolean     failed;
     gboolean     purged;
+    gboolean     no_store;
+    const void  *owner_doc;
     gint64       bytes;
     guint64      gen;
     GArray      *anim_frames;
     gint64       anim_start_us;
     int          anim_current;
     int          anim_total_ms;
+    int          anim_loops;
 };
 
 typedef void (*ns_image_ready_cb)(ns_image *img, gpointer user_data);
@@ -65,22 +69,19 @@ typedef void (*ns_image_ready_cb)(ns_image *img, gpointer user_data);
 ns_image_cache *ns_image_cache_new(void);
 void            ns_image_cache_free(ns_image_cache *cache);
 
-ns_image       *ns_image_cache_get(ns_image_cache *cache,
-                                   const char     *url,
-                                   const char     *top_url,
-                                   ns_image_ready_cb cb,
-                                   gpointer        user_data);
+ns_image       *ns_image_cache_get_for_doc(ns_image_cache *cache,
+                                           const char     *url,
+                                           const char     *top_url,
+                                           const void     *doc,
+                                           const char     *priority_hint,
+                                           ns_image_ready_cb cb,
+                                           gpointer        user_data);
 
 void            ns_image_cache_cancel_cb(ns_image_cache *cache,
                                          gpointer user_data);
 
 ns_image       *ns_image_cache_peek(ns_image_cache *cache, const char *url);
 
-ns_image       *ns_image_cache_insert_loaded(ns_image_cache *cache,
-                                             const char     *url,
-                                             ns_texture     *texture,
-                                             int             width,
-                                             int             height);
 
 ns_image       *ns_image_cache_insert_encoded(ns_image_cache *cache,
                                               const char     *url,
@@ -96,7 +97,8 @@ ns_texture *ns_image_decode_wuffs(const guchar *data, gsize len,
 gboolean ns_image_png_is_animated(const guchar *data, gsize len);
 
 GArray *ns_image_decode_wuffs_anim_to_pixels(const guchar *data, gsize len,
-                                             int *out_w, int *out_h);
+                                             int *out_w, int *out_h,
+                                             int *out_loops);
 
 guint8 *ns_image_wuffs_decode_to_bgra(const guchar *data, gsize len,
                                       int *out_w, int *out_h,
@@ -114,7 +116,8 @@ guint8 *ns_image_webp_decode_to_bgra(const guchar *data, gsize len,
 gboolean ns_image_webp_supports_bytes(const guchar *data, gsize len);
 
 GArray *ns_image_decode_webp_anim_to_pixels(const guchar *data, gsize len,
-                                            int *out_w, int *out_h);
+                                            int *out_w, int *out_h,
+                                            int *out_loops);
 
 void ns_image_pixel_frame_clear(gpointer data);
 
@@ -128,19 +131,37 @@ ns_texture *ns_image_decode_ico(const guchar *data, gsize len,
                                 int *out_w, int *out_h);
 
 gboolean ns_image_cache_tick(ns_image_cache *cache, gint64 now_us);
+gboolean ns_image_cache_tick_frames(ns_image_cache *cache, gint64 now_us,
+                                    GHashTable *advanced);
 gboolean ns_image_cache_animating(const ns_image_cache *cache);
+gint64   ns_image_cache_next_frame_us(const ns_image_cache *cache,
+                                      gint64 now_us);
 gboolean ns_image_cache_has_pending(const ns_image_cache *cache);
 
 void     ns_image_cache_begin_generation(ns_image_cache *cache);
 void     ns_image_cache_collect(ns_image_cache *cache);
 
-gboolean ns_image_should_retry(const ns_image *img, gint64 now_us);
 
 #ifdef NS_HAVE_AVIF
 ns_texture *ns_image_decode_avif(const guchar *data, gsize len,
                                  int *out_w, int *out_h);
 
 gboolean ns_image_avif_supports_bytes(const guchar *data, gsize len);
+#endif
+
+#ifdef NS_HAVE_JXL
+ns_texture *ns_image_decode_jxl(const guchar *data, gsize len,
+                                int *out_w, int *out_h);
+
+guint8 *ns_image_jxl_decode_to_bgra(const guchar *data, gsize len,
+                                    int *out_w, int *out_h,
+                                    gsize *out_stride, gsize *out_buf_len);
+
+GArray *ns_image_decode_jxl_anim_to_pixels(const guchar *data, gsize len,
+                                           int *out_w, int *out_h,
+                                           int *out_loops);
+
+gboolean ns_image_jxl_supports_bytes(const guchar *data, gsize len);
 #endif
 
 gboolean ns_image_supports_mime(const char *mime);

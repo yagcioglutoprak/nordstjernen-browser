@@ -43,7 +43,7 @@ TEMPLATE=$ROOT/data/msix/AppxManifest.xml.in
 SVG=$ROOT/data/icons/hicolor/scalable/apps/nordstjernen.svg
 
 if ! command -v rsvg-convert >/dev/null 2>&1; then
-    echo "pack-msix: rsvg-convert not found (pacman -S mingw-w64-x86_64-librsvg)" >&2
+    echo "pack-msix: rsvg-convert not found (pacman -S mingw-w64-ucrt-x86_64-librsvg)" >&2
     exit 1
 fi
 
@@ -141,6 +141,7 @@ else
 fi
 
 rm -f "$MSIX"
+"$ROOT/scripts/check-no-profile-data.sh" "$STAGE"
 if [ -n "${MAKEAPPX:-}" ] && [ -f "$MAKEAPPX" ] || MAKEAPPX=$(resolve_kit_tool makeappx.exe); then
     MSYS2_ARG_CONV_EXCL='*' "$MAKEAPPX" pack /o /d "$(winpath "$STAGE")" /p "$(winpath "$MSIX")"
 elif command -v makemsix >/dev/null 2>&1; then

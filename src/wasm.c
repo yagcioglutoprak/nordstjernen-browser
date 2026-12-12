@@ -1,10 +1,12 @@
 /* Nordstjernen — WebAssembly JS API implemented over the vendored WAMR interpreter.
  * Copyright 2026 Andreas Røsdal
- * SPDX-License-Identifier: LicenseRef-NSL-1.0
+ * SPDX-License-Identifier: LicenseRef-NSL-1.0 OR GPL-3.0-or-later
  */
 
 #include "wasm.h"
 #include "js_classid.h"
+#include "js_cage.h"
+#include "js.h"
 
 #if !defined(NS_HAVE_WAMR)
 
@@ -14,14 +16,34 @@ void ns_wasm_install(JSContext *ctx, JSValueConst global)
     (void)global;
 }
 
+JSValue
+ns_wasm_wire_handle(JSContext *ctx, JSValueConst v, const char **kind)
+{
+    (void)ctx;
+    (void)v;
+    *kind = NULL;
+    return JS_UNDEFINED;
+}
+
+JSValue
+ns_wasm_wire_restore(JSContext *ctx, const char *kind, JSValueConst sab)
+{
+    (void)ctx;
+    (void)kind;
+    (void)sab;
+    return JS_NULL;
+}
+
 #else
 
 #include <glib.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <wasm_export.h>
 
 #include "ns_wamr.h"
+#include "ns_wamr_eh.h"
 
 #define NS_WASM_STACK_SIZE (1u << 20)
 #define NS_WASM_RECLAIM_INTERVAL 64
@@ -29,6 +51,7 @@ void ns_wasm_install(JSContext *ctx, JSValueConst global)
 #define NS_WASM_MAX_RESULTS 16
 #define NS_WASM_PAGE_SIZE 65536u
 #define NS_WASM_MEMORY_MAX_BYTES (512u * 1024u * 1024u)
+#define NS_WASM_SHARED_MAX_BYTES (1024u * 1024u * 1024u)
 
 static JSClassID ns_wasm_module_class_id;
 static JSClassID ns_wasm_instance_class_id;
@@ -38,6 +61,9 @@ static JSClassID ns_wasm_global_class_id;
 static JSClassID ns_wasm_func_class_id;
 
 static GMutex ns_wasm_link_mutex;
+static _Thread_local gint64 ns_wasm_entered_us;
+static GMutex ns_wasm_buffers_mutex;
+static GHashTable *ns_wasm_buffers;
 
 typedef struct {
     JSContext *ctx;
@@ -63,6 +89,7 @@ typedef struct {
     wasm_module_t module;
     ns_wasm_linkage linkage;
     gboolean imports_linked;
+    gint refs;
 } ns_wasm_module;
 
 typedef struct {
@@ -74,9 +101,12 @@ typedef struct {
     JSValue memory_obj;
     JSValue pending_exc;
     ns_wasm_linkage linkage;
+    GHashTable *funcs;
     gboolean has_pending;
     guint call_depth;
     guint calls_since_reclaim;
+    struct ns_wasm_eh *eh;
+    GHashTable *refs;
 } ns_wasm_instance;
 
 typedef struct {
@@ -88,6 +118,7 @@ typedef struct {
     guint8 *staging;
     size_t staging_size;
     uint32_t max_pages;
+    wasm_memory_inst_t shared;
 } ns_wasm_memory;
 
 typedef struct {
@@ -117,6 +148,7 @@ typedef struct {
 typedef struct {
     JSRuntime *rt;
     JSValue v;
+    GHashTable *owner;
 } ns_wasm_ref;
 
 static GPrivate ns_wasm_thread_env_done = G_PRIVATE_INIT(NULL);
@@ -176,17 +208,133 @@ ns_wasm_linkage_gc_mark(JSRuntime *rt, const ns_wasm_linkage *linkage,
     JS_MarkValue(rt, linkage->provided_table, mark_func);
 }
 
+static gboolean
+ns_wasm_usage_outside_cage(mem_alloc_usage_t usage)
+{
+    return usage != Alloc_For_LinearMemory && ns_js_cage_enabled();
+}
+
+static gboolean
+ns_wasm_block_outside_cage(const void *ptr)
+{
+    return ns_js_cage_enabled() && !ns_js_cage_contains(ptr);
+}
+
+static void *
+ns_wasm_runtime_alloc(mem_alloc_usage_t usage, unsigned int size)
+{
+    if (usage == Alloc_For_LinearMemory && size == 0)
+        return NULL;
+    if (ns_wasm_usage_outside_cage(usage))
+        return malloc(size ? size : 1);
+    void *p = ns_js_cage_shared_malloc(size);
+    if (p && usage == Alloc_For_LinearMemory)
+        memset(p, 0, ns_js_cage_shared_usable_size(p));
+    return p;
+}
+
+static void *
+ns_wasm_runtime_realloc(mem_alloc_usage_t usage, bool full_size_mmaped,
+                        void *ptr, unsigned int size)
+{
+    if (usage == Alloc_For_LinearMemory) {
+        if (size == 0)
+            return NULL;
+        if (full_size_mmaped && ptr && !ns_wasm_block_outside_cage(ptr)) {
+            return (size_t)size <= ns_js_cage_shared_usable_size(ptr) ? ptr
+                                                                      : NULL;
+        }
+    }
+    if (ptr ? ns_wasm_block_outside_cage(ptr) : ns_wasm_usage_outside_cage(usage))
+        return realloc(ptr, size ? size : 1);
+    size_t old = ptr ? ns_js_cage_shared_usable_size(ptr) : 0;
+    void *p = ns_js_cage_shared_realloc(ptr, size);
+    if (p && usage == Alloc_For_LinearMemory) {
+        size_t now = ns_js_cage_shared_usable_size(p);
+        if (now > old) memset((char *)p + old, 0, now - old);
+    }
+    return p;
+}
+
+static void
+ns_wasm_runtime_free(mem_alloc_usage_t usage, void *ptr)
+{
+    (void)usage;
+    if (ptr && ns_wasm_block_outside_cage(ptr))
+        free(ptr);
+    else
+        ns_js_cage_shared_free(ptr);
+}
+
+static GMutex ns_wasm_shared_mutex;
+static GHashTable *ns_wasm_shared_by_data;
+
+static void
+ns_wasm_shared_dup_cb(void *opaque)
+{
+    ns_wamr_shared_memory_dup(opaque);
+}
+
+static void
+ns_wasm_shared_release_cb(void *opaque)
+{
+    ns_wamr_shared_memory_release(opaque);
+}
+
+static void
+ns_wasm_shared_register(wasm_memory_inst_t mem)
+{
+    void *data = wasm_memory_get_base_address(mem);
+    if (!data)
+        return;
+    g_mutex_lock(&ns_wasm_shared_mutex);
+    if (!ns_wasm_shared_by_data)
+        ns_wasm_shared_by_data = g_hash_table_new(g_direct_hash,
+                                                  g_direct_equal);
+    gboolean fresh = !g_hash_table_contains(ns_wasm_shared_by_data, data);
+    if (fresh)
+        g_hash_table_insert(ns_wasm_shared_by_data, data, mem);
+    g_mutex_unlock(&ns_wasm_shared_mutex);
+    if (fresh)
+        ns_js_sab_register_foreign(data, ns_wasm_shared_dup_cb,
+                                   ns_wasm_shared_release_cb, mem);
+}
+
+static void
+ns_wasm_shared_destroyed(void *data)
+{
+    g_mutex_lock(&ns_wasm_shared_mutex);
+    if (ns_wasm_shared_by_data)
+        g_hash_table_remove(ns_wasm_shared_by_data, data);
+    g_mutex_unlock(&ns_wasm_shared_mutex);
+    ns_js_sab_unregister_foreign(data);
+}
+
+static wasm_memory_inst_t
+ns_wasm_shared_lookup(void *data)
+{
+    g_mutex_lock(&ns_wasm_shared_mutex);
+    wasm_memory_inst_t mem = ns_wasm_shared_by_data
+        ? g_hash_table_lookup(ns_wasm_shared_by_data, data) : NULL;
+    g_mutex_unlock(&ns_wasm_shared_mutex);
+    return mem;
+}
+
 static gpointer
 ns_wasm_runtime_init_once(gpointer data)
 {
     RuntimeInitArgs args;
     memset(&args, 0, sizeof(args));
-    args.mem_alloc_type = Alloc_With_System_Allocator;
+    args.mem_alloc_type = Alloc_With_Allocator;
+    args.mem_alloc_option.allocator.malloc_func = (void *)ns_wasm_runtime_alloc;
+    args.mem_alloc_option.allocator.realloc_func = (void *)ns_wasm_runtime_realloc;
+    args.mem_alloc_option.allocator.free_func = (void *)ns_wasm_runtime_free;
     if (!wasm_runtime_full_init(&args))
         return NULL;
     wasm_runtime_set_log_level(g_getenv("ND_WASM_LOG")
                                    ? WASM_LOG_LEVEL_VERBOSE
                                    : WASM_LOG_LEVEL_ERROR);
+    ns_wamr_set_shared_memory_destroy_callback(ns_wasm_shared_destroyed);
     wasm_runtime_set_enlarge_mem_success_callback(ns_wasm_on_memory_grown,
                                                   NULL);
     (void)data;
@@ -243,8 +391,8 @@ static guint8 *
 ns_wasm_copy_buffer_source(JSContext *ctx, JSValueConst v, size_t *out_len)
 {
     *out_len = 0;
-    size_t off = 0, blen = 0, bpe = 0;
-    JSValue buf = JS_GetTypedArrayBuffer(ctx, v, &off, &blen, &bpe);
+    size_t off = 0, blen = 0;
+    JSValue buf = JS_GetArrayBufferViewBuffer(ctx, v, &off, &blen);
     if (!JS_IsException(buf)) {
         size_t total = 0;
         uint8_t *base = JS_GetArrayBuffer(ctx, &total, buf);
@@ -313,6 +461,8 @@ static void
 ns_wasm_ref_cleanup(void *p)
 {
     ns_wasm_ref *r = p;
+    if (r->owner)
+        g_hash_table_remove(r->owner, r);
     JS_FreeValueRT(r->rt, r->v);
     g_free(r);
 }
@@ -326,6 +476,11 @@ ns_wasm_ref_register(wasm_module_inst_t inst, ns_wasm_ref *r, uint32_t *out_idx)
         return FALSE;
     }
     wasm_externref_set_cleanup(inst, r, ns_wasm_ref_cleanup);
+    ns_wasm_instance *owner = wasm_runtime_get_custom_data(inst);
+    if (owner && owner->refs) {
+        r->owner = owner->refs;
+        g_hash_table_add(owner->refs, r);
+    }
     if (out_idx)
         *out_idx = idx;
     return TRUE;
@@ -384,7 +539,7 @@ ns_wasm_js_to_val(JSContext *ctx, ns_wasm_instance *wi, JSValueConst v,
     case WASM_EXTERNREF: {
         ns_wasm_ref *r = ns_wasm_ref_box(ctx, v);
         if (!ns_wasm_ref_register(wi->inst, r, NULL)) {
-            JS_ThrowInternalError(ctx, "wasm externref registration failed");
+            JS_ThrowRangeError(ctx, "wasm externref registration failed");
             return -1;
         }
         out->of.foreign = (uintptr_t)r;
@@ -415,57 +570,695 @@ ns_wasm_val_to_js(JSContext *ctx, const wasm_val_t *val)
     }
 }
 
-static JSValue
-ns_wasm_call_function(JSContext *ctx, ns_wasm_instance *wi,
-                      wasm_function_inst_t func, int argc, JSValueConst *argv)
+#define NS_WASM_KIND_TAG 4
+
+static JSClassID ns_wasm_tag_class_id;
+static JSClassID ns_wasm_exception_class_id;
+static const char ns_wasm_js_exception_identity;
+
+typedef struct {
+    void *identity;
+    JSValue owner;
+    wasm_valkind_t kinds[NS_WASM_MAX_PARAMS];
+    guint n_kinds;
+} ns_wasm_tag;
+
+typedef struct {
+    JSValue tag;
+    JSValue *args;
+    guint n_args;
+} ns_wasm_exception;
+
+struct ns_wasm_eh {
+    JSValue *tags;
+    guint n_tags;
+    GArray *pins;
+};
+
+static void
+ns_wasm_tag_finalizer(JSRuntime *rt, JSValue val)
 {
-    if (!wi || !wi->inst || !wi->exec_env)
-        return JS_ThrowTypeError(ctx, "wasm instance is gone");
+    ns_wasm_tag *t = JS_GetOpaque(val, ns_wasm_tag_class_id);
+    if (!t)
+        return;
+    JS_FreeValueRT(rt, t->owner);
+    g_free(t);
+}
 
-    guint n_params = wasm_func_get_param_count(func, wi->inst);
-    guint n_results = wasm_func_get_result_count(func, wi->inst);
-    wasm_valkind_t param_kinds[NS_WASM_MAX_PARAMS];
-    wasm_valkind_t result_kinds[NS_WASM_MAX_RESULTS];
-    if (n_params > G_N_ELEMENTS(param_kinds) ||
-        n_results > G_N_ELEMENTS(result_kinds))
-        return JS_ThrowTypeError(ctx, "wasm function arity too large");
-    wasm_func_get_param_types(func, wi->inst, param_kinds);
-    wasm_func_get_result_types(func, wi->inst, result_kinds);
+static void
+ns_wasm_tag_gc_mark(JSRuntime *rt, JSValueConst val, JS_MarkFunc *mark_func)
+{
+    ns_wasm_tag *t = JS_GetOpaque(val, ns_wasm_tag_class_id);
+    if (t)
+        JS_MarkValue(rt, t->owner, mark_func);
+}
 
-    wasm_val_t args[NS_WASM_MAX_PARAMS], results[NS_WASM_MAX_RESULTS];
-    memset(results, 0, sizeof(results));
-    for (guint i = 0; i < n_params; i++) {
-        JSValueConst src = (int)i < argc ? argv[i] : JS_UNDEFINED;
-        if (ns_wasm_js_to_val(ctx, wi, src, param_kinds[i], &args[i])) {
-            if (wi->call_depth == 0)
-                ns_wamr_externref_reclaim(wi->inst);
+static const JSClassDef ns_wasm_tag_class = {
+    "Tag",
+    .finalizer = ns_wasm_tag_finalizer,
+    .gc_mark = ns_wasm_tag_gc_mark,
+};
+
+static void
+ns_wasm_exception_finalizer(JSRuntime *rt, JSValue val)
+{
+    ns_wasm_exception *e = JS_GetOpaque(val, ns_wasm_exception_class_id);
+    if (!e)
+        return;
+    JS_FreeValueRT(rt, e->tag);
+    for (guint i = 0; i < e->n_args; i++)
+        JS_FreeValueRT(rt, e->args[i]);
+    g_free(e->args);
+    g_free(e);
+}
+
+static void
+ns_wasm_exception_gc_mark(JSRuntime *rt, JSValueConst val,
+                          JS_MarkFunc *mark_func)
+{
+    ns_wasm_exception *e = JS_GetOpaque(val, ns_wasm_exception_class_id);
+    if (!e)
+        return;
+    JS_MarkValue(rt, e->tag, mark_func);
+    for (guint i = 0; i < e->n_args; i++)
+        JS_MarkValue(rt, e->args[i], mark_func);
+}
+
+static const JSClassDef ns_wasm_exception_class = {
+    "Exception",
+    .finalizer = ns_wasm_exception_finalizer,
+    .gc_mark = ns_wasm_exception_gc_mark,
+};
+
+static int
+ns_wasm_eh_length(JSContext *ctx, JSValueConst obj, int64_t *out)
+{
+    JSValue v = JS_GetPropertyStr(ctx, obj, "length");
+    if (JS_IsException(v))
+        return -1;
+    int r = JS_ToInt64(ctx, out, v);
+    JS_FreeValue(ctx, v);
+    return r;
+}
+
+static guint
+ns_wasm_kind_cells(wasm_valkind_t kind)
+{
+    switch (kind) {
+    case WASM_I64:
+    case WASM_F64:
+        return 2;
+    case WASM_V128:
+        return 4;
+    default:
+        return 1;
+    }
+}
+
+static JSValue
+ns_wasm_tag_new(JSContext *ctx, JSValueConst owner, wasm_module_t module,
+                wasm_module_inst_t inst, uint32_t tag_index)
+{
+    JSValue obj = JS_NewObjectClass(ctx, ns_wasm_tag_class_id);
+    if (JS_IsException(obj))
+        return obj;
+    ns_wasm_tag *t = g_new0(ns_wasm_tag, 1);
+    t->owner = JS_DupValue(ctx, owner);
+    t->identity = ns_wamr_tag_identity(inst, tag_index);
+    t->n_kinds = MIN(ns_wamr_tag_param_count(module, tag_index),
+                     G_N_ELEMENTS(t->kinds));
+    for (guint i = 0; i < t->n_kinds; i++)
+        t->kinds[i] = ns_wamr_tag_param_kind(module, tag_index, i);
+    JS_SetOpaque(obj, t);
+    return obj;
+}
+
+static gboolean
+ns_wasm_tag_kind_from_name(const char *name, wasm_valkind_t *out)
+{
+    static const struct {
+        const char *name;
+        wasm_valkind_t kind;
+    } kinds[] = {
+        { "i32", WASM_I32 },       { "i64", WASM_I64 },
+        { "f32", WASM_F32 },       { "f64", WASM_F64 },
+        { "externref", WASM_EXTERNREF },
+    };
+    for (guint i = 0; i < G_N_ELEMENTS(kinds); i++) {
+        if (!strcmp(name, kinds[i].name)) {
+            *out = kinds[i].kind;
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static JSValue
+ns_wasm_tag_ctor(JSContext *ctx, JSValueConst new_target, int argc,
+                 JSValueConst *argv)
+{
+    (void)new_target;
+    if (argc < 1 || !JS_IsObject(argv[0]))
+        return JS_ThrowTypeError(ctx, "WebAssembly.Tag requires a descriptor");
+    JSValue params = JS_GetPropertyStr(ctx, argv[0], "parameters");
+    if (JS_IsException(params))
+        return params;
+    int64_t len = 0;
+    if (!JS_IsObject(params) || ns_wasm_eh_length(ctx, params, &len) < 0 ||
+        len < 0 || len > NS_WASM_MAX_PARAMS) {
+        JS_FreeValue(ctx, params);
+        if (JS_HasException(ctx))
+            return JS_EXCEPTION;
+        return JS_ThrowTypeError(ctx,
+                                 "WebAssembly.Tag parameters must be a list");
+    }
+    ns_wasm_tag *t = g_new0(ns_wasm_tag, 1);
+    t->owner = JS_UNDEFINED;
+    t->identity = t;
+    guint cells = 0;
+    for (int64_t i = 0; i < len; i++) {
+        JSValue v = JS_GetPropertyUint32(ctx, params, (uint32_t)i);
+        const char *name = JS_IsException(v) ? NULL : JS_ToCString(ctx, v);
+        JS_FreeValue(ctx, v);
+        gboolean ok = name && ns_wasm_tag_kind_from_name(name, &t->kinds[i]);
+        if (name)
+            JS_FreeCString(ctx, name);
+        if (!ok) {
+            JS_FreeValue(ctx, params);
+            g_free(t);
+            if (JS_HasException(ctx))
+                return JS_EXCEPTION;
+            return JS_ThrowTypeError(ctx, "invalid WebAssembly.Tag parameter");
+        }
+        cells += ns_wasm_kind_cells(t->kinds[i]);
+    }
+    JS_FreeValue(ctx, params);
+    t->n_kinds = (guint)len;
+    if (cells > NS_WAMR_EXN_MAX_CELLS) {
+        g_free(t);
+        return JS_ThrowRangeError(ctx, "WebAssembly.Tag has too many parameters");
+    }
+    JSValue obj = JS_NewObjectClass(ctx, ns_wasm_tag_class_id);
+    if (JS_IsException(obj)) {
+        g_free(t);
+        return obj;
+    }
+    JS_SetOpaque(obj, t);
+    return obj;
+}
+
+static JSValue
+ns_wasm_exception_arg_from_js(JSContext *ctx, wasm_valkind_t kind,
+                              JSValueConst v)
+{
+    switch (kind) {
+    case WASM_I32: {
+        int32_t i = 0;
+        if (JS_ToInt32(ctx, &i, v))
+            return JS_EXCEPTION;
+        return JS_NewInt32(ctx, i);
+    }
+    case WASM_I64: {
+        int64_t i = 0;
+        if (JS_ToBigInt64(ctx, &i, v))
+            return JS_EXCEPTION;
+        return JS_NewBigInt64(ctx, i);
+    }
+    case WASM_F32: {
+        double d = 0;
+        if (JS_ToFloat64(ctx, &d, v))
+            return JS_EXCEPTION;
+        return JS_NewFloat64(ctx, (float)d);
+    }
+    case WASM_F64: {
+        double d = 0;
+        if (JS_ToFloat64(ctx, &d, v))
+            return JS_EXCEPTION;
+        return JS_NewFloat64(ctx, d);
+    }
+    case WASM_EXTERNREF:
+        return JS_DupValue(ctx, v);
+    default:
+        return JS_ThrowTypeError(ctx, "unsupported WebAssembly.Exception "
+                                      "argument type");
+    }
+}
+
+static JSValue
+ns_wasm_exception_new(JSContext *ctx, JSValueConst tag_obj, JSValue *args,
+                      guint n_args)
+{
+    JSValue obj = JS_NewObjectClass(ctx, ns_wasm_exception_class_id);
+    if (JS_IsException(obj)) {
+        for (guint i = 0; i < n_args; i++)
+            JS_FreeValue(ctx, args[i]);
+        g_free(args);
+        return obj;
+    }
+    ns_wasm_exception *e = g_new0(ns_wasm_exception, 1);
+    e->tag = JS_DupValue(ctx, tag_obj);
+    e->args = args;
+    e->n_args = n_args;
+    JS_SetOpaque(obj, e);
+    return obj;
+}
+
+static JSValue
+ns_wasm_exception_ctor(JSContext *ctx, JSValueConst new_target, int argc,
+                       JSValueConst *argv)
+{
+    (void)new_target;
+    ns_wasm_tag *t =
+        argc > 0 ? JS_GetOpaque(argv[0], ns_wasm_tag_class_id) : NULL;
+    if (!t)
+        return JS_ThrowTypeError(ctx, "WebAssembly.Exception requires a Tag");
+    JSValueConst payload = argc > 1 ? argv[1] : JS_UNDEFINED;
+    int64_t len = 0;
+    if (!JS_IsObject(payload) || ns_wasm_eh_length(ctx, payload, &len) < 0 ||
+        len != (int64_t)t->n_kinds) {
+        if (JS_HasException(ctx))
+            return JS_EXCEPTION;
+        return JS_ThrowTypeError(ctx, "WebAssembly.Exception payload does not "
+                                      "match the tag");
+    }
+    JSValue *args = g_new0(JSValue, t->n_kinds ? t->n_kinds : 1);
+    for (guint i = 0; i < t->n_kinds; i++) {
+        JSValue v = JS_GetPropertyUint32(ctx, payload, i);
+        args[i] = JS_IsException(v)
+                      ? v
+                      : ns_wasm_exception_arg_from_js(ctx, t->kinds[i], v);
+        JS_FreeValue(ctx, v);
+        if (JS_IsException(args[i])) {
+            for (guint j = 0; j < i; j++)
+                JS_FreeValue(ctx, args[j]);
+            g_free(args);
             return JS_EXCEPTION;
         }
     }
+    JSValue obj = ns_wasm_exception_new(ctx, argv[0], args, t->n_kinds);
+    if (JS_IsException(obj) || argc < 3 || !JS_IsObject(argv[2]))
+        return obj;
+    JSValue trace = JS_GetPropertyStr(ctx, argv[2], "traceStack");
+    gboolean want_stack = JS_ToBool(ctx, trace) > 0;
+    JS_FreeValue(ctx, trace);
+    if (want_stack) {
+        JSValue global = JS_GetGlobalObject(ctx);
+        JSValue error_ctor = JS_GetPropertyStr(ctx, global, "Error");
+        JS_FreeValue(ctx, global);
+        JSValue err = JS_IsFunction(ctx, error_ctor)
+                          ? JS_CallConstructor(ctx, error_ctor, 0, NULL)
+                          : JS_NewError(ctx);
+        JS_FreeValue(ctx, error_ctor);
+        JSValue stack = JS_IsException(err)
+                            ? JS_UNDEFINED
+                            : JS_GetPropertyStr(ctx, err, "stack");
+        JS_FreeValue(ctx, err);
+        if (JS_IsException(stack))
+            stack = JS_UNDEFINED;
+        JS_DefinePropertyValueStr(ctx, obj, "stack", stack,
+                                  JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+    }
+    return obj;
+}
 
-    if (wi->call_depth == 0) {
-        wasm_runtime_clear_exception(wi->inst);
-        if (wi->has_pending) {
-            JS_FreeValue(ctx, wi->pending_exc);
-            wi->pending_exc = JS_UNDEFINED;
-            wi->has_pending = FALSE;
+static ns_wasm_exception *
+ns_wasm_exception_this(JSContext *ctx, JSValueConst this_val, int argc,
+                       JSValueConst *argv, ns_wasm_tag **out_tag)
+{
+    ns_wasm_exception *e = JS_GetOpaque(this_val, ns_wasm_exception_class_id);
+    if (!e) {
+        JS_ThrowTypeError(ctx, "not a WebAssembly.Exception");
+        return NULL;
+    }
+    *out_tag = argc > 0 ? JS_GetOpaque(argv[0], ns_wasm_tag_class_id) : NULL;
+    if (!*out_tag) {
+        JS_ThrowTypeError(ctx, "argument is not a WebAssembly.Tag");
+        return NULL;
+    }
+    return e;
+}
+
+static gboolean
+ns_wasm_exception_has_tag(const ns_wasm_exception *e, const ns_wasm_tag *t)
+{
+    ns_wasm_tag *own = JS_GetOpaque(e->tag, ns_wasm_tag_class_id);
+    return own && own->identity == t->identity;
+}
+
+static JSValue
+ns_wasm_exception_is(JSContext *ctx, JSValueConst this_val, int argc,
+                     JSValueConst *argv)
+{
+    ns_wasm_tag *t = NULL;
+    ns_wasm_exception *e = ns_wasm_exception_this(ctx, this_val, argc, argv, &t);
+    if (!e)
+        return JS_EXCEPTION;
+    return JS_NewBool(ctx, ns_wasm_exception_has_tag(e, t));
+}
+
+static JSValue
+ns_wasm_exception_get_arg(JSContext *ctx, JSValueConst this_val, int argc,
+                          JSValueConst *argv)
+{
+    ns_wasm_tag *t = NULL;
+    ns_wasm_exception *e = ns_wasm_exception_this(ctx, this_val, argc, argv, &t);
+    if (!e)
+        return JS_EXCEPTION;
+    if (!ns_wasm_exception_has_tag(e, t))
+        return JS_ThrowTypeError(ctx, "WebAssembly.Exception has another tag");
+    uint32_t index = 0;
+    if (ns_wasm_to_u32_index(ctx, argc > 1 ? argv[1] : JS_UNDEFINED, &index,
+                             "index"))
+        return JS_EXCEPTION;
+    if (index >= e->n_args)
+        return JS_ThrowRangeError(ctx, "WebAssembly.Exception argument index "
+                                       "out of range");
+    return JS_DupValue(ctx, e->args[index]);
+}
+
+static const JSCFunctionListEntry ns_wasm_exception_proto_funcs[] = {
+    JS_CFUNC_DEF("is", 1, ns_wasm_exception_is),
+    JS_CFUNC_DEF("getArg", 2, ns_wasm_exception_get_arg),
+};
+
+static struct ns_wasm_eh *
+ns_wasm_eh_state(ns_wasm_instance *wi)
+{
+    if (!wi->eh) {
+        wi->eh = g_new0(struct ns_wasm_eh, 1);
+        wi->eh->pins = g_array_new(FALSE, FALSE, sizeof(JSValue));
+    }
+    return wi->eh;
+}
+
+static void
+ns_wasm_eh_release_pins(JSRuntime *rt, struct ns_wasm_eh *eh)
+{
+    for (guint i = 0; i < eh->pins->len; i++)
+        JS_FreeValueRT(rt, g_array_index(eh->pins, JSValue, i));
+    g_array_set_size(eh->pins, 0);
+}
+
+static void
+ns_wasm_eh_free(JSRuntime *rt, ns_wasm_instance *wi)
+{
+    struct ns_wasm_eh *eh = wi->eh;
+    if (!eh)
+        return;
+    ns_wasm_eh_release_pins(rt, eh);
+    g_array_free(eh->pins, TRUE);
+    for (guint i = 0; i < eh->n_tags; i++)
+        JS_FreeValueRT(rt, eh->tags[i]);
+    g_free(eh->tags);
+    g_free(eh);
+    wi->eh = NULL;
+}
+
+static void
+ns_wasm_eh_mark(JSRuntime *rt, ns_wasm_instance *wi, JS_MarkFunc *mark_func)
+{
+    struct ns_wasm_eh *eh = wi->eh;
+    if (!eh)
+        return;
+    for (guint i = 0; i < eh->pins->len; i++)
+        JS_MarkValue(rt, g_array_index(eh->pins, JSValue, i), mark_func);
+    for (guint i = 0; i < eh->n_tags; i++)
+        JS_MarkValue(rt, eh->tags[i], mark_func);
+}
+
+static void
+ns_wasm_eh_reset(JSContext *ctx, ns_wasm_instance *wi)
+{
+    ns_wamr_exn_clear(wi->inst);
+    if (wi->eh)
+        ns_wasm_eh_release_pins(JS_GetRuntime(ctx), wi->eh);
+}
+
+static gboolean
+ns_wasm_eh_tags_match(const ns_wasm_tag *t, wasm_module_t module,
+                      uint32_t tag_index)
+{
+    if (t->n_kinds != ns_wamr_tag_param_count(module, tag_index))
+        return FALSE;
+    for (guint i = 0; i < t->n_kinds; i++)
+        if (t->kinds[i] != ns_wamr_tag_param_kind(module, tag_index, i))
+            return FALSE;
+    return TRUE;
+}
+
+static gboolean
+ns_wasm_eh_setup(JSContext *ctx, JSValueConst instance_obj,
+                 ns_wasm_instance *wi, ns_wasm_module *mod,
+                 JSValueConst import_object)
+{
+    uint32_t n_tags = ns_wamr_tag_count(mod->module);
+    uint32_t n_imports = ns_wamr_import_tag_count(mod->module);
+    if (n_tags == 0)
+        return TRUE;
+
+    struct ns_wasm_eh *eh = ns_wasm_eh_state(wi);
+    eh->tags = g_new(JSValue, n_tags);
+    for (uint32_t i = 0; i < n_tags; i++)
+        eh->tags[i] = JS_UNDEFINED;
+    eh->n_tags = n_tags;
+
+    for (uint32_t i = 0; i < n_imports; i++) {
+        const char *module_name = NULL, *name = NULL;
+        ns_wamr_import_tag_name(mod->module, i, &module_name, &name);
+        JSValue ns = JS_IsObject(import_object)
+                         ? JS_GetPropertyStr(ctx, import_object, module_name)
+                         : JS_UNDEFINED;
+        JSValue v = JS_IsObject(ns) ? JS_GetPropertyStr(ctx, ns, name)
+                                    : JS_UNDEFINED;
+        JS_FreeValue(ctx, ns);
+        ns_wasm_tag *t = JS_GetOpaque(v, ns_wasm_tag_class_id);
+        if (!t || !ns_wasm_eh_tags_match(t, mod->module, i) ||
+            !ns_wamr_tag_link_import(wi->inst, i, t->identity)) {
+            JS_FreeValue(ctx, v);
+            if (JS_HasException(ctx))
+                return FALSE;
+            char *msg = g_strdup_printf(
+                "tag import %s.%s is missing or has the wrong type",
+                module_name, name);
+            ns_wasm_throw_named(ctx, "LinkError", msg);
+            g_free(msg);
+            return FALSE;
+        }
+        eh->tags[i] = v;
+    }
+    for (uint32_t i = n_imports; i < n_tags; i++) {
+        eh->tags[i] = ns_wasm_tag_new(ctx, instance_obj, mod->module, wi->inst,
+                                      i);
+        if (JS_IsException(eh->tags[i])) {
+            eh->tags[i] = JS_UNDEFINED;
+            return FALSE;
         }
     }
 
-    wi->call_depth++;
-    gboolean ok = wasm_runtime_call_wasm_a(wi->exec_env, func, n_results,
-                                           results, n_params, args);
-    wi->call_depth--;
+    int32_t n_exports = wasm_runtime_get_export_count(mod->module);
+    for (int32_t i = 0; i < n_exports; i++) {
+        uint32_t tag_index = 0;
+        if (!ns_wamr_export_tag_index(mod->module, i, &tag_index) ||
+            tag_index >= n_tags)
+            continue;
+        wasm_export_t exp;
+        wasm_runtime_get_export_type(mod->module, i, &exp);
+        if (JS_SetPropertyStr(ctx, wi->exports, exp.name,
+                              JS_DupValue(ctx, eh->tags[tag_index])) < 0)
+            return FALSE;
+    }
+    return TRUE;
+}
 
-    if (wi->call_depth == 0 &&
-        ++wi->calls_since_reclaim >= NS_WASM_RECLAIM_INTERVAL) {
-        wi->calls_since_reclaim = 0;
-        ns_wamr_externref_reclaim(wi->inst);
+static JSValue
+ns_wasm_eh_tag_for_identity(ns_wasm_instance *wi, void *identity)
+{
+    struct ns_wasm_eh *eh = wi->eh;
+    if (!eh)
+        return JS_UNDEFINED;
+    for (guint i = 0; i < eh->n_tags; i++) {
+        ns_wasm_tag *t = JS_GetOpaque(eh->tags[i], ns_wasm_tag_class_id);
+        if (t && t->identity == identity)
+            return eh->tags[i];
+    }
+    for (guint i = 0; i < eh->pins->len; i++) {
+        JSValue v = g_array_index(eh->pins, JSValue, i);
+        ns_wasm_tag *t = JS_GetOpaque(v, ns_wasm_tag_class_id);
+        if (t && t->identity == identity)
+            return v;
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue
+ns_wasm_eh_cell_to_js(JSContext *ctx, wasm_valkind_t kind,
+                      const uint32_t *cell)
+{
+    switch (kind) {
+    case WASM_I32:
+        return JS_NewInt32(ctx, (int32_t)cell[0]);
+    case WASM_I64: {
+        int64_t v;
+        memcpy(&v, cell, sizeof(v));
+        return JS_NewBigInt64(ctx, v);
+    }
+    case WASM_F32: {
+        float v;
+        memcpy(&v, cell, sizeof(v));
+        return JS_NewFloat64(ctx, v);
+    }
+    case WASM_F64: {
+        double v;
+        memcpy(&v, cell, sizeof(v));
+        return JS_NewFloat64(ctx, v);
+    }
+    case WASM_EXTERNREF: {
+        void *obj = NULL;
+        if (cell[0] == NS_WAMR_NULL_REF ||
+            !wasm_externref_ref2obj(cell[0], &obj))
+            return JS_NULL;
+        return ns_wasm_ref_to_js(ctx, obj);
+    }
+    default:
+        return JS_UNDEFINED;
+    }
+}
+
+static gboolean
+ns_wasm_eh_take(JSContext *ctx, ns_wasm_instance *wi, JSValue *out)
+{
+    void *identity = NULL;
+    const uint32_t *cells = NULL;
+    uint32_t cell_num = 0;
+    if (!wi->inst ||
+        !ns_wamr_exn_pending(wi->inst, &identity, &cells, &cell_num))
+        return FALSE;
+
+    if (identity == &ns_wasm_js_exception_identity) {
+        guint pin = cells[0];
+        *out = wi->eh && pin < wi->eh->pins->len
+                   ? JS_DupValue(ctx, g_array_index(wi->eh->pins, JSValue, pin))
+                   : JS_UNDEFINED;
+        ns_wamr_exn_clear(wi->inst);
+        return TRUE;
     }
 
+    JSValue tag_obj = ns_wasm_eh_tag_for_identity(wi, identity);
+    ns_wasm_tag *t = JS_GetOpaque(tag_obj, ns_wasm_tag_class_id);
+    if (!t)
+        return FALSE;
+    JSValue *args = g_new0(JSValue, t->n_kinds ? t->n_kinds : 1);
+    guint pos = 0;
+    for (guint i = 0; i < t->n_kinds; i++) {
+        guint need = ns_wasm_kind_cells(t->kinds[i]);
+        args[i] = pos + need <= cell_num
+                      ? ns_wasm_eh_cell_to_js(ctx, t->kinds[i], cells + pos)
+                      : JS_UNDEFINED;
+        pos += need;
+    }
+    ns_wamr_exn_clear(wi->inst);
+    *out = ns_wasm_exception_new(ctx, tag_obj, args, t->n_kinds);
+    return TRUE;
+}
+
+static gboolean
+ns_wasm_eh_js_to_cells(JSContext *ctx, ns_wasm_instance *wi,
+                       const ns_wasm_tag *t, const ns_wasm_exception *e,
+                       uint32_t *cells, uint32_t *out_cell_num)
+{
+    guint pos = 0;
+    if (e->n_args != t->n_kinds)
+        return FALSE;
+    for (guint i = 0; i < t->n_kinds; i++) {
+        guint need = ns_wasm_kind_cells(t->kinds[i]);
+        if (pos + need > NS_WAMR_EXN_MAX_CELLS)
+            return FALSE;
+        if (t->kinds[i] == WASM_EXTERNREF) {
+            uint32_t idx = 0;
+            if (!ns_wasm_ref_register(wi->inst, ns_wasm_ref_box(ctx, e->args[i]),
+                                      &idx))
+                return FALSE;
+            cells[pos] = idx;
+        } else {
+            wasm_val_t val;
+            if (ns_wasm_js_to_val(ctx, wi, e->args[i], t->kinds[i], &val))
+                return FALSE;
+            memcpy(cells + pos, &val.of, need * sizeof(uint32_t));
+        }
+        pos += need;
+    }
+    *out_cell_num = pos;
+    return TRUE;
+}
+
+static gboolean
+ns_wasm_eh_raise(JSContext *ctx, ns_wasm_instance *wi,
+                 wasm_module_inst_t inst, JSValue exc)
+{
+    if (!wi || !inst || inst != wi->inst) {
+        JS_FreeValue(ctx, exc);
+        return FALSE;
+    }
+    struct ns_wasm_eh *eh = ns_wasm_eh_state(wi);
+    ns_wasm_exception *e = JS_GetOpaque(exc, ns_wasm_exception_class_id);
+    ns_wasm_tag *t = e ? JS_GetOpaque(e->tag, ns_wasm_tag_class_id) : NULL;
+    if (t) {
+        uint32_t cells[NS_WAMR_EXN_MAX_CELLS];
+        uint32_t cell_num = 0;
+        if (ns_wasm_eh_js_to_cells(ctx, wi, t, e, cells, &cell_num)) {
+            JSValue tag_obj = JS_DupValue(ctx, e->tag);
+            g_array_append_val(eh->pins, tag_obj);
+            JS_FreeValue(ctx, exc);
+            return ns_wamr_exn_raise(inst, t->identity, cells, cell_num);
+        }
+        if (JS_HasException(ctx))
+            JS_FreeValue(ctx, JS_GetException(ctx));
+    }
+    uint32_t cells[2] = { eh->pins->len, 0 };
+    g_array_append_val(eh->pins, exc);
+    return ns_wamr_exn_raise(inst, (void *)&ns_wasm_js_exception_identity,
+                             cells, 2);
+}
+
+static void
+ns_wasm_eh_install(JSContext *ctx, JSValueConst ns)
+{
+    JSRuntime *rt = JS_GetRuntime(ctx);
+    ns_new_class_id(&ns_wasm_tag_class_id);
+    if (!JS_IsRegisteredClass(rt, ns_wasm_tag_class_id))
+        JS_NewClass(rt, ns_wasm_tag_class_id, &ns_wasm_tag_class);
+    ns_new_class_id(&ns_wasm_exception_class_id);
+    if (!JS_IsRegisteredClass(rt, ns_wasm_exception_class_id))
+        JS_NewClass(rt, ns_wasm_exception_class_id, &ns_wasm_exception_class);
+
+    const int iface = JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE;
+    JSValue tag_proto = JS_NewObject(ctx);
+    JS_SetClassProto(ctx, ns_wasm_tag_class_id, JS_DupValue(ctx, tag_proto));
+    JSValue tag_ctor = JS_NewCFunction2(ctx, ns_wasm_tag_ctor, "Tag", 1,
+                                        JS_CFUNC_constructor, 0);
+    JS_SetPropertyStr(ctx, tag_ctor, "prototype", tag_proto);
+    JS_DefinePropertyValueStr(ctx, ns, "Tag", tag_ctor, iface);
+
+    JSValue exn_proto = JS_NewObject(ctx);
+    JS_SetPropertyFunctionList(ctx, exn_proto, ns_wasm_exception_proto_funcs,
+                               G_N_ELEMENTS(ns_wasm_exception_proto_funcs));
+    JS_SetClassProto(ctx, ns_wasm_exception_class_id,
+                     JS_DupValue(ctx, exn_proto));
+    JSValue exn_ctor = JS_NewCFunction2(ctx, ns_wasm_exception_ctor,
+                                        "Exception", 2, JS_CFUNC_constructor,
+                                        0);
+    JS_SetPropertyStr(ctx, exn_ctor, "prototype", exn_proto);
+    JS_DefinePropertyValueStr(ctx, ns, "Exception", exn_ctor, iface);
+}
+
+static JSValue
+ns_wasm_call_result(JSContext *ctx, ns_wasm_instance *wi, gboolean ok,
+                    guint n_results, const wasm_val_t *results)
+{
     if (!ok) {
-        if (wi->call_depth > 0)
-            return JS_EXCEPTION;
+        JSValue thrown;
+        if (ns_wasm_eh_take(ctx, wi, &thrown))
+            return JS_IsException(thrown) ? thrown : JS_Throw(ctx, thrown);
         if (wi->has_pending) {
             JSValue exc = wi->pending_exc;
             wi->pending_exc = JS_UNDEFINED;
@@ -489,12 +1282,74 @@ ns_wasm_call_function(JSContext *ctx, ns_wasm_instance *wi,
         return arr;
     for (guint i = 0; i < n_results; i++) {
         JSValue v = ns_wasm_val_to_js(ctx, &results[i]);
-        if (JS_IsException(v) || JS_SetPropertyUint32(ctx, arr, i, v) < 0) {
+        if (JS_IsException(v) ||
+            JS_DefinePropertyValueUint32(ctx, arr, i, v, JS_PROP_C_W_E) < 0) {
             JS_FreeValue(ctx, arr);
             return JS_EXCEPTION;
         }
     }
     return arr;
+}
+
+static JSValue
+ns_wasm_call_function(JSContext *ctx, ns_wasm_instance *wi,
+                      wasm_function_inst_t func, int argc, JSValueConst *argv)
+{
+    if (!wi || !wi->inst || !wi->exec_env)
+        return JS_ThrowTypeError(ctx, "wasm instance is gone");
+
+    guint n_params = wasm_func_get_param_count(func, wi->inst);
+    guint n_results = wasm_func_get_result_count(func, wi->inst);
+    wasm_valkind_t param_kinds[NS_WASM_MAX_PARAMS];
+    wasm_valkind_t result_kinds[NS_WASM_MAX_RESULTS];
+    if (n_params > G_N_ELEMENTS(param_kinds) ||
+        n_results > G_N_ELEMENTS(result_kinds))
+        return JS_ThrowTypeError(ctx, "wasm function arity too large");
+    wasm_func_get_param_types(func, wi->inst, param_kinds);
+    wasm_func_get_result_types(func, wi->inst, result_kinds);
+
+    wasm_val_t args[NS_WASM_MAX_PARAMS], results[NS_WASM_MAX_RESULTS];
+    memset(results, 0, sizeof(results));
+    for (guint pass = 0; pass < 2; pass++) {
+        for (guint i = 0; i < n_params; i++) {
+            if ((param_kinds[i] == WASM_EXTERNREF) != (pass == 1))
+                continue;
+            JSValueConst src = (int)i < argc ? argv[i] : JS_UNDEFINED;
+            if (ns_wasm_js_to_val(ctx, wi, src, param_kinds[i], &args[i])) {
+                if (wi->call_depth == 0)
+                    ns_wamr_externref_reclaim(wi->inst);
+                return JS_EXCEPTION;
+            }
+        }
+    }
+
+    if (wi->call_depth == 0) {
+        wasm_runtime_clear_exception(wi->inst);
+        ns_wasm_eh_reset(ctx, wi);
+        if (wi->has_pending) {
+            JS_FreeValue(ctx, wi->pending_exc);
+            wi->pending_exc = JS_UNDEFINED;
+            wi->has_pending = FALSE;
+        }
+    }
+
+    wi->call_depth++;
+    gint64 outer_mark = ns_wasm_entered_us;
+    ns_wasm_entered_us = g_get_monotonic_time();
+    gboolean ok = wasm_runtime_call_wasm_a(wi->exec_env, func, n_results,
+                                           results, n_params, args);
+    ns_js_credit_wasm_time(ctx, g_get_monotonic_time() - ns_wasm_entered_us);
+    ns_wasm_entered_us = outer_mark;
+    wi->call_depth--;
+
+    JSValue ret = ns_wasm_call_result(ctx, wi, ok, n_results, results);
+
+    if (wi->call_depth == 0 &&
+        ++wi->calls_since_reclaim >= NS_WASM_RECLAIM_INTERVAL) {
+        wi->calls_since_reclaim = 0;
+        ns_wamr_externref_reclaim(wi->inst);
+    }
+    return ret;
 }
 
 static void
@@ -539,22 +1394,58 @@ static JSValue
 ns_wasm_make_func(JSContext *ctx, JSValueConst instance,
                   wasm_function_inst_t func)
 {
+    ns_wasm_instance *wi = ns_wasm_instance_opaque(instance);
+    if (wi && wi->funcs) {
+        JSValue *known = g_hash_table_lookup(wi->funcs, func);
+        if (known)
+            return JS_DupValue(ctx, *known);
+    }
     JSValue obj = JS_NewObjectClass(ctx, ns_wasm_func_class_id);
     if (JS_IsException(obj))
         return obj;
     ns_wasm_func *f = g_new0(ns_wasm_func, 1);
     f->ctx = ctx;
+    ns_js_pin_realm(ctx);
     f->instance = JS_DupValue(ctx, instance);
     f->func = func;
     JS_SetOpaque(obj, f);
-    ns_wasm_instance *wi = ns_wasm_instance_opaque(instance);
     if (wi && wi->inst) {
         guint n_params = wasm_func_get_param_count(func, wi->inst);
         JS_DefinePropertyValueStr(ctx, obj, "length",
                                   JS_NewInt32(ctx, (int)n_params),
                                   JS_PROP_CONFIGURABLE);
+        if (!wi->funcs)
+            wi->funcs = g_hash_table_new(g_direct_hash, g_direct_equal);
+        JSValue *slot = g_new(JSValue, 1);
+        *slot = JS_DupValue(ctx, obj);
+        g_hash_table_insert(wi->funcs, func, slot);
     }
     return obj;
+}
+
+static void
+ns_wasm_buffer_track(JSValueConst buffer, gboolean live)
+{
+    g_mutex_lock(&ns_wasm_buffers_mutex);
+    if (!ns_wasm_buffers)
+        ns_wasm_buffers = g_hash_table_new(g_direct_hash, g_direct_equal);
+    if (live)
+        g_hash_table_add(ns_wasm_buffers, JS_VALUE_GET_PTR(buffer));
+    else
+        g_hash_table_remove(ns_wasm_buffers, JS_VALUE_GET_PTR(buffer));
+    g_mutex_unlock(&ns_wasm_buffers_mutex);
+}
+
+static gboolean
+ns_wasm_buffer_is_memory(JSValueConst v)
+{
+    if (!JS_IsObject(v))
+        return FALSE;
+    g_mutex_lock(&ns_wasm_buffers_mutex);
+    gboolean hit = ns_wasm_buffers &&
+                   g_hash_table_contains(ns_wasm_buffers, JS_VALUE_GET_PTR(v));
+    g_mutex_unlock(&ns_wasm_buffers_mutex);
+    return hit;
 }
 
 static void
@@ -562,6 +1453,7 @@ ns_wasm_memory_detach_buffer(ns_wasm_memory *m)
 {
     if (!m || JS_IsUndefined(m->buffer))
         return;
+    ns_wasm_buffer_track(m->buffer, FALSE);
     JS_DetachArrayBuffer(m->ctx, m->buffer);
     JS_FreeValue(m->ctx, m->buffer);
     m->buffer = JS_UNDEFINED;
@@ -575,9 +1467,16 @@ ns_wasm_memory_finalizer(JSRuntime *rt, JSValue val)
     ns_wasm_memory *m = JS_GetOpaque(val, ns_wasm_memory_class_id);
     if (!m)
         return;
+    if (m->shared) {
+        JS_FreeValueRT(rt, m->buffer);
+        JS_FreeValueRT(rt, m->instance);
+        ns_wamr_shared_memory_release(m->shared);
+        g_free(m);
+        return;
+    }
     ns_wasm_memory_detach_buffer(m);
     JS_FreeValueRT(rt, m->instance);
-    g_free(m->staging);
+    ns_js_cage_shared_free(m->staging);
     g_free(m);
 }
 
@@ -598,11 +1497,54 @@ static const JSClassDef ns_wasm_memory_class = {
 };
 
 static JSValue
+ns_wasm_shared_buffer(JSContext *ctx, ns_wasm_memory *m)
+{
+    if (!ns_js_ctx_is_cross_origin_isolated(ctx))
+        return JS_ThrowTypeError(ctx, "shared wasm memory requires "
+                                      "cross-origin isolation");
+    guint8 *base = wasm_memory_get_base_address(m->shared);
+    size_t size = (size_t)wasm_memory_get_cur_page_count(m->shared) *
+                  wasm_memory_get_bytes_per_page(m->shared);
+    if (!JS_IsUndefined(m->buffer) && m->base == base && m->size == size)
+        return JS_DupValue(ctx, m->buffer);
+    JSValue buffer = JS_NewArrayBuffer(ctx, base, size, 0, NULL, NULL, TRUE);
+    if (JS_IsException(buffer))
+        return buffer;
+    JS_FreeValue(ctx, m->buffer);
+    m->buffer = buffer;
+    m->base = base;
+    m->size = size;
+    return JS_DupValue(ctx, m->buffer);
+}
+
+static JSValue
+ns_wasm_memory_new_shared(JSContext *ctx, wasm_memory_inst_t mem)
+{
+    JSValue obj = JS_NewObjectClass(ctx, ns_wasm_memory_class_id);
+    if (JS_IsException(obj)) {
+        ns_wamr_shared_memory_release(mem);
+        return obj;
+    }
+    ns_wasm_memory *m = g_new0(ns_wasm_memory, 1);
+    m->ctx = ctx;
+    ns_js_pin_realm(ctx);
+    m->instance = JS_UNDEFINED;
+    m->buffer = JS_UNDEFINED;
+    m->shared = mem;
+    m->max_pages = ns_wamr_memory_max_pages(mem);
+    ns_wasm_shared_register(mem);
+    JS_SetOpaque(obj, m);
+    return obj;
+}
+
+static JSValue
 ns_wasm_memory_buffer_get(JSContext *ctx, JSValueConst this_val)
 {
     ns_wasm_memory *m = JS_GetOpaque2(ctx, this_val, ns_wasm_memory_class_id);
     if (!m)
         return JS_EXCEPTION;
+    if (m->shared)
+        return ns_wasm_shared_buffer(ctx, m);
     guint8 *base;
     size_t size;
     if (m->staging) {
@@ -632,7 +1574,48 @@ ns_wasm_memory_buffer_get(JSContext *ctx, JSValueConst this_val)
     m->buffer = buffer;
     m->base = base;
     m->size = size;
+    ns_wasm_buffer_track(m->buffer, TRUE);
     return JS_DupValue(ctx, m->buffer);
+}
+
+static JSValue
+ns_wasm_buffer_transfer_guard(JSContext *ctx, JSValueConst this_val, int argc,
+                              JSValueConst *argv, int magic,
+                              JSValueConst *func_data)
+{
+    (void)magic;
+    if (ns_wasm_buffer_is_memory(this_val))
+        return JS_ThrowTypeError(ctx, "cannot transfer the buffer of a "
+                                      "WebAssembly.Memory");
+    return JS_Call(ctx, func_data[0], this_val, argc, argv);
+}
+
+static void
+ns_wasm_guard_buffer_transfer(JSContext *ctx, JSValueConst global)
+{
+    static const char *const names[] = {
+        "transfer", "transferToFixedLength", "transferToImmutable",
+    };
+    JSValue ctor = JS_GetPropertyStr(ctx, global, "ArrayBuffer");
+    JSValue proto = JS_IsObject(ctor) ? JS_GetPropertyStr(ctx, ctor, "prototype")
+                                      : JS_UNDEFINED;
+    JS_FreeValue(ctx, ctor);
+    for (gsize i = 0; JS_IsObject(proto) && i < G_N_ELEMENTS(names); i++) {
+        JSValue orig = JS_GetPropertyStr(ctx, proto, names[i]);
+        if (JS_IsFunction(ctx, orig)) {
+            JSValue guard = JS_NewCFunctionData(ctx, ns_wasm_buffer_transfer_guard,
+                                                0, 0, 1, &orig);
+            JS_DefinePropertyValueStr(ctx, guard, "name",
+                                      JS_NewString(ctx, names[i]),
+                                      JS_PROP_CONFIGURABLE);
+            JS_DefinePropertyValueStr(ctx, proto, names[i], guard,
+                                      JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+        }
+        JS_FreeValue(ctx, orig);
+    }
+    if (JS_HasException(ctx))
+        JS_FreeValue(ctx, JS_GetException(ctx));
+    JS_FreeValue(ctx, proto);
 }
 
 static JSValue
@@ -646,6 +1629,13 @@ ns_wasm_memory_grow(JSContext *ctx, JSValueConst this_val, int argc,
     if (ns_wasm_to_u32_index(ctx, argc > 0 ? argv[0] : JS_UNDEFINED,
                              &delta, "wasm memory.grow delta"))
         return JS_EXCEPTION;
+    if (m->shared) {
+        uint32_t old_pages =
+            (uint32_t)wasm_memory_get_cur_page_count(m->shared);
+        if (delta && !wasm_memory_enlarge(m->shared, delta))
+            return JS_ThrowRangeError(ctx, "wasm memory.grow failed");
+        return JS_NewUint32(ctx, old_pages);
+    }
     if (m->staging) {
         uint32_t old_pages = (uint32_t)(m->staging_size / NS_WASM_PAGE_SIZE);
         if (delta) {
@@ -655,7 +1645,10 @@ ns_wasm_memory_grow(JSContext *ctx, JSValueConst this_val, int argc,
             guint64 new_size = new_pages * NS_WASM_PAGE_SIZE;
             if (new_size > NS_WASM_MEMORY_MAX_BYTES)
                 return JS_ThrowRangeError(ctx, "wasm memory.grow failed");
-            m->staging = g_realloc(m->staging, new_size);
+            guint8 *grown = ns_js_cage_shared_realloc(m->staging, new_size);
+            if (!grown)
+                return JS_ThrowRangeError(ctx, "wasm memory.grow failed");
+            m->staging = grown;
             memset(m->staging + m->staging_size, 0,
                    new_size - m->staging_size);
             m->staging_size = (size_t)new_size;
@@ -685,6 +1678,16 @@ ns_wasm_memory_grow(JSContext *ctx, JSValueConst this_val, int argc,
     return JS_NewUint32(ctx, old_pages);
 }
 
+static const JSCFunctionListEntry ns_wasm_module_proto_funcs[] = {
+    JS_PROP_STRING_DEF("[Symbol.toStringTag]", "WebAssembly.Module",
+                       JS_PROP_CONFIGURABLE),
+};
+
+static const JSCFunctionListEntry ns_wasm_instance_proto_funcs[] = {
+    JS_PROP_STRING_DEF("[Symbol.toStringTag]", "WebAssembly.Instance",
+                       JS_PROP_CONFIGURABLE),
+};
+
 static const JSCFunctionListEntry ns_wasm_memory_proto_funcs[] = {
     JS_CGETSET_DEF("buffer", ns_wasm_memory_buffer_get, NULL),
     JS_CFUNC_DEF("grow", 1, ns_wasm_memory_grow),
@@ -700,7 +1703,8 @@ ns_wasm_on_memory_grown(wasm_module_inst_t inst, void *user_data)
     if (!wi || JS_IsUndefined(wi->memory_obj))
         return;
     ns_wasm_memory *m = JS_GetOpaque(wi->memory_obj, ns_wasm_memory_class_id);
-    ns_wasm_memory_detach_buffer(m);
+    if (m && !m->shared)
+        ns_wasm_memory_detach_buffer(m);
 }
 
 static void
@@ -837,7 +1841,7 @@ ns_wasm_table_set(JSContext *ctx, JSValueConst this_val, int argc,
             return JS_ThrowRangeError(ctx, "table index out of bounds");
         ns_wasm_ref *r = ns_wasm_ref_box(ctx, v);
         if (!ns_wasm_ref_register(wi->inst, r, &ref))
-            return JS_ThrowInternalError(ctx,
+            return JS_ThrowRangeError(ctx,
                                          "wasm externref registration failed");
     }
     if (!ns_wamr_table_set_ref(wi->inst, t->name, idx, ref))
@@ -867,21 +1871,22 @@ ns_wasm_table_grow(JSContext *ctx, JSValueConst this_val, int argc,
         if (t->elem_kind == WASM_EXTERNREF && !JS_IsNull(argv[1])) {
             ns_wasm_ref *r = ns_wasm_ref_box(ctx, argv[1]);
             if (!ns_wasm_ref_register(wi->inst, r, &ref))
-                return JS_ThrowInternalError(
+                return JS_ThrowRangeError(
                     ctx, "wasm externref registration failed");
             fill_externref = TRUE;
         }
     }
     uint32_t old_size = 0;
     if (!ns_wamr_table_grow(wi->inst, t->name, delta, &old_size)) {
-        if (fill_externref)
+        if (fill_externref && wi->call_depth == 0)
             ns_wamr_externref_reclaim(wi->inst);
         return JS_ThrowRangeError(ctx, "wasm table.grow failed");
     }
     if (fill_externref) {
         for (uint32_t i = 0; i < delta; i++) {
             if (!ns_wamr_table_set_ref(wi->inst, t->name, old_size + i, ref)) {
-                ns_wamr_externref_reclaim(wi->inst);
+                if (wi->call_depth == 0)
+                    ns_wamr_externref_reclaim(wi->inst);
                 return JS_ThrowRangeError(ctx, "table index out of bounds");
             }
         }
@@ -1087,7 +2092,7 @@ static void
 ns_wasm_module_finalizer(JSRuntime *rt, JSValue val)
 {
     ns_wasm_module *m = JS_GetOpaque(val, ns_wasm_module_class_id);
-    if (!m)
+    if (!m || !g_atomic_int_dec_and_test(&m->refs))
         return;
     if (m->module)
         wasm_runtime_unload(m->module);
@@ -1123,11 +2128,30 @@ ns_wasm_instance_finalizer(JSRuntime *rt, JSValue val)
         wasm_runtime_set_custom_data(wi->inst, NULL);
         wasm_runtime_deinstantiate(wi->inst);
     }
+    if (wi->refs) {
+        GHashTableIter it;
+        gpointer key;
+        g_hash_table_iter_init(&it, wi->refs);
+        while (g_hash_table_iter_next(&it, &key, NULL))
+            ((ns_wasm_ref *)key)->owner = NULL;
+        g_hash_table_destroy(wi->refs);
+    }
     ns_wasm_linkage_clear(rt, &wi->linkage);
+    if (wi->funcs) {
+        GHashTableIter it;
+        gpointer key, value;
+        g_hash_table_iter_init(&it, wi->funcs);
+        while (g_hash_table_iter_next(&it, &key, &value)) {
+            JS_FreeValueRT(rt, *(JSValue *)value);
+            g_free(value);
+        }
+        g_hash_table_destroy(wi->funcs);
+    }
     JS_FreeValueRT(rt, wi->module_obj);
     JS_FreeValueRT(rt, wi->exports);
     JS_FreeValueRT(rt, wi->memory_obj);
     JS_FreeValueRT(rt, wi->pending_exc);
+    ns_wasm_eh_free(rt, wi);
     g_free(wi);
 }
 
@@ -1142,7 +2166,22 @@ ns_wasm_instance_gc_mark(JSRuntime *rt, JSValueConst val,
     JS_MarkValue(rt, wi->exports, mark_func);
     JS_MarkValue(rt, wi->memory_obj, mark_func);
     JS_MarkValue(rt, wi->pending_exc, mark_func);
+    ns_wasm_eh_mark(rt, wi, mark_func);
     ns_wasm_linkage_gc_mark(rt, &wi->linkage, mark_func);
+    if (wi->funcs) {
+        GHashTableIter it;
+        gpointer key, value;
+        g_hash_table_iter_init(&it, wi->funcs);
+        while (g_hash_table_iter_next(&it, &key, &value))
+            JS_MarkValue(rt, *(JSValue *)value, mark_func);
+    }
+    if (wi->refs) {
+        GHashTableIter it;
+        gpointer key;
+        g_hash_table_iter_init(&it, wi->refs);
+        while (g_hash_table_iter_next(&it, &key, NULL))
+            JS_MarkValue(rt, ((ns_wasm_ref *)key)->v, mark_func);
+    }
 }
 
 static const JSClassDef ns_wasm_instance_class = {
@@ -1156,7 +2195,7 @@ ns_wasm_native_fail(JSContext *ctx, ns_wasm_instance *wi,
                     wasm_module_inst_t inst, const char *msg)
 {
     if (!JS_HasException(ctx))
-        JS_ThrowInternalError(ctx, "%s", msg ? msg : "wasm import failed");
+        ns_wasm_throw_named(ctx, "RuntimeError", msg ? msg : "wasm import failed");
     JSValue exc = JS_GetException(ctx);
     if (wi && !wi->has_pending) {
         wi->pending_exc = exc;
@@ -1190,7 +2229,7 @@ ns_wasm_native_dispatch(wasm_exec_env_t exec_env, uint64_t *args)
     JSValue argv[NS_WASM_MAX_PARAMS];
     guint argc = b->param_count;
     for (guint i = 0; i < argc; i++) {
-        guint64 *slot = &args[i];
+        uint64_t *slot = &args[i];
         switch (b->param_kinds[i]) {
         case WASM_I32:
             argv[i] = JS_NewInt32(ctx, *(int32_t *)slot);
@@ -1220,16 +2259,25 @@ ns_wasm_native_dispatch(wasm_exec_env_t exec_env, uint64_t *args)
         }
     }
 
+    if (ns_wasm_entered_us)
+        ns_js_credit_wasm_time(ctx,
+                               g_get_monotonic_time() - ns_wasm_entered_us);
     JSValue ret = JS_Call(ctx, b->fn, JS_UNDEFINED, (int)argc, argv);
+    ns_wasm_entered_us = g_get_monotonic_time();
     for (guint i = 0; i < argc; i++)
         JS_FreeValue(ctx, argv[i]);
 
     if (JS_IsException(ret)) {
+        JSValue exc = JS_GetException(ctx);
+        if (ns_wasm_eh_raise(ctx, wi, inst, JS_DupValue(ctx, exc))) {
+            JS_FreeValue(ctx, exc);
+            return;
+        }
         if (wi && !wi->has_pending) {
-            wi->pending_exc = JS_GetException(ctx);
+            wi->pending_exc = exc;
             wi->has_pending = TRUE;
         } else {
-            JS_FreeValue(ctx, JS_GetException(ctx));
+            JS_FreeValue(ctx, exc);
         }
         if (inst)
             wasm_runtime_set_exception(inst, "uncaught JavaScript exception");
@@ -1393,6 +2441,8 @@ ns_wasm_bind_imports(JSContext *ctx, wasm_module_t module,
                      ns_wasm_linkage *linkage, JSValueConst import_object)
 {
     int32_t n = wasm_runtime_get_import_count(module);
+    g_autofree wasm_val_t *global_vals = g_new0(wasm_val_t, n > 0 ? n : 1);
+    g_autofree gboolean *global_set = g_new0(gboolean, n > 0 ? n : 1);
     for (int32_t i = 0; i < n; i++) {
         wasm_import_t imp;
         wasm_runtime_get_import_type(module, i, &imp);
@@ -1407,60 +2457,81 @@ ns_wasm_bind_imports(JSContext *ctx, wasm_module_t module,
                                         : JS_UNDEFINED;
             JS_FreeValue(ctx, ns);
             switch (imp.kind) {
-            case WASM_IMPORT_EXPORT_KIND_MEMORY:
-                if (JS_GetOpaque(v, ns_wasm_memory_class_id) &&
-                    JS_IsUndefined(linkage->provided_memory))
+            case WASM_IMPORT_EXPORT_KIND_MEMORY: {
+                ns_wasm_memory *pm = JS_GetOpaque(v, ns_wasm_memory_class_id);
+                gboolean want_shared =
+                    wasm_memory_type_get_shared(imp.u.memory_type);
+                if (want_shared != (pm && pm->shared)) {
+                    JS_FreeValue(ctx, v);
+                    ns_wasm_throw_named(ctx, "LinkError",
+                        want_shared ? "imported memory must be a shared "
+                                      "WebAssembly.Memory"
+                                    : "imported memory must not be shared");
+                    return FALSE;
+                }
+                if (pm && pm->shared &&
+                    (wasm_memory_get_cur_page_count(pm->shared) <
+                         wasm_memory_type_get_init_page_count(
+                             imp.u.memory_type) ||
+                     ns_wamr_memory_max_pages(pm->shared) >
+                         wasm_memory_type_get_max_page_count(
+                             imp.u.memory_type))) {
+                    JS_FreeValue(ctx, v);
+                    ns_wasm_throw_named(ctx, "LinkError",
+                        "imported shared memory has incompatible limits");
+                    return FALSE;
+                }
+                if (pm && JS_IsUndefined(linkage->provided_memory))
                     linkage->provided_memory = JS_DupValue(ctx, v);
                 break;
+            }
             case WASM_IMPORT_EXPORT_KIND_TABLE:
                 if (JS_GetOpaque(v, ns_wasm_table_class_id) &&
                     JS_IsUndefined(linkage->provided_table))
                     linkage->provided_table = JS_DupValue(ctx, v);
                 break;
             case WASM_IMPORT_EXPORT_KIND_GLOBAL: {
-                wasm_val_t gval;
-                if (ns_wasm_global_current_value(v, &gval)) {
-                    if (gval.kind ==
-                        wasm_global_type_get_valkind(imp.u.global_type))
-                        wasm_runtime_link_import_global(module, i, &gval);
-                    break;
-                }
-                if (JS_IsNumber(v) || JS_IsBigInt(v)) {
-                    wasm_val_t val;
-                    memset(&val, 0, sizeof(val));
-                    val.kind =
-                        wasm_global_type_get_valkind(imp.u.global_type);
-                    gboolean ok = TRUE;
-                    if (val.kind == WASM_I64 && JS_IsBigInt(v)) {
-                        ok = !JS_ToBigInt64(ctx, &val.of.i64, v);
-                    } else {
-                        double d = 0;
+                wasm_valkind_t want =
+                    wasm_global_type_get_valkind(imp.u.global_type);
+                wasm_val_t val;
+                memset(&val, 0, sizeof(val));
+                gboolean ok = FALSE;
+                if (ns_wasm_global_current_value(v, &val)) {
+                    ok = val.kind == want;
+                } else if (want == WASM_I64 && JS_IsBigInt(v)) {
+                    val.kind = want;
+                    ok = !JS_ToBigInt64(ctx, &val.of.i64, v);
+                } else if (want != WASM_I64 && JS_IsNumber(v)) {
+                    double d = 0;
+                    val.kind = want;
+                    switch (want) {
+                    case WASM_I32:
+                        ok = !JS_ToInt32(ctx, &val.of.i32, v);
+                        break;
+                    case WASM_F32:
                         ok = !JS_ToFloat64(ctx, &d, v);
-                        switch (val.kind) {
-                        case WASM_I32:
-                            val.of.i32 = (int32_t)(int64_t)d;
-                            break;
-                        case WASM_I64:
-                            val.of.i64 = (int64_t)d;
-                            break;
-                        case WASM_F32:
-                            val.of.f32 = (float)d;
-                            break;
-                        case WASM_F64:
-                            val.of.f64 = d;
-                            break;
-                        default:
-                            ok = FALSE;
-                            break;
-                        }
-                    }
-                    if (ok)
-                        wasm_runtime_link_import_global(module, i, &val);
-                    else if (JS_HasException(ctx)) {
-                        JS_FreeValue(ctx, v);
-                        return FALSE;
+                        val.of.f32 = (float)d;
+                        break;
+                    case WASM_F64:
+                        ok = !JS_ToFloat64(ctx, &val.of.f64, v);
+                        break;
+                    default:
+                        break;
                     }
                 }
+                if (!ok) {
+                    JS_FreeValue(ctx, v);
+                    if (!JS_HasException(ctx)) {
+                        char *msg = g_strdup_printf(
+                            "global import %s.%s is missing or has the wrong type",
+                            imp.module_name, imp.name);
+                        ns_wasm_throw_named(ctx, "LinkError", msg);
+                        g_free(msg);
+                    }
+                    return FALSE;
+                }
+                global_vals[i] = val;
+                global_set[i] = TRUE;
                 break;
             }
             default:
@@ -1489,6 +2560,7 @@ ns_wasm_bind_imports(JSContext *ctx, wasm_module_t module,
 
         ns_wasm_binding *b = g_new0(ns_wasm_binding, 1);
         b->ctx = ctx;
+        ns_js_pin_realm(ctx);
         b->fn = fn;
         b->index = linkage->bindings->len;
         b->param_count = wasm_func_type_get_param_count(imp.u.func_type);
@@ -1501,6 +2573,9 @@ ns_wasm_bind_imports(JSContext *ctx, wasm_module_t module,
                 wasm_func_type_get_result_valkind(imp.u.func_type, 0);
         g_ptr_array_add(linkage->bindings, b);
     }
+    for (int32_t i = 0; i < n; i++)
+        if (global_set[i])
+            wasm_runtime_link_import_global(module, i, &global_vals[i]);
     return TRUE;
 }
 
@@ -1572,6 +2647,14 @@ ns_wasm_link_import_symbols(JSContext *ctx, ns_wasm_module *mod)
     g_hash_table_iter_init(&it, groups);
 
     g_mutex_lock(&ns_wasm_link_mutex);
+    if (mod->imports_linked) {
+        g_mutex_unlock(&ns_wasm_link_mutex);
+        g_ptr_array_free(reg_names, TRUE);
+        g_ptr_array_free(reg_blocks, TRUE);
+        g_hash_table_destroy(groups);
+        ns_wasm_linkage_clear(JS_GetRuntime(ctx), &symbols);
+        return TRUE;
+    }
     while (g_hash_table_iter_next(&it, &key, &value)) {
         GArray *group = value;
         NativeSymbol *syms =
@@ -1589,13 +2672,13 @@ ns_wasm_link_import_symbols(JSContext *ctx, ns_wasm_module *mod)
     for (guint i = 0; i < reg_names->len; i++)
         wasm_runtime_unregister_natives(g_ptr_array_index(reg_names, i),
                                         g_ptr_array_index(reg_blocks, i));
-    g_mutex_unlock(&ns_wasm_link_mutex);
 
     g_ptr_array_free(reg_names, TRUE);
     g_ptr_array_free(reg_blocks, TRUE);
     g_hash_table_destroy(groups);
 
     if (!ok) {
+        g_mutex_unlock(&ns_wasm_link_mutex);
         GString *msg = g_string_new("unresolved wasm imports:");
         for (int32_t i = 0; i < n; i++) {
             wasm_import_t imp;
@@ -1612,6 +2695,7 @@ ns_wasm_link_import_symbols(JSContext *ctx, ns_wasm_module *mod)
     ns_wasm_linkage_clear(JS_GetRuntime(ctx), &mod->linkage);
     mod->linkage = symbols;
     mod->imports_linked = TRUE;
+    g_mutex_unlock(&ns_wasm_link_mutex);
     return TRUE;
 }
 
@@ -1658,8 +2742,16 @@ ns_wasm_build_exports(JSContext *ctx, JSValueConst instance_obj,
                 }
                 ns_wasm_memory *m = g_new0(ns_wasm_memory, 1);
                 m->ctx = ctx;
+                ns_js_pin_realm(ctx);
                 m->instance = JS_DupValue(ctx, instance_obj);
                 m->buffer = JS_UNDEFINED;
+                wasm_memory_inst_t own = wasm_runtime_get_memory(wi->inst, 0);
+                if (ns_wamr_memory_is_shared(own)) {
+                    ns_wamr_shared_memory_dup(own);
+                    m->shared = own;
+                    m->max_pages = ns_wamr_memory_max_pages(own);
+                    ns_wasm_shared_register(own);
+                }
                 JS_SetOpaque(mem_obj, m);
                 wi->memory_obj = JS_DupValue(ctx, mem_obj);
             }
@@ -1677,6 +2769,7 @@ ns_wasm_build_exports(JSContext *ctx, JSValueConst instance_obj,
             }
             ns_wasm_table *t = g_new0(ns_wasm_table, 1);
             t->ctx = ctx;
+            ns_js_pin_realm(ctx);
             t->instance = JS_DupValue(ctx, instance_obj);
             t->name = g_strdup(exp.name);
             t->elem_kind = wasm_table_type_get_elem_kind(exp.u.table_type);
@@ -1698,6 +2791,7 @@ ns_wasm_build_exports(JSContext *ctx, JSValueConst instance_obj,
             }
             ns_wasm_global *g = g_new0(ns_wasm_global, 1);
             g->ctx = ctx;
+            ns_js_pin_realm(ctx);
             g->instance = JS_DupValue(ctx, instance_obj);
             g->name = g_strdup(exp.name);
             g->ref_value = JS_UNDEFINED;
@@ -1719,12 +2813,18 @@ static JSValue
 ns_wasm_module_from_bytes(JSContext *ctx, const guint8 *bytes, size_t len)
 {
     if (!ns_wasm_runtime_ready())
-        return JS_ThrowInternalError(ctx, "wasm runtime init failed");
+        return JS_ThrowRangeError(ctx, "wasm runtime init failed");
+    if (!ns_wasm_compile_allowed(ctx))
+        return ns_wasm_throw_named(ctx, "CompileError",
+                                   "Content Security Policy refused to compile "
+                                   "WebAssembly ('wasm-unsafe-eval' is not "
+                                   "allowed)");
     if (len > G_MAXUINT32)
         return ns_wasm_throw_named(ctx, "CompileError",
                                    "wasm module too large");
 
     ns_wasm_module *mod = g_new0(ns_wasm_module, 1);
+    mod->refs = 1;
     ns_wasm_linkage_init(&mod->linkage);
     mod->load_bytes = ns_wasm_memdup_bytes(bytes, len);
     mod->len = len;
@@ -1776,7 +2876,7 @@ ns_wasm_copy_staging_around_segments(ns_wasm_instance *wi, guint8 *base,
     guint64 copy_len = MIN(size, staging_size);
     GArray *ranges = g_array_new(FALSE, FALSE, sizeof(guint64) * 2);
     for (int32_t i = 0; i < n; i++) {
-        guint64 off = 0, range[2];
+        uint64_t off = 0, range[2];
         uint32_t len = 0;
         if (!wasm_runtime_get_data_segment_range(module, i, &off, &len)) {
             g_array_free(ranges, TRUE);
@@ -1812,6 +2912,8 @@ ns_wasm_adopt_provided_imports(JSContext *ctx, JSValueConst instance_obj,
     if (!JS_IsUndefined(wi->linkage.provided_memory)) {
         ns_wasm_memory *m = JS_GetOpaque(wi->linkage.provided_memory,
                                          ns_wasm_memory_class_id);
+        if (m && m->shared && JS_IsUndefined(wi->memory_obj))
+            wi->memory_obj = JS_DupValue(ctx, wi->linkage.provided_memory);
         wasm_memory_inst_t mem =
             m && m->staging ? wasm_runtime_get_memory(wi->inst, 0) : NULL;
         if (mem) {
@@ -1827,7 +2929,7 @@ ns_wasm_adopt_provided_imports(JSContext *ctx, JSValueConst instance_obj,
             } else {
                 ns_wasm_memory_detach_buffer(m);
             }
-            g_free(m->staging);
+            ns_js_cage_shared_free(m->staging);
             m->staging = NULL;
             m->staging_size = 0;
             JS_FreeValue(ctx, m->instance);
@@ -1853,6 +2955,8 @@ ns_wasm_instance_create(JSContext *ctx, JSValueConst module_obj,
         JS_GetOpaque2(ctx, module_obj, ns_wasm_module_class_id);
     if (!mod || !mod->module)
         return JS_EXCEPTION;
+    if (!ns_wasm_runtime_ready())
+        return JS_ThrowRangeError(ctx, "wasm runtime init failed");
 
     JSRuntime *rt = JS_GetRuntime(ctx);
     ns_wasm_linkage linkage;
@@ -1881,16 +2985,22 @@ ns_wasm_instance_create(JSContext *ctx, JSValueConst module_obj,
 
     ns_wasm_instance *wi = g_new0(ns_wasm_instance, 1);
     wi->ctx = ctx;
+    ns_js_pin_realm(ctx);
     wi->module_obj = JS_UNDEFINED;
     wi->exports = JS_UNDEFINED;
     wi->memory_obj = JS_UNDEFINED;
     wi->pending_exc = JS_UNDEFINED;
     wi->linkage = linkage;
 
+    ns_wasm_memory *provided =
+        JS_IsUndefined(wi->linkage.provided_memory) ? NULL
+        : JS_GetOpaque(wi->linkage.provided_memory, ns_wasm_memory_class_id);
     g_private_set(&ns_wasm_instantiating, wi);
+    ns_wamr_set_adopted_memory(provided ? provided->shared : NULL);
     wasm_module_inst_t inst =
         wasm_runtime_instantiate(inst_module, NS_WASM_STACK_SIZE, 0, error_buf,
                                  sizeof(error_buf));
+    ns_wamr_set_adopted_memory(NULL);
     g_private_set(&ns_wasm_instantiating, NULL);
     if (!inst) {
         JSValue exc = JS_UNDEFINED;
@@ -1914,7 +3024,7 @@ ns_wasm_instance_create(JSContext *ctx, JSValueConst module_obj,
         ns_wasm_linkage_clear(rt, &wi->linkage);
         JS_FreeValueRT(rt, wi->pending_exc);
         g_free(wi);
-        return JS_ThrowInternalError(ctx, "wasm exec env creation failed");
+        return JS_ThrowRangeError(ctx, "wasm exec env creation failed");
     }
 
     JSValue obj = JS_NewObjectClass(ctx, ns_wasm_instance_class_id);
@@ -1930,6 +3040,7 @@ ns_wasm_instance_create(JSContext *ctx, JSValueConst module_obj,
     wi->inst = inst;
     wi->exec_env = exec_env;
     wi->module_obj = JS_DupValue(ctx, module_obj);
+    wi->refs = g_hash_table_new(NULL, NULL);
     JS_SetOpaque(obj, wi);
     wasm_runtime_set_custom_data(inst, wi);
 
@@ -1937,6 +3048,10 @@ ns_wasm_instance_create(JSContext *ctx, JSValueConst module_obj,
 
     wi->exports = ns_wasm_build_exports(ctx, obj, wi, mod);
     if (JS_IsException(wi->exports)) {
+        JS_FreeValue(ctx, obj);
+        return JS_EXCEPTION;
+    }
+    if (!ns_wasm_eh_setup(ctx, obj, wi, mod, import_object)) {
         JS_FreeValue(ctx, obj);
         return JS_EXCEPTION;
     }
@@ -2029,6 +3144,7 @@ ns_wasm_global_ctor(JSContext *ctx, JSValueConst new_target, int argc,
         return obj;
     ns_wasm_global *g = g_new0(ns_wasm_global, 1);
     g->ctx = ctx;
+    ns_js_pin_realm(ctx);
     g->instance = JS_UNDEFINED;
     if (kind == WASM_FUNCREF && JS_IsUndefined(init))
         g->ref_value = JS_NULL;
@@ -2072,19 +3188,43 @@ ns_wasm_memory_ctor(JSContext *ctx, JSValueConst new_target, int argc,
     JSValue sv = JS_GetPropertyStr(ctx, desc, "shared");
     int shared = JS_ToBool(ctx, sv);
     JS_FreeValue(ctx, sv);
-    if (shared)
-        return JS_ThrowTypeError(ctx, "shared wasm memory is not supported");
+    if (shared) {
+        if (!ns_js_ctx_is_cross_origin_isolated(ctx))
+            return JS_ThrowTypeError(ctx, "shared wasm memory requires "
+                                          "cross-origin isolation");
+        if (!maximum)
+            return JS_ThrowTypeError(ctx, "shared wasm memory requires a "
+                                          "maximum");
+        if (!ns_wasm_runtime_ready())
+            return JS_ThrowRangeError(ctx, "wasm runtime init failed");
+        uint32_t cap = NS_WASM_SHARED_MAX_BYTES / NS_WASM_PAGE_SIZE;
+        if (initial > cap)
+            return JS_ThrowRangeError(ctx, "wasm memory initial is too large");
+        wasm_memory_inst_t mem =
+            ns_wamr_shared_memory_new(initial, MIN(maximum, cap));
+        if (!mem)
+            return JS_ThrowRangeError(ctx, "wasm memory could not be "
+                                           "allocated");
+        return ns_wasm_memory_new_shared(ctx, mem);
+    }
     guint64 bytes = (guint64)initial * NS_WASM_PAGE_SIZE;
     if (bytes > NS_WASM_MEMORY_MAX_BYTES)
         return JS_ThrowRangeError(ctx, "wasm memory initial is too large");
+    guint8 *staging = ns_js_cage_shared_malloc(bytes ? (size_t)bytes : 1);
+    if (!staging)
+        return JS_ThrowRangeError(ctx, "wasm memory could not be allocated");
     JSValue obj = JS_NewObjectClass(ctx, ns_wasm_memory_class_id);
-    if (JS_IsException(obj))
+    if (JS_IsException(obj)) {
+        ns_js_cage_shared_free(staging);
         return obj;
+    }
     ns_wasm_memory *m = g_new0(ns_wasm_memory, 1);
     m->ctx = ctx;
+    ns_js_pin_realm(ctx);
     m->instance = JS_UNDEFINED;
     m->buffer = JS_UNDEFINED;
-    m->staging = g_malloc0(bytes ? (size_t)bytes : 1);
+    m->staging = staging;
+    memset(m->staging, 0, bytes ? (size_t)bytes : 1);
     m->staging_size = (size_t)bytes;
     m->max_pages = maximum;
     JS_SetOpaque(obj, m);
@@ -2111,6 +3251,7 @@ ns_wasm_table_ctor(JSContext *ctx, JSValueConst new_target, int argc,
         return obj;
     ns_wasm_table *t = g_new0(ns_wasm_table, 1);
     t->ctx = ctx;
+    ns_js_pin_realm(ctx);
     t->instance = JS_UNDEFINED;
     t->elem_kind = elem_kind;
     JS_SetOpaque(obj, t);
@@ -2249,6 +3390,8 @@ ns_wasm_kind_name(uint8_t kind)
         return "memory";
     case WASM_IMPORT_EXPORT_KIND_GLOBAL:
         return "global";
+    case NS_WASM_KIND_TAG:
+        return "tag";
     default:
         return "";
     }
@@ -2310,17 +3453,21 @@ ns_wasm_module_imports_static(JSContext *ctx, JSValueConst this_val, int argc,
 
 static const char ns_wasm_bootstrap_js[] =
     "(() => {"
-    "  const W = WebAssembly;"
-    "  W.CompileError = class CompileError extends Error {};"
-    "  W.CompileError.prototype.name = 'CompileError';"
-    "  W.LinkError = class LinkError extends Error {};"
-    "  W.LinkError.prototype.name = 'LinkError';"
-    "  W.RuntimeError = class RuntimeError extends Error {};"
-    "  W.RuntimeError.prototype.name = 'RuntimeError';"
-    "  W.instantiateStreaming = async (src, imports) =>"
-    "    W.instantiate(await (await src).arrayBuffer(), imports);"
-    "  W.compileStreaming = async (src) =>"
-    "    W.compile(await (await src).arrayBuffer());"
+    "  const W = WebAssembly, dp = Object.defineProperty;"
+    "  const error = (name) => {"
+    "    const C = ({ [name]: class extends Error {"
+    "      constructor(message) { super(message, arguments[1]); } } })[name];"
+    "    dp(C.prototype, 'name', { value: name, writable: true, configurable: true });"
+    "    dp(C.prototype, 'message', { value: '', writable: true, configurable: true });"
+    "    dp(W, name, { value: C, writable: true, configurable: true });"
+    "  };"
+    "  error('CompileError'); error('LinkError'); error('RuntimeError');"
+    "  const op = (f) => dp(W, f.name, { value: f, writable: true, enumerable: true, configurable: true });"
+    "  op(async function compileStreaming(source) {"
+    "    return W.compile(await (await source).arrayBuffer()); });"
+    "  op(async function instantiateStreaming(source) {"
+    "    const importObject = arguments[1];"
+    "    return W.instantiate(await (await source).arrayBuffer(), importObject); });"
     "})();";
 
 static void
@@ -2361,9 +3508,14 @@ ns_wasm_install(JSContext *ctx, JSValueConst global)
     JS_SetClassProto(ctx, ns_wasm_global_class_id, global_proto);
 
     JSValue module_proto = JS_NewObject(ctx);
+    JS_SetPropertyFunctionList(ctx, module_proto, ns_wasm_module_proto_funcs,
+                               G_N_ELEMENTS(ns_wasm_module_proto_funcs));
     JS_SetClassProto(ctx, ns_wasm_module_class_id,
                      JS_DupValue(ctx, module_proto));
     JSValue instance_proto = JS_NewObject(ctx);
+    JS_SetPropertyFunctionList(ctx, instance_proto,
+                               ns_wasm_instance_proto_funcs,
+                               G_N_ELEMENTS(ns_wasm_instance_proto_funcs));
     JS_SetClassProto(ctx, ns_wasm_instance_class_id,
                      JS_DupValue(ctx, instance_proto));
 
@@ -2401,27 +3553,170 @@ ns_wasm_install(JSContext *ctx, JSValueConst global)
                                       "imports", 1));
     JS_SetPropertyStr(ctx, module_ctor, "prototype", module_proto);
     JS_SetPropertyStr(ctx, instance_ctor, "prototype", instance_proto);
-    JS_SetPropertyStr(ctx, ns, "Module", module_ctor);
-    JS_SetPropertyStr(ctx, ns, "Instance", instance_ctor);
-    JS_SetPropertyStr(ctx, ns, "Memory", memory_ctor);
-    JS_SetPropertyStr(ctx, ns, "Table", table_ctor);
-    JS_SetPropertyStr(ctx, ns, "Global", global_ctor);
+    const int iface = JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE;
+    JS_DefinePropertyValueStr(ctx, instance_ctor, "length", JS_NewInt32(ctx, 1),
+                              JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(ctx, ns, "Module", module_ctor, iface);
+    JS_DefinePropertyValueStr(ctx, ns, "Instance", instance_ctor, iface);
+    JS_DefinePropertyValueStr(ctx, ns, "Memory", memory_ctor, iface);
+    JS_DefinePropertyValueStr(ctx, ns, "Table", table_ctor, iface);
+    JS_DefinePropertyValueStr(ctx, ns, "Global", global_ctor, iface);
     JSValue compile_fn = JS_NewCFunction(ctx, ns_wasm_compile, "compile", 1);
     JS_SetPropertyStr(ctx, ns, "compile", compile_fn);
-    JSValue inst_fn = JS_NewCFunction(ctx, ns_wasm_instantiate, "instantiate",
-                                      2);
-    JS_SetPropertyStr(ctx, ns, "instantiate", inst_fn);
     JSValue validate_fn = JS_NewCFunction(ctx, ns_wasm_validate, "validate",
                                           1);
     JS_SetPropertyStr(ctx, ns, "validate", validate_fn);
-    JS_SetPropertyStr(ctx, global, "WebAssembly", ns);
+    JSValue inst_fn = JS_NewCFunction(ctx, ns_wasm_instantiate, "instantiate",
+                                      2);
+    JS_DefinePropertyValueStr(ctx, inst_fn, "length", JS_NewInt32(ctx, 1),
+                              JS_PROP_CONFIGURABLE);
+    JS_SetPropertyStr(ctx, ns, "instantiate", inst_fn);
+    JSValue sym_ctor = JS_GetPropertyStr(ctx, global, "Symbol");
+    JSValue tag_sym = JS_GetPropertyStr(ctx, sym_ctor, "toStringTag");
+    JSAtom tag = JS_ValueToAtom(ctx, tag_sym);
+    if (tag != JS_ATOM_NULL) {
+        JS_DefinePropertyValue(ctx, ns, tag, JS_NewString(ctx, "WebAssembly"),
+                               JS_PROP_CONFIGURABLE);
+        JS_FreeAtom(ctx, tag);
+    }
+    JS_FreeValue(ctx, tag_sym);
+    JS_FreeValue(ctx, sym_ctor);
+    ns_wasm_eh_install(ctx, ns);
+    JS_DefinePropertyValueStr(ctx, global, "WebAssembly", ns, iface);
+    ns_wasm_guard_buffer_transfer(ctx, global);
 
     JSValue boot = JS_Eval(ctx, ns_wasm_bootstrap_js,
                            sizeof(ns_wasm_bootstrap_js) - 1,
-                           "<wasm-bootstrap>", JS_EVAL_TYPE_GLOBAL);
+                           "<wasm-bootstrap>",
+                           JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_HIDE_SOURCE);
     if (JS_IsException(boot))
         JS_FreeValue(ctx, JS_GetException(ctx));
     JS_FreeValue(ctx, boot);
 }
 
-#endif /* NS_HAVE_WAMR */
+typedef struct {
+    gint refs;
+    ns_wasm_module *mod;
+    void *block;
+} ns_wasm_module_handle;
+
+static GMutex ns_wasm_handles_mutex;
+static GHashTable *ns_wasm_handles;
+
+static void
+ns_wasm_module_unref(ns_wasm_module *m)
+{
+    if (!m || !g_atomic_int_dec_and_test(&m->refs))
+        return;
+    if (m->module)
+        wasm_runtime_unload(m->module);
+    ns_wasm_linkage_clear(NULL, &m->linkage);
+    g_free(m->load_bytes);
+    g_free(m);
+}
+
+static void
+ns_wasm_module_handle_dup(void *opaque)
+{
+    ns_wasm_module_handle *h = opaque;
+    g_atomic_int_inc(&h->refs);
+}
+
+static void
+ns_wasm_module_handle_release(void *opaque)
+{
+    ns_wasm_module_handle *h = opaque;
+    if (!g_atomic_int_dec_and_test(&h->refs))
+        return;
+    g_mutex_lock(&ns_wasm_handles_mutex);
+    g_hash_table_remove(ns_wasm_handles, h->block);
+    g_mutex_unlock(&ns_wasm_handles_mutex);
+    ns_js_sab_unregister_foreign(h->block);
+    ns_js_cage_shared_free(h->block);
+    ns_wasm_module_unref(h->mod);
+    g_free(h);
+}
+
+static JSValue
+ns_wasm_module_handle_new(JSContext *ctx, ns_wasm_module *mod)
+{
+    ns_wasm_module_handle *h = g_new0(ns_wasm_module_handle, 1);
+    h->block = ns_js_cage_shared_malloc(16);
+    if (!h->block) {
+        g_free(h);
+        return JS_ThrowOutOfMemory(ctx);
+    }
+    memset(h->block, 0, 16);
+    g_atomic_int_inc(&mod->refs);
+    h->mod = mod;
+    g_mutex_lock(&ns_wasm_handles_mutex);
+    if (!ns_wasm_handles)
+        ns_wasm_handles = g_hash_table_new(g_direct_hash, g_direct_equal);
+    g_hash_table_insert(ns_wasm_handles, h->block, h);
+    g_mutex_unlock(&ns_wasm_handles_mutex);
+    ns_js_sab_register_foreign(h->block, ns_wasm_module_handle_dup,
+                               ns_wasm_module_handle_release, h);
+    g_atomic_int_inc(&h->refs);
+    JSValue sab = JS_NewArrayBuffer(ctx, h->block, 16, 0, NULL, NULL, TRUE);
+    ns_wasm_module_handle_release(h);
+    return sab;
+}
+
+static ns_wasm_module *
+ns_wasm_module_from_block(void *block)
+{
+    g_mutex_lock(&ns_wasm_handles_mutex);
+    ns_wasm_module_handle *h = ns_wasm_handles
+        ? g_hash_table_lookup(ns_wasm_handles, block) : NULL;
+    ns_wasm_module *mod = h ? h->mod : NULL;
+    if (mod)
+        g_atomic_int_inc(&mod->refs);
+    g_mutex_unlock(&ns_wasm_handles_mutex);
+    return mod;
+}
+
+JSValue
+ns_wasm_wire_handle(JSContext *ctx, JSValueConst v, const char **kind)
+{
+    *kind = NULL;
+    ns_wasm_memory *m = JS_GetOpaque(v, ns_wasm_memory_class_id);
+    if (m && m->shared) {
+        *kind = "WMEM";
+        return ns_wasm_shared_buffer(ctx, m);
+    }
+    ns_wasm_module *mod = JS_GetOpaque(v, ns_wasm_module_class_id);
+    if (mod) {
+        *kind = "WMOD";
+        return ns_wasm_module_handle_new(ctx, mod);
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue
+ns_wasm_wire_restore(JSContext *ctx, const char *kind, JSValueConst sab)
+{
+    size_t len = 0;
+    uint8_t *data = JS_IsSharedArrayBuffer(sab)
+        ? JS_GetArrayBuffer(ctx, &len, sab) : NULL;
+    if (!data)
+        return JS_NULL;
+    if (strcmp(kind, "WMEM") == 0) {
+        wasm_memory_inst_t mem = ns_wasm_shared_lookup(data);
+        if (!mem)
+            return JS_NULL;
+        ns_wamr_shared_memory_dup(mem);
+        return ns_wasm_memory_new_shared(ctx, mem);
+    }
+    ns_wasm_module *mod = ns_wasm_module_from_block(data);
+    if (!mod)
+        return JS_NULL;
+    JSValue obj = JS_NewObjectClass(ctx, ns_wasm_module_class_id);
+    if (JS_IsException(obj)) {
+        ns_wasm_module_unref(mod);
+        return obj;
+    }
+    JS_SetOpaque(obj, mod);
+    return obj;
+}
+
+#endif

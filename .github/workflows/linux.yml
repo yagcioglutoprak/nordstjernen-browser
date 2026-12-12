@@ -39,20 +39,57 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The runner's Azure Ubuntu mirror sometimes serves at a few KB/s and
+      # the install outran its time limit. Downloaded packages are cached
+      # between runs, the download is bounded on its own, and a stalled
+      # download is retried against archive.ubuntu.com.
+      - name: Restore apt package cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/apt-archives
+          key: apt-linux-${{ matrix.ubuntu }}-${{ hashFiles('.github/workflows/linux.yml') }}
+          restore-keys: |
+            apt-linux-${{ matrix.ubuntu }}-
 
       - name: Install build dependencies
+        timeout-minutes: 20
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            ccache clang gcc g++ make cmake pkg-config meson ninja-build \
-            libgtk-4-dev libepoxy-dev libcurl4-openssl-dev libssl-dev \
-            libuchardet-dev libpsl-dev libsqlite3-dev \
-            libwebp-dev libavif-dev libsdl2-dev libseccomp-dev ca-certificates \
+          printf '%s\n' 'Acquire::Retries "5";' 'Acquire::http::Timeout "30";' \
+            'Acquire::https::Timeout "30";' \
+            "Dir::Cache::Archives \"$HOME/apt-archives\";" |
+            sudo tee /etc/apt/apt.conf.d/80-ci-retries
+          mkdir -p ~/apt-archives/partial
+          packages="ccache clang gcc pkg-config meson ninja-build
+            libgtk-4-dev libepoxy-dev libcurl4-openssl-dev libssl-dev
+            libuchardet-dev libpsl-dev libsqlite3-dev
+            libwebp-dev libavif-dev libjxl-dev libsdl3-dev libseccomp-dev glslang-dev ca-certificates
             libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev"
+          download() {
+            sudo apt-get update &&
+              timeout 420 sudo apt-get install -y --download-only $packages
+          }
+          if ! download; then
+            echo "::warning::apt mirror stalled; retrying against archive.ubuntu.com"
+            sudo sed -i 's#http://azure.archive.ubuntu.com/ubuntu#http://archive.ubuntu.com/ubuntu#g' \
+              /etc/apt/sources.list.d/*.sources /etc/apt/sources.list 2>/dev/null || true
+            download
+          fi
+          sudo apt-get install -y $packages
+          sudo rm -rf ~/apt-archives/partial ~/apt-archives/lock
+          sudo chown -R "$(id -u):$(id -g)" ~/apt-archives
+
+      - name: Ensure the Rust toolchain meets the floor
+        run: |
+          sh scripts/ensure-rust.sh
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Restore ccache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ccache
           key: ccache-linux-${{ matrix.compiler }}-${{ github.sha }}
@@ -67,11 +104,9 @@ jobs:
       - name: Select compiler
         run: |
           if [ "${{ matrix.compiler }}" = "gcc" ]; then
-            echo "CC=ccache gcc"  >> $GITHUB_ENV
-            echo "CXX=ccache g++" >> $GITHUB_ENV
+            echo "CC=ccache gcc" >> $GITHUB_ENV
           else
-            echo "CC=ccache clang"    >> $GITHUB_ENV
-            echo "CXX=ccache clang++" >> $GITHUB_ENV
+            echo "CC=ccache clang" >> $GITHUB_ENV
           fi
 
       - name: Show toolchain versions
@@ -84,27 +119,22 @@ jobs:
           pkg-config --modversion libcurl
           pkg-config --modversion libavcodec
 
-      # Build step is wired up the moment a meson.build (or Makefile)
-      # lands in the tree. Until then this job exists to (a) verify the
-      # toolchain we depend on is actually installable on the CI runner
-      # and (b) catch regressions in dependency availability.
+      - name: Prefetch wgpu-native through the GitHub API
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/prefetch-wrap.sh wgpu-native-linux-x86_64
+
       - name: Build
         id: build
         shell: bash
         run: |
           set -o pipefail
-          if [ -f meson.build ]; then
-            meson setup builddir --werror
-            meson compile -C builddir 2>&1 | tee build.log
-          elif [ -f Makefile ]; then
-            make 2>&1 | tee build.log
-          else
-            echo "No build system present yet — toolchain verified, skipping compile."
-          fi
+          meson setup builddir --werror
+          meson compile -C builddir 2>&1 | tee build.log
 
       - name: ccache stats
         if: always()
-        run: ccache --show-stats
+        run: command -v ccache >/dev/null && ccache --show-stats || true
 
       - name: Smoke test (binary present and executable)
         if: hashFiles('builddir/src/gtk/nordstjernen') != ''
@@ -131,6 +161,10 @@ jobs:
           grep -q 'video @' /tmp/layout.txt
           pkill -f "http.server 18765" || true
 
+      - name: Headless PDF smoke (PDF.js viewer, file://)
+        if: hashFiles('builddir/src/pdfjs/pdf.min.mjs') != ''
+        run: python3 scripts/pdf-smoke.py ./builddir/src/gtk/nordstjernen
+
       - name: Headless baseline smoke (./scripts/dev.sh smoke)
         if: hashFiles('builddir/src/gtk/nordstjernen') != ''
         run: ./scripts/dev.sh smoke
@@ -144,7 +178,7 @@ jobs:
       - name: Upload build log
         if: always() && hashFiles('build.log') != ''
         continue-on-error: true
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-log-${{ matrix.ubuntu }}-${{ matrix.compiler }}
           path: build.log
@@ -153,7 +187,7 @@ jobs:
 
       - name: Upload nordstjernen binary
         if: hashFiles('builddir/src/gtk/nordstjernen') != ''
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nordstjernen-linux-${{ matrix.ubuntu }}-${{ matrix.compiler }}
           path: builddir/src/gtk/nordstjernen

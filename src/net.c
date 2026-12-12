@@ -1,22 +1,28 @@
 /* Nordstjernen — libcurl-backed async fetcher.
  * Copyright 2026 Andreas Røsdal
- * SPDX-License-Identifier: LicenseRef-NSL-1.0
+ * SPDX-License-Identifier: LicenseRef-NSL-1.0 OR GPL-3.0-or-later
  */
 
 #include "net.h"
-#include "net_backend.h"
+#include "about_style.h"
 #include "cache.h"
 #include "config.h"
+#include "content_decode.h"
+#include "about_page.h"
+#include "i18n.h"
 #include "history.h"
 #include "csp.h"
+#include "connection_allowlist.h"
+#include "compression_dictionary.h"
 #include "debuglog.h"
 #include "ext.h"
 #include "js.h"
 #include "html.h"
 #include "image.h"
+#include "safebrowsing.h"
+#include "safebrowsing_google.h"
 #include "security.h"
-#include "about_logo_gif.h"
-#include "about_splash_gif.h"
+#include "cookies.h"
 
 #include <curl/curl.h>
 #include <errno.h>
@@ -27,8 +33,7 @@
 #include <glib/gstdio.h>
 #include <gmodule.h>
 
-#include <lexbor/unicode/idna.h>
-#include <lexbor/url/url.h>
+#include "parsers_rs.h"
 
 #include <libpsl.h>
 #include <sqlite3.h>
@@ -41,8 +46,11 @@
 #include <libavutil/avutil.h>
 #endif
 
+#include <fcntl.h>
 #ifdef G_OS_WIN32
 #include <windows.h>
+#else
+#include <unistd.h>
 #endif
 
 #ifdef __APPLE__
@@ -51,16 +59,125 @@
 #include <sys/sysctl.h>
 #endif
 
+struct ns_header_ctx;
+struct ns_net_stream;
+
+typedef struct ns_write_ctx {
+    GByteArray *body;
+    guint64     total;
+    guint64     budget;
+    guint64     next_recheck;
+    gboolean    exceeded;
+    struct ns_net_stream *stream;
+    const struct ns_header_ctx *stream_headers;
+    const char *stream_url;
+    ns_content_decoder *decoder;
+    guint       decoder_seq;
+    gboolean    decode_failed;
+    GByteArray *decoded;
+    const ns_dictionary *dictionary;
+} ns_write_ctx;
+
+typedef struct ns_header_ctx {
+    char   **content_type_out;
+    char   **content_disposition_out;
+    char   **csp_out;
+    char   **xframe_options_out;
+    char   **x_content_type_options_out;
+    char   **cors_allow_origin_out;
+    char   **refresh_out;
+    char   **content_language_out;
+    char    *etag;
+    char    *last_modified;
+    char    *cache_control;
+    char    *vary;
+    char    *expires;
+    char    *date;
+    char    *age;
+    char    *location;
+    char    *content_encoding;
+    guint    response_seq;
+    GString *raw;
+    long     status;
+    gboolean http1;
+    gboolean body_framed;
+    gboolean set_cookie_seen;
+    CURL    *cookie_curl;
+    const char *cookie_partition;
+    const char *url;
+    gboolean   early_hints;
+    GPtrArray *early_links;
+    const GPtrArray *ext_response_headers;
+    gboolean   ext_injecting;
+} ns_header_ctx;
+
+typedef struct ns_hop_req {
+    const char        *url;
+    const char        *method;
+    const void        *body;
+    gsize              body_len;
+    struct curl_slist *headers;
+    const char        *user_agent;
+    const char        *referer;
+    int                referer_policy;
+    const char        *accept_encoding;
+    long               timeout_s;
+    long               connect_timeout_s;
+    const char        *proxy;
+    const char        *no_proxy;
+    const char        *cookie_partition;
+    int                samesite_cross;
+    gboolean           top_level_navigation;
+    const char        *document_url;
+    gboolean           hsts_store;
+    int                priority_urgency;
+    gboolean           priority_incremental;
+    gboolean           follow_redirects;
+    long               max_redirs;
+    gboolean           request_ftp;
+    gboolean           initial_https;
+    long               http_version_pref;
+    gboolean           omit_cookie;
+} ns_hop_req;
+
+typedef struct ns_hop_out {
+    long     status;
+    char    *effective_url;
+    char    *remote_ip;
+    long     http_version;
+    long     num_connects;
+    double   t_namelookup_ms;
+    double   t_connect_ms;
+    double   t_appconnect_ms;
+    double   t_pretransfer_ms;
+    double   t_starttransfer_ms;
+    double   t_total_ms;
+    gboolean ok;
+    gboolean cancelled;
+    gboolean tls_verify_failed;
+    gboolean connect_failed;
+    char    *tls_warning;
+    char    *error_message;
+} ns_hop_out;
+
 static char *g_cookie_dir;
-static char *g_private_root;
 static char *g_hsts_curl_path;
 static char *g_altsvc_path;
+
+typedef struct ns_hsts_entry {
+    gint64   expires;
+    gboolean subdomains;
+} ns_hsts_entry;
+
 static GHashTable *g_hsts_cache;
 static gint64      g_hsts_cache_mtime_us;
+static gint64      g_hsts_checked_us;
+static gint64      g_hsts_saved_us;
+static gboolean    g_hsts_dirty;
 static GMutex      g_hsts_lock;
 static char *g_ca_bundle;
-static gboolean g_has_http3;
 static const char *g_ec_curves = "X25519:P-256:P-384";
+static const char *g_request_protocols = "http,https";
 static char *g_accept_encoding;
 static char *g_proxy_override;
 static CURLSH *g_share;
@@ -75,9 +192,6 @@ static GMutex      g_conn_stats_lock;
 static GHashTable *g_conn_stats;
 
 #define NS_DEAD_HOST_TTL_US ((gint64)120 * G_USEC_PER_SEC)
-/* Origins (scheme, host and port) a connection recently failed to.  A
- * refused port says nothing about the host's other ports, so the key is
- * the origin, not the host. */
 static GHashTable *g_dead_hosts;
 static GMutex      g_dead_hosts_lock;
 
@@ -372,21 +486,6 @@ ns_rmrf(const char *path)
     g_rmdir(path);
 }
 
-static const char *
-ns_net_private_root(void)
-{
-    if (g_private_root) return g_private_root;
-    g_private_root = g_dir_make_tmp("nordstjernen-private-XXXXXX", NULL);
-    if (!g_private_root) {
-        char *base = g_strdup_printf("nordstjernen-private-%u", g_random_int());
-        g_private_root = g_build_filename(g_get_tmp_dir(), base, NULL);
-        g_free(base);
-        g_mkdir_with_parents(g_private_root, 0700);
-    }
-    g_chmod(g_private_root, 0700);
-    return g_private_root;
-}
-
 static gboolean
 ns_net_is_private(void)
 {
@@ -397,23 +496,18 @@ ns_net_is_private(void)
 static char *
 ns_net_hsts_curl_path(void)
 {
-    if (g_hsts_curl_path) return g_hsts_curl_path;
-    if (!ns_net_is_private())
-        return ns_net_data_path(&g_hsts_curl_path, "hsts-curl.txt");
-    const char *root = ns_net_private_root();
-    if (!root) return NULL;
-    g_hsts_curl_path = g_build_filename(root, "hsts-curl.txt", NULL);
-    char *real_dir = g_build_filename(g_get_user_data_dir(), NS_APP_DIR_NAME,
-                                      NULL);
-    char *real = g_build_filename(real_dir, "hsts-curl.txt", NULL);
-    char *contents = NULL;
-    gsize len = 0;
-    if (g_file_get_contents(real, &contents, &len, NULL))
-        g_file_set_contents(g_hsts_curl_path, contents, (gssize)len, NULL);
-    g_free(contents);
-    g_free(real);
-    g_free(real_dir);
-    return g_hsts_curl_path;
+    return ns_net_data_path(&g_hsts_curl_path, "hsts-curl.txt");
+}
+
+static gint64
+ns_hsts_parse_expiry(const char *stamp)
+{
+    while (*stamp == ' ' || *stamp == '"') stamp++;
+    int y, mo, d, h, mi, sec;
+    if (sscanf(stamp, "%4d%2d%2d %2d:%2d:%2d", &y, &mo, &d, &h, &mi, &sec) != 6)
+        return G_MAXINT64;
+    g_autoptr(GDateTime) when = g_date_time_new_utc(y, mo, d, h, mi, sec);
+    return when ? g_date_time_to_unix(when) : G_MAXINT64;
 }
 
 static void
@@ -421,7 +515,7 @@ ns_hsts_cache_reload_locked(const char *path)
 {
     if (!g_hsts_cache)
         g_hsts_cache = g_hash_table_new_full(g_str_hash, g_str_equal,
-                                             g_free, NULL);
+                                             g_free, g_free);
     else
         g_hash_table_remove_all(g_hsts_cache);
 
@@ -435,6 +529,7 @@ ns_hsts_cache_reload_locked(const char *path)
         return;
     }
 
+    gint64 now = g_get_real_time() / G_USEC_PER_SEC;
     char **lines = g_strsplit(content, "\n", -1);
     for (int i = 0; lines[i]; i++) {
         char *line = g_strstrip(lines[i]);
@@ -445,9 +540,12 @@ ns_hsts_cache_reload_locked(const char *path)
         gboolean subs = (*line == '.');
         const char *host = subs ? line + 1 : line;
         if (!*host) continue;
-        g_hash_table_replace(g_hsts_cache,
-                             g_ascii_strdown(host, -1),
-                             GINT_TO_POINTER(subs ? 2 : 1));
+        gint64 expires = ns_hsts_parse_expiry(sp + 1);
+        if (expires <= now) continue;
+        ns_hsts_entry *e = g_new(ns_hsts_entry, 1);
+        e->expires = expires;
+        e->subdomains = subs;
+        g_hash_table_replace(g_hsts_cache, g_ascii_strdown(host, -1), e);
     }
     g_strfreev(lines);
     g_free(content);
@@ -464,16 +562,204 @@ file_mtime_us(const char *path)
 static gboolean
 ns_hsts_lookup_locked(const char *lower_host)
 {
-    gpointer v = g_hash_table_lookup(g_hsts_cache, lower_host);
-    if (v) return TRUE;
+    gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+    const ns_hsts_entry *e = g_hash_table_lookup(g_hsts_cache, lower_host);
+    if (e && e->expires > now) return TRUE;
     const char *dot = lower_host;
     while ((dot = strchr(dot, '.')) != NULL) {
         const char *parent = dot + 1;
-        v = g_hash_table_lookup(g_hsts_cache, parent);
-        if (v && GPOINTER_TO_INT(v) == 2) return TRUE;
+        e = g_hash_table_lookup(g_hsts_cache, parent);
+        if (e && e->subdomains && e->expires > now) return TRUE;
         dot = parent;
     }
     return FALSE;
+}
+
+#define NS_HSTS_CHECK_US      (1 * G_USEC_PER_SEC)
+#define NS_HSTS_SAVE_US       (5 * G_USEC_PER_SEC)
+#define NS_HSTS_REFRESH_S     (24 * 60 * 60)
+
+static void
+ns_hsts_format_expiry(gint64 expires, char *out, gsize size)
+{
+    g_autoptr(GDateTime) when = g_date_time_new_from_unix_utc(expires);
+    g_autofree char *stamp = when
+        ? g_date_time_format(when, "%Y%m%d %H:%M:%S") : NULL;
+    g_strlcpy(out, stamp ? stamp : "99991231 23:59:59", size);
+}
+
+static void
+ns_hsts_save_locked(const char *path)
+{
+    if (ns_net_is_private()) return;
+    GString *text = g_string_new(
+        "# Your HSTS cache. https://curl.se/docs/hsts.html\n"
+        "# This file was generated by libcurl! Edit at your own risk.\n");
+    gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+    GHashTableIter it;
+    gpointer host, value;
+    g_hash_table_iter_init(&it, g_hsts_cache);
+    while (g_hash_table_iter_next(&it, &host, &value)) {
+        const ns_hsts_entry *e = value;
+        if (e->expires <= now) continue;
+        char stamp[24];
+        ns_hsts_format_expiry(e->expires, stamp, sizeof stamp);
+        g_string_append_printf(text, "%s%s \"%s\"\n", e->subdomains ? "." : "",
+                               (const char *)host, stamp);
+    }
+    GError *err = NULL;
+    if (!g_file_set_contents_full(path, text->str, (gssize)text->len,
+                                  G_FILE_SET_CONTENTS_CONSISTENT, 0600, &err)) {
+        g_warning("hsts: failed to write %s: %s", path, err->message);
+        g_clear_error(&err);
+    }
+    g_string_free(text, TRUE);
+    g_hsts_dirty = FALSE;
+    g_hsts_saved_us = g_get_monotonic_time();
+    g_hsts_cache_mtime_us = file_mtime_us(path);
+}
+
+static void
+ns_hsts_sync_locked(const char *path)
+{
+    gint64 now = g_get_monotonic_time();
+    if (g_hsts_dirty) {
+        if (now - g_hsts_saved_us >= NS_HSTS_SAVE_US)
+            ns_hsts_save_locked(path);
+        return;
+    }
+    if (g_hsts_cache && now - g_hsts_checked_us < NS_HSTS_CHECK_US) return;
+    g_hsts_checked_us = now;
+    gint64 mtime = file_mtime_us(path);
+    if (!g_hsts_cache || mtime != g_hsts_cache_mtime_us) {
+        ns_hsts_cache_reload_locked(path);
+        g_hsts_cache_mtime_us = mtime;
+    }
+}
+
+typedef struct {
+    char    *host;
+    gint64   expires;
+    gboolean subdomains;
+} ns_hsts_seen;
+
+typedef struct {
+    GArray     *given;
+    guint       next;
+    GHashTable *offered;
+    GHashTable *kept;
+    gboolean    reported;
+} ns_hsts_transfer;
+
+static void
+ns_hsts_seen_clear(gpointer p)
+{
+    g_free(((ns_hsts_seen *)p)->host);
+}
+
+static void
+ns_hsts_transfer_begin(ns_hsts_transfer *x)
+{
+    x->given = g_array_new(FALSE, FALSE, sizeof(ns_hsts_seen));
+    g_array_set_clear_func(x->given, ns_hsts_seen_clear);
+    x->next = 0;
+    x->offered = g_hash_table_new(g_str_hash, g_str_equal);
+    x->kept = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+    x->reported = FALSE;
+    char *path = ns_net_hsts_curl_path();
+    if (!path) return;
+    gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+    g_mutex_lock(&g_hsts_lock);
+    ns_hsts_sync_locked(path);
+    GHashTableIter it;
+    gpointer host, value;
+    g_hash_table_iter_init(&it, g_hsts_cache);
+    while (g_hash_table_iter_next(&it, &host, &value)) {
+        const ns_hsts_entry *e = value;
+        if (e->expires <= now) continue;
+        ns_hsts_seen s = { g_strdup(host), e->expires, e->subdomains };
+        g_array_append_val(x->given, s);
+    }
+    g_mutex_unlock(&g_hsts_lock);
+}
+
+static CURLSTScode
+ns_hsts_read_cb(CURL *easy, struct curl_hstsentry *entry, void *userp)
+{
+    (void)easy;
+    ns_hsts_transfer *x = userp;
+    while (x->next < x->given->len) {
+        const ns_hsts_seen *s = &g_array_index(x->given, ns_hsts_seen,
+                                               x->next++);
+        if (strlen(s->host) >= entry->namelen) continue;
+        g_strlcpy(entry->name, s->host, entry->namelen);
+        g_hash_table_add(x->offered, s->host);
+        entry->includeSubDomains = s->subdomains ? 1 : 0;
+        ns_hsts_format_expiry(s->expires, entry->expire, sizeof entry->expire);
+        return CURLSTS_OK;
+    }
+    return CURLSTS_DONE;
+}
+
+static CURLSTScode
+ns_hsts_write_cb(CURL *easy, struct curl_hstsentry *entry,
+                 struct curl_index *index, void *userp)
+{
+    (void)easy;
+    (void)index;
+    ns_hsts_transfer *x = userp;
+    x->reported = TRUE;
+    ns_hsts_entry *e = g_new(ns_hsts_entry, 1);
+    e->expires = ns_hsts_parse_expiry(entry->expire);
+    e->subdomains = entry->includeSubDomains != 0;
+    g_hash_table_replace(x->kept, g_ascii_strdown(entry->name, -1), e);
+    return CURLSTS_OK;
+}
+
+static void
+ns_hsts_merge_locked(ns_hsts_transfer *x)
+{
+    GHashTableIter it;
+    gpointer host, value;
+    g_hash_table_iter_init(&it, x->kept);
+    while (g_hash_table_iter_next(&it, &host, &value)) {
+        const ns_hsts_entry *seen = value;
+        ns_hsts_entry *have = g_hash_table_lookup(g_hsts_cache, host);
+        if (have && have->subdomains == seen->subdomains &&
+            seen->expires - have->expires < NS_HSTS_REFRESH_S &&
+            have->expires - seen->expires < NS_HSTS_REFRESH_S) {
+            have->expires = MAX(have->expires, seen->expires);
+            continue;
+        }
+        ns_hsts_entry *e = g_new(ns_hsts_entry, 1);
+        *e = *seen;
+        g_hash_table_replace(g_hsts_cache, g_strdup(host), e);
+        g_hsts_dirty = TRUE;
+    }
+    GHashTableIter offered;
+    g_hash_table_iter_init(&offered, x->offered);
+    while (g_hash_table_iter_next(&offered, &host, NULL)) {
+        if (g_hash_table_contains(x->kept, host)) continue;
+        if (g_hash_table_remove(g_hsts_cache, host))
+            g_hsts_dirty = TRUE;
+    }
+}
+
+static void
+ns_hsts_transfer_end(ns_hsts_transfer *x, gboolean store)
+{
+    char *path = ns_net_hsts_curl_path();
+    if (path && store && x->reported) {
+        g_mutex_lock(&g_hsts_lock);
+        if (g_hsts_cache) {
+            ns_hsts_merge_locked(x);
+            ns_hsts_sync_locked(path);
+        }
+        g_mutex_unlock(&g_hsts_lock);
+    }
+    g_hash_table_destroy(x->offered);
+    g_array_free(x->given, TRUE);
+    g_hash_table_destroy(x->kept);
 }
 
 gboolean
@@ -634,81 +920,11 @@ ns_net_parse_refresh(const char *input, double *time_out, char **url_out)
     return TRUE;
 }
 
-static lxb_status_t
-ns_url_str_append_cb(const lxb_char_t *data, size_t length, void *ctx)
-{
-    g_string_append_len((GString *)ctx, (const char *)data, (gssize)length);
-    return LXB_STATUS_OK;
-}
-
-static void
-ns_url_parser_destroy_tls(gpointer p)
-{
-    lxb_url_parser_t *parser = p;
-    if (!parser) return;
-    lxb_url_parser_memory_destroy(parser);
-    lxb_url_parser_destroy(parser, true);
-}
-
-static GPrivate g_url_parser_tls = G_PRIVATE_INIT(ns_url_parser_destroy_tls);
-
-static lxb_url_parser_t *
-ns_url_parser_open(void)
-{
-    lxb_url_parser_t *parser = g_private_get(&g_url_parser_tls);
-    if (parser) {
-        lxb_url_parser_clean(parser);
-        return parser;
-    }
-    parser = lxb_url_parser_create();
-    if (!parser) return NULL;
-    if (lxb_url_parser_init(parser, NULL) != LXB_STATUS_OK) {
-        lxb_url_parser_destroy(parser, true);
-        return NULL;
-    }
-    g_private_set(&g_url_parser_tls, parser);
-    return parser;
-}
-
-static void
-ns_url_parser_close(lxb_url_parser_t *parser)
-{
-    if (!parser) return;
-    lxb_url_parser_clean(parser);
-}
-
 char *
 ns_url_resolve_len(const char *base, const char *href, size_t href_len)
 {
     if (!href) return NULL;
-    if (href_len == 0 && !(base && *base)) return NULL;
-
-    lxb_url_parser_t *parser = ns_url_parser_open();
-    if (!parser) return NULL;
-
-    lxb_url_t *base_url = NULL;
-    if (base && *base) {
-        base_url = lxb_url_parse(parser, NULL,
-                                 (const lxb_char_t *)base, strlen(base));
-        lxb_url_parser_clean(parser);
-        if (!base_url) {
-            ns_url_parser_close(parser);
-            return NULL;
-        }
-    }
-    lxb_url_t *resolved = lxb_url_parse(parser, base_url,
-                                        (const lxb_char_t *)href, href_len);
-    char *out = NULL;
-    if (resolved) {
-        GString *s = g_string_new(NULL);
-        if (lxb_url_serialize(resolved, ns_url_str_append_cb, s, false)
-            == LXB_STATUS_OK && s->len > 0)
-            out = g_string_free(s, FALSE);
-        else
-            g_string_free(s, TRUE);
-    }
-    ns_url_parser_close(parser);
-    return out;
+    return ns_rs_url_resolve(base, base ? strlen(base) : 0, href, href_len);
 }
 
 char *
@@ -717,135 +933,14 @@ ns_url_resolve(const char *base, const char *href)
     return ns_url_resolve_len(base, href, href ? strlen(href) : 0);
 }
 
-static gboolean
-ns_url_host_is_empty(const lxb_url_t *u)
-{
-    switch (u->host.type) {
-    case LXB_URL_HOST_TYPE__UNDEF:
-    case LXB_URL_HOST_TYPE_EMPTY:
-        return TRUE;
-    case LXB_URL_HOST_TYPE_OPAQUE:
-        return u->host.u.opaque.length == 0;
-    case LXB_URL_HOST_TYPE_DOMAIN:
-        return u->host.u.domain.length == 0;
-    default:
-        return FALSE;
-    }
-}
-
-static gboolean
-ns_url_is_special(const lxb_url_t *u)
-{
-    return u->scheme.type >= LXB_URL_SCHEMEL_TYPE_HTTP &&
-           u->scheme.type <= LXB_URL_SCHEMEL_TYPE_FILE;
-}
-
-static gboolean
-ns_url_has_credentials_or_port(const lxb_url_t *u)
-{
-    return u->username.length > 0 || u->password.length > 0 || u->has_port;
-}
-
-static void
-ns_url_host_setter(lxb_url_t *u, lxb_url_parser_t *parser,
-                   const char *v, size_t len, gboolean hostname_only)
-{
-    gboolean special = ns_url_is_special(u);
-    gboolean brackets = FALSE;
-    size_t colon = len, end = 0;
-    for (; end < len; end++) {
-        char c = v[end];
-        if (c == '/' || c == '?' || c == '#' || (special && c == '\\'))
-            break;
-        if (c == '[') brackets = TRUE;
-        else if (c == ']') brackets = FALSE;
-        else if (c == ':' && !brackets && colon == len) colon = end;
-    }
-    if (colon == len && end == 0 && !special &&
-        ns_url_has_credentials_or_port(u))
-        return;
-    if (colon == len || hostname_only ||
-        u->scheme.type == LXB_URL_SCHEMEL_TYPE_FILE) {
-        if (hostname_only)
-            (void) lxb_url_api_hostname_set(u, parser,
-                                            (const lxb_char_t *)v, len);
-        else
-            (void) lxb_url_api_host_set(u, parser,
-                                        (const lxb_char_t *)v, len);
-        return;
-    }
-    if (colon == 0) return;
-    if (lxb_url_api_hostname_set(u, parser, (const lxb_char_t *)v, colon)
-        != LXB_STATUS_OK)
-        return;
-    size_t digits = colon + 1;
-    while (digits < end && g_ascii_isdigit(v[digits])) digits++;
-    if (digits == colon + 1) return;
-    guint64 port = 0;
-    for (size_t i = colon + 1; i < digits && port <= 65535; i++)
-        port = port * 10 + (guint64)(v[i] - '0');
-    if (port > 65535) return;
-    (void) lxb_url_api_port_set(u, parser, (const lxb_char_t *)v + colon + 1,
-                                digits - colon - 1);
-}
-
-static void
-ns_url_apply_setter(lxb_url_t *u, lxb_url_parser_t *parser,
-                    const char *component, const char *value, size_t vlen)
-{
-    const lxb_char_t *v = (const lxb_char_t *)value;
-    gboolean userinfo_or_port = strcmp(component, "username") == 0 ||
-                                strcmp(component, "password") == 0 ||
-                                strcmp(component, "port") == 0;
-    if (userinfo_or_port && ns_url_host_is_empty(u))
-        return;
-    if (strcmp(component, "protocol") == 0)
-        (void) lxb_url_api_protocol_set(u, parser, v, vlen);
-    else if (strcmp(component, "username") == 0)
-        (void) lxb_url_api_username_set(u, v, vlen);
-    else if (strcmp(component, "password") == 0)
-        (void) lxb_url_api_password_set(u, v, vlen);
-    else if (strcmp(component, "host") == 0)
-        ns_url_host_setter(u, parser, value, vlen, FALSE);
-    else if (strcmp(component, "hostname") == 0)
-        ns_url_host_setter(u, parser, value, vlen, TRUE);
-    else if (strcmp(component, "port") == 0)
-        (void) lxb_url_api_port_set(u, parser, v, vlen);
-    else if (strcmp(component, "pathname") == 0)
-        (void) lxb_url_api_pathname_set(u, parser, v, vlen);
-    else if (strcmp(component, "search") == 0)
-        (void) lxb_url_api_search_set(u, parser, v, vlen);
-    else if (strcmp(component, "hash") == 0)
-        (void) lxb_url_api_hash_set(u, parser, v, vlen);
-}
-
 char *
 ns_url_set_component_len(const char *href, const char *component,
                          const char *value, size_t value_len)
 {
     if (!href || !component || !value) return NULL;
-
-    lxb_url_parser_t *parser = ns_url_parser_open();
-    if (!parser) return NULL;
-
-    lxb_url_t *u = lxb_url_parse(parser, NULL,
-                                 (const lxb_char_t *)href, strlen(href));
-    if (!u) {
-        ns_url_parser_close(parser);
-        return NULL;
-    }
-
-    ns_url_apply_setter(u, parser, component, value, value_len);
-
-    char *out = NULL;
-    GString *s = g_string_new(NULL);
-    if (lxb_url_serialize(u, ns_url_str_append_cb, s, false) == LXB_STATUS_OK
-        && s->len > 0)
-        out = g_string_free(s, FALSE);
-    else
-        g_string_free(s, TRUE);
-    ns_url_parser_close(parser);
-    return out;
+    return ns_rs_url_set_component(href, strlen(href),
+                                   component, strlen(component),
+                                   value, value_len);
 }
 
 static char *
@@ -858,46 +953,11 @@ ns_url_to_ascii(const char *url)
     return ns_url_resolve(NULL, url);
 }
 
-static lxb_url_t *
-ns_url_parse_with_host(lxb_url_parser_t *parser, const char *url)
-{
-    lxb_url_t *u = lxb_url_parse(parser, NULL,
-                                 (const lxb_char_t *)url, strlen(url));
-    if (!u) return NULL;
-    if (u->host.type == LXB_URL_HOST_TYPE__UNDEF ||
-        u->host.type == LXB_URL_HOST_TYPE_EMPTY)
-        return NULL;
-    return u;
-}
-
 char *
 ns_url_origin_from(const char *url)
 {
     if (!url || !*url) return NULL;
-    if (!ns_url_is_http_or_https(url))
-        return NULL;
-
-    lxb_url_parser_t *parser = ns_url_parser_open();
-    if (!parser) return NULL;
-
-    lxb_url_t *u = ns_url_parse_with_host(parser, url);
-    char *out = NULL;
-    if (u) {
-        GString *s = g_string_new(NULL);
-        g_string_append_len(s, (const char *)u->scheme.name.data,
-                            (gssize)u->scheme.name.length);
-        g_string_append(s, "://");
-        if (lxb_url_serialize_host(&u->host, ns_url_str_append_cb, s)
-            == LXB_STATUS_OK) {
-            if (u->has_port)
-                g_string_append_printf(s, ":%u", (unsigned)u->port);
-            out = g_string_free(s, FALSE);
-        } else {
-            g_string_free(s, TRUE);
-        }
-    }
-    ns_url_parser_close(parser);
-    return out;
+    return ns_rs_url_origin(url, strlen(url), FALSE);
 }
 
 char *
@@ -921,42 +981,11 @@ ns_net_raw_header_values(const char *raw, const char *name)
     return out ? g_string_free(out, FALSE) : NULL;
 }
 
-/* The origin of any URL with a host, also outside http(s), with the port
- * written out: "ftp://host:21". */
 static char *
 ns_url_origin_from_any(const char *url)
 {
     if (!url || !*url) return NULL;
-    lxb_url_parser_t *parser = ns_url_parser_open();
-    if (!parser) return NULL;
-    lxb_url_t *u = ns_url_parse_with_host(parser, url);
-    char *out = NULL;
-    if (u) {
-        GString *s = g_string_new(NULL);
-        g_string_append_len(s, (const char *)u->scheme.name.data,
-                            (gssize)u->scheme.name.length);
-        g_string_append(s, "://");
-        if (lxb_url_serialize_host(&u->host, ns_url_str_append_cb, s)
-            == LXB_STATUS_OK) {
-            unsigned port = u->has_port ? (unsigned)u->port : 0u;
-            if (!u->has_port) {
-                switch (u->scheme.type) {
-                case LXB_URL_SCHEMEL_TYPE_HTTP:
-                case LXB_URL_SCHEMEL_TYPE_WS:    port = 80;  break;
-                case LXB_URL_SCHEMEL_TYPE_HTTPS:
-                case LXB_URL_SCHEMEL_TYPE_WSS:   port = 443; break;
-                case LXB_URL_SCHEMEL_TYPE_FTP:   port = 21;  break;
-                default:                         break;
-                }
-            }
-            g_string_append_printf(s, ":%u", port);
-            out = g_string_free(s, FALSE);
-        } else {
-            g_string_free(s, TRUE);
-        }
-    }
-    ns_url_parser_close(parser);
-    return out;
+    return ns_rs_url_origin(url, strlen(url), TRUE);
 }
 
 gboolean
@@ -997,6 +1026,232 @@ ns_net_referer_for(const char *url, const char *top_url,
     return out;
 }
 
+typedef enum {
+    NS_PAGE_REFERRER_UNSET = 0,
+    NS_PAGE_REFERRER_NONE,
+    NS_PAGE_REFERRER_SAME_ORIGIN,
+    NS_PAGE_REFERRER_ORIGIN,
+    NS_PAGE_REFERRER_ORIGIN_WHEN_CROSS,
+    NS_PAGE_REFERRER_FULL,
+} ns_page_referrer;
+
+static ns_page_referrer
+ns_page_referrer_from_token(const char *token)
+{
+    static const struct { const char *name; ns_page_referrer policy; } known[] = {
+        { "no-referrer",                     NS_PAGE_REFERRER_NONE },
+        { "never",                           NS_PAGE_REFERRER_NONE },
+        { "same-origin",                     NS_PAGE_REFERRER_SAME_ORIGIN },
+        { "origin",                          NS_PAGE_REFERRER_ORIGIN },
+        { "strict-origin",                   NS_PAGE_REFERRER_ORIGIN },
+        { "origin-when-cross-origin",        NS_PAGE_REFERRER_ORIGIN_WHEN_CROSS },
+        { "origin-when-crossorigin",         NS_PAGE_REFERRER_ORIGIN_WHEN_CROSS },
+        { "strict-origin-when-cross-origin", NS_PAGE_REFERRER_ORIGIN_WHEN_CROSS },
+        { "default",                         NS_PAGE_REFERRER_ORIGIN_WHEN_CROSS },
+        { "no-referrer-when-downgrade",      NS_PAGE_REFERRER_FULL },
+        { "unsafe-url",                      NS_PAGE_REFERRER_FULL },
+        { "always",                          NS_PAGE_REFERRER_FULL },
+    };
+    for (gsize i = 0; i < G_N_ELEMENTS(known); i++)
+        if (g_ascii_strcasecmp(token, known[i].name) == 0)
+            return known[i].policy;
+    return NS_PAGE_REFERRER_UNSET;
+}
+
+static ns_page_referrer
+ns_page_referrer_parse(const char *value)
+{
+    ns_page_referrer policy = NS_PAGE_REFERRER_UNSET;
+    g_auto(GStrv) tokens = g_strsplit(value ? value : "", ",", -1);
+    for (char **t = tokens; *t; t++) {
+        ns_page_referrer parsed = ns_page_referrer_from_token(g_strstrip(*t));
+        if (parsed != NS_PAGE_REFERRER_UNSET) policy = parsed;
+    }
+    return policy;
+}
+
+typedef struct {
+    gconstpointer    owner;
+    ns_page_referrer policy;
+} ns_net_referrer_entry;
+
+static GMutex      g_referrer_lock;
+static GHashTable *g_referrer_by_origin;
+
+void
+ns_net_referrer_policy_register(gconstpointer owner, const char *doc_url,
+                                const char *value)
+{
+    ns_page_referrer policy = ns_page_referrer_parse(value);
+    g_autofree char *origin = doc_url ? ns_url_origin_from(doc_url) : NULL;
+    if (policy == NS_PAGE_REFERRER_UNSET || !origin || !*origin ||
+        strcmp(origin, "null") == 0)
+        return;
+    ns_net_referrer_entry *e = g_new0(ns_net_referrer_entry, 1);
+    e->owner = owner;
+    e->policy = policy;
+    g_mutex_lock(&g_referrer_lock);
+    if (!g_referrer_by_origin)
+        g_referrer_by_origin = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                     g_free, g_free);
+    g_hash_table_replace(g_referrer_by_origin, g_steal_pointer(&origin), e);
+    g_mutex_unlock(&g_referrer_lock);
+}
+
+void
+ns_net_referrer_policy_unregister(gconstpointer owner)
+{
+    g_mutex_lock(&g_referrer_lock);
+    if (g_referrer_by_origin) {
+        GHashTableIter it;
+        gpointer k, v;
+        g_hash_table_iter_init(&it, g_referrer_by_origin);
+        while (g_hash_table_iter_next(&it, &k, &v))
+            if (((ns_net_referrer_entry *)v)->owner == owner)
+                g_hash_table_iter_remove(&it);
+    }
+    g_mutex_unlock(&g_referrer_lock);
+}
+
+static ns_page_referrer
+ns_net_referrer_policy_of(const char *doc_url)
+{
+    g_autofree char *origin = ns_url_origin_from(doc_url);
+    if (!origin || !*origin) return NS_PAGE_REFERRER_UNSET;
+    g_mutex_lock(&g_referrer_lock);
+    ns_net_referrer_entry *e = g_referrer_by_origin
+        ? g_hash_table_lookup(g_referrer_by_origin, origin) : NULL;
+    ns_page_referrer policy = e ? e->policy : NS_PAGE_REFERRER_UNSET;
+    g_mutex_unlock(&g_referrer_lock);
+    return policy;
+}
+
+static GMutex      g_coep_lock;
+static GHashTable *g_coep_by_origin;
+
+static gboolean
+ns_net_header_token_is(const char *value, const char *const *tokens)
+{
+    if (!value) return FALSE;
+    g_autofree char *first = g_strndup(value, strcspn(value, ";,"));
+    g_strstrip(first);
+    for (; *tokens; tokens++)
+        if (g_ascii_strcasecmp(first, *tokens) == 0) return TRUE;
+    return FALSE;
+}
+
+static gboolean
+ns_net_url_is_trustworthy(const char *url)
+{
+    if (!url) return FALSE;
+    if (g_ascii_strncasecmp(url, "https://", 8) == 0) return TRUE;
+    if (g_ascii_strncasecmp(url, "http://", 7) != 0) return FALSE;
+    g_autofree char *host = ns_url_host_from(url);
+    return host && ns_host_is_loopback(host);
+}
+
+gboolean
+ns_net_document_cross_origin_isolated(const char *url, const char *raw_headers)
+{
+    if (!ns_net_url_is_trustworthy(url))
+        return FALSE;
+    static const char *const coop_ok[] = { "same-origin", NULL };
+    static const char *const coep_ok[] = { "require-corp", "credentialless",
+                                           NULL };
+    g_autofree char *coop =
+        ns_net_raw_header_values(raw_headers, "Cross-Origin-Opener-Policy");
+    g_autofree char *coep =
+        ns_net_raw_header_values(raw_headers, "Cross-Origin-Embedder-Policy");
+    return ns_net_header_token_is(coop, coop_ok) &&
+           ns_net_header_token_is(coep, coep_ok);
+}
+
+void
+ns_net_coep_register(gconstpointer owner, const char *doc_url)
+{
+    g_autofree char *origin = doc_url ? ns_url_origin_from(doc_url) : NULL;
+    if (!origin || !*origin || strcmp(origin, "null") == 0) return;
+    g_mutex_lock(&g_coep_lock);
+    if (!g_coep_by_origin)
+        g_coep_by_origin = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                 g_free, NULL);
+    g_hash_table_replace(g_coep_by_origin, g_steal_pointer(&origin),
+                         (gpointer)owner);
+    g_mutex_unlock(&g_coep_lock);
+}
+
+void
+ns_net_coep_unregister(gconstpointer owner)
+{
+    g_mutex_lock(&g_coep_lock);
+    if (g_coep_by_origin) {
+        GHashTableIter it;
+        gpointer k, v;
+        g_hash_table_iter_init(&it, g_coep_by_origin);
+        while (g_hash_table_iter_next(&it, &k, &v))
+            if (v == owner) g_hash_table_iter_remove(&it);
+    }
+    g_mutex_unlock(&g_coep_lock);
+}
+
+static gboolean
+ns_net_coep_requires_corp(const char *doc_url)
+{
+    g_autofree char *origin = doc_url ? ns_url_origin_from(doc_url) : NULL;
+    if (!origin || !*origin) return FALSE;
+    g_mutex_lock(&g_coep_lock);
+    gboolean on = g_coep_by_origin &&
+                  g_hash_table_contains(g_coep_by_origin, origin);
+    g_mutex_unlock(&g_coep_lock);
+    return on;
+}
+
+static gboolean
+ns_net_corp_blocks(const char *url, const char *top_url, const char *raw_headers)
+{
+    if (!top_url || !*top_url || !url || ns_url_same_origin(top_url, url))
+        return FALSE;
+    g_autofree char *corp =
+        ns_net_raw_header_values(raw_headers, "Cross-Origin-Resource-Policy");
+    char *value = corp ? g_strstrip(corp) : NULL;
+    if (value && g_ascii_strcasecmp(value, "same-origin") == 0)
+        return TRUE;
+    if (value && g_ascii_strcasecmp(value, "same-site") == 0)
+        return !ns_url_is_same_site(top_url, url);
+    if (value && g_ascii_strcasecmp(value, "cross-origin") == 0)
+        return FALSE;
+    return ns_net_coep_requires_corp(top_url);
+}
+
+static char *
+ns_net_referer_for_request(const char *url, const char *top_url,
+                           ns_referer_policy configured)
+{
+    char *referer = ns_net_referer_for(url, top_url, configured);
+    if (!referer) return NULL;
+    gboolean same_origin = ns_url_same_origin(top_url, url);
+    switch (ns_net_referrer_policy_of(top_url)) {
+    case NS_PAGE_REFERRER_UNSET:
+    case NS_PAGE_REFERRER_FULL:
+        return referer;
+    case NS_PAGE_REFERRER_SAME_ORIGIN:
+        if (same_origin) return referer;
+        break;
+    case NS_PAGE_REFERRER_ORIGIN_WHEN_CROSS:
+        if (same_origin) return referer;
+        G_GNUC_FALLTHROUGH;
+    case NS_PAGE_REFERRER_ORIGIN: {
+        g_free(referer);
+        g_autofree char *origin = ns_url_origin_from(top_url);
+        return origin ? g_strdup_printf("%s/", origin) : NULL;
+    }
+    case NS_PAGE_REFERRER_NONE:
+        break;
+    }
+    g_free(referer);
+    return NULL;
+}
+
 static char *
 ns_url_site_from(const char *url)
 {
@@ -1004,15 +1259,34 @@ ns_url_site_from(const char *url)
     g_autoptr(ns_url_parts) p = ns_url_parts_new(url);
     if (!p || !p->protocol || !p->hostname) return NULL;
     g_autofree char *lower = g_ascii_strdown(p->hostname, -1);
-    const psl_ctx_t *psl = psl_builtin();
-    const char *reg = psl ? psl_registrable_domain(psl, lower) : NULL;
-    const char *site_host = (reg && *reg) ? reg : p->hostname;
-    if (p->port && *p->port)
-        return g_strdup_printf("%s://%s:%s", p->protocol, site_host, p->port);
+    g_autofree char *rooted_site = NULL;
+    const char *site_host = p->hostname;
+    if (!g_hostname_is_ip_address(lower) && lower[0] != '[') {
+        gsize len = strlen(lower);
+        gboolean rooted = len > 1 && lower[len - 1] == '.';
+        if (rooted) lower[len - 1] = '\0';
+        const psl_ctx_t *psl = psl_builtin();
+        const char *reg = psl ? psl_registrable_domain(psl, lower) : NULL;
+        if (reg && *reg) {
+            if (rooted) rooted_site = g_strconcat(reg, ".", NULL);
+            site_host = rooted ? rooted_site : reg;
+        }
+    }
     return g_strdup_printf("%s://%s", p->protocol, site_host);
 }
 
-static gboolean
+char *
+ns_host_registrable_domain(const char *host)
+{
+    if (!host || !*host || host[0] == '[' || g_hostname_is_ip_address(host))
+        return NULL;
+    g_autofree char *lower = g_ascii_strdown(host, -1);
+    const psl_ctx_t *psl = psl_builtin();
+    const char *reg = psl ? psl_registrable_domain(psl, lower) : NULL;
+    return reg && *reg ? g_strdup(reg) : NULL;
+}
+
+gboolean
 ns_url_is_same_site(const char *a, const char *b)
 {
     if (!a || !b) return FALSE;
@@ -1038,22 +1312,7 @@ char *
 ns_url_host_from(const char *url)
 {
     if (!url) return NULL;
-
-    lxb_url_parser_t *parser = ns_url_parser_open();
-    if (!parser) return NULL;
-
-    lxb_url_t *u = ns_url_parse_with_host(parser, url);
-    char *out = NULL;
-    if (u) {
-        GString *s = g_string_new(NULL);
-        if (lxb_url_serialize_host(&u->host, ns_url_str_append_cb, s)
-            == LXB_STATUS_OK && s->len > 0)
-            out = g_string_free(s, FALSE);
-        else
-            g_string_free(s, TRUE);
-    }
-    ns_url_parser_close(parser);
-    return out;
+    return ns_rs_url_host(url, strlen(url));
 }
 
 void
@@ -1074,123 +1333,16 @@ ns_url_parts_free(ns_url_parts *parts)
     g_free(parts);
 }
 
-static char *
-ns_url_take_serialized(GString *s, lxb_status_t status)
-{
-    if (status != LXB_STATUS_OK) {
-        g_string_free(s, TRUE);
-        return g_strdup("");
-    }
-    return g_string_free(s, FALSE);
-}
-
-static ns_url_parts *
-ns_url_parts_new_depth(const char *url, int depth)
-{
-    if (!url) return NULL;
-
-    lxb_url_parser_t *parser = ns_url_parser_open();
-    if (!parser) return NULL;
-
-    lxb_url_t *u = lxb_url_parse(parser, NULL,
-                                 (const lxb_char_t *)url, strlen(url));
-    if (!u) {
-        ns_url_parser_close(parser);
-        return NULL;
-    }
-
-    ns_url_parts *p = g_new0(ns_url_parts, 1);
-
-    GString *s = g_string_new(NULL);
-    p->href = ns_url_take_serialized(s,
-        lxb_url_serialize(u, ns_url_str_append_cb, s, false));
-    if (!*p->href) {
-        g_free(p->href);
-        p->href = g_strdup(url);
-    }
-
-    s = g_string_new(NULL);
-    char *scheme = ns_url_take_serialized(s,
-        lxb_url_serialize_scheme(u, ns_url_str_append_cb, s));
-    p->protocol = *scheme ? g_strconcat(scheme, ":", NULL) : g_strdup("");
-    g_free(scheme);
-
-    if (u->host.type == LXB_URL_HOST_TYPE__UNDEF ||
-        u->host.type == LXB_URL_HOST_TYPE_EMPTY) {
-        p->hostname = g_strdup("");
-    } else {
-        s = g_string_new(NULL);
-        p->hostname = ns_url_take_serialized(s,
-            lxb_url_serialize_host(&u->host, ns_url_str_append_cb, s));
-    }
-
-    p->port = u->has_port ? g_strdup_printf("%u", (unsigned)u->port)
-                          : g_strdup("");
-
-    p->host = (*p->hostname && *p->port)
-        ? g_strconcat(p->hostname, ":", p->port, NULL)
-        : g_strdup(p->hostname);
-
-    gboolean tuple_origin = *p->hostname
-        && (strcmp(p->protocol, "http:") == 0
-            || strcmp(p->protocol, "https:") == 0
-            || strcmp(p->protocol, "ws:") == 0
-            || strcmp(p->protocol, "wss:") == 0
-            || strcmp(p->protocol, "ftp:") == 0);
-    p->origin = tuple_origin
-        ? g_strconcat(p->protocol, "//", p->host, NULL)
-        : g_strdup("null");
-
-    s = g_string_new(NULL);
-    p->pathname = ns_url_take_serialized(s,
-        lxb_url_serialize_path(&u->path, ns_url_str_append_cb, s));
-
-    if (depth == 0 && strcmp(p->protocol, "blob:") == 0 &&
-        p->pathname && *p->pathname) {
-        ns_url_parts *inner = ns_url_parts_new_depth(p->pathname, depth + 1);
-        if (inner) {
-            if (strcmp(inner->protocol, "http:") == 0 ||
-                strcmp(inner->protocol, "https:") == 0) {
-                g_free(p->origin);
-                p->origin = g_strdup(inner->origin);
-            }
-            ns_url_parts_free(inner);
-        }
-    }
-
-    if (u->query.length) {
-        s = g_string_new("?");
-        g_string_append_len(s, (const char *)u->query.data,
-                            (gssize)u->query.length);
-        p->search = g_string_free(s, FALSE);
-    } else {
-        p->search = g_strdup("");
-    }
-
-    if (u->fragment.length) {
-        s = g_string_new("#");
-        g_string_append_len(s, (const char *)u->fragment.data,
-                            (gssize)u->fragment.length);
-        p->hash = g_string_free(s, FALSE);
-    } else {
-        p->hash = g_strdup("");
-    }
-
-    p->username = u->username.length
-        ? g_strndup((const char *)u->username.data, u->username.length)
-        : g_strdup("");
-    p->password = u->password.length
-        ? g_strndup((const char *)u->password.data, u->password.length)
-        : g_strdup("");
-
-    ns_url_parser_close(parser);
-    return p;
-}
-
 ns_url_parts *
 ns_url_parts_new(const char *url)
 {
-    return ns_url_parts_new_depth(url, 0);
+    if (!url) return NULL;
+    ns_url_parts *p = g_new0(ns_url_parts, 1);
+    if (!ns_rs_url_parts(url, strlen(url), p)) {
+        g_free(p);
+        return NULL;
+    }
+    return p;
 }
 
 gboolean
@@ -1212,11 +1364,7 @@ ns_net_hsts_should_upgrade(const char *host)
     char *path = ns_net_hsts_curl_path();
     if (!path) return FALSE;
     g_mutex_lock(&g_hsts_lock);
-    gint64 mtime = file_mtime_us(path);
-    if (!g_hsts_cache || mtime != g_hsts_cache_mtime_us) {
-        ns_hsts_cache_reload_locked(path);
-        g_hsts_cache_mtime_us = mtime;
-    }
+    ns_hsts_sync_locked(path);
     char *lower = g_ascii_strdown(host, -1);
     for (gsize ln = strlen(lower); ln > 0 && lower[ln - 1] == '.'; ln--)
         lower[ln - 1] = '\0';
@@ -1226,7 +1374,7 @@ ns_net_hsts_should_upgrade(const char *host)
     return hit;
 }
 
-char *
+static char *
 ns_net_hsts_upgrade(const char *url)
 {
     if (!url) return NULL;
@@ -1291,27 +1439,16 @@ ns_user_agent_has_client_hints(const char *user_agent)
            !strstr(user_agent, "Ladybird/");
 }
 
-static gboolean
-ns_host_is_loopback(const char *host)
-{
-    return g_ascii_strcasecmp(host, "localhost") == 0 ||
-           g_str_has_suffix(host, ".localhost") ||
-           strcmp(host, "127.0.0.1") == 0 ||
-           strcmp(host, "::1") == 0 ||
-           strcmp(host, "[::1]") == 0;
-}
-
 char *
 ns_net_https_first_upgrade(const char *url)
 {
     const ns_config *cfg = ns_config_get();
     if (!cfg || !cfg->https_first) return NULL;
     if (!url || !g_str_has_prefix(url, "http://")) return NULL;
-    char *host = ns_url_host_from(url);
-    if (!host) return NULL;
-    gboolean loopback = ns_host_is_loopback(host);
-    g_free(host);
-    if (loopback) return NULL;
+    g_autoptr(ns_url_parts) parts = ns_url_parts_new(url);
+    if (!parts || !parts->hostname || !*parts->hostname) return NULL;
+    if (parts->port && *parts->port) return NULL;
+    if (ns_host_is_loopback(parts->hostname)) return NULL;
     return g_strconcat("https://", url + 7, NULL);
 }
 
@@ -1334,45 +1471,19 @@ static const char *
 ns_net_cookie_dir(void)
 {
     if (g_cookie_dir) return g_cookie_dir;
-    if (ns_net_is_private()) {
-        const char *root = ns_net_private_root();
-        g_cookie_dir = g_build_filename(root ? root : g_get_tmp_dir(),
-                                        "cookies", NULL);
-    } else {
-        const char *config = g_get_user_config_dir();
-        g_cookie_dir = g_build_filename(config, NS_APP_DIR_NAME, "cookies",
-                                        NULL);
-    }
+    g_cookie_dir = g_build_filename(g_get_user_config_dir(), NS_APP_DIR_NAME,
+                                    "cookies", NULL);
     g_mkdir_with_parents(g_cookie_dir, 0700);
     return g_cookie_dir;
 }
 
 static void
-ns_net_empty_dir(const char *dir)
-{
-    if (!dir) return;
-    GDir *d = g_dir_open(dir, 0, NULL);
-    if (!d) return;
-    const char *name;
-    while ((name = g_dir_read_name(d))) {
-        char *child = g_build_filename(dir, name, NULL);
-        if (g_file_test(child, G_FILE_TEST_IS_DIR) &&
-            !g_file_test(child, G_FILE_TEST_IS_SYMLINK))
-            ns_rmrf(child);
-        else
-            g_unlink(child);
-        g_free(child);
-    }
-    g_dir_close(d);
-}
-
-void
 ns_net_cookies_clear(void)
 {
-    ns_net_empty_dir(ns_net_cookie_dir());
+    ns_cookie_store_clear();
 }
 
-void
+static void
 ns_net_site_storage_clear(void)
 {
     char *base = g_build_filename(g_get_user_data_dir(), NS_APP_DIR_NAME, NULL);
@@ -1386,365 +1497,90 @@ ns_net_site_storage_clear(void)
 }
 
 static char *
-ns_net_cookie_path_for_partition(const char *top_origin)
+ns_cookie_js_partition(const char *url, const char *top_url)
 {
-    const char *dir = ns_net_cookie_dir();
-    const char *key = (top_origin && *top_origin) ? top_origin : "default";
-    char *digest = g_compute_checksum_for_string(G_CHECKSUM_SHA256, key, -1);
-    char short_hex[33];
-    g_strlcpy(short_hex, digest, sizeof(short_hex));
-    g_free(digest);
-    char *fname = g_strdup_printf("%s.txt", short_hex);
-    char *path = g_build_filename(dir, fname, NULL);
-    g_free(fname);
-    return path;
-}
-
-/* JS-set (document.cookie) cookies are persisted to a sibling ".js.txt" file
- * that curl reads as an additional CURLOPT_COOKIEFILE source but never writes
- * back to. This keeps them from being clobbered when a concurrent request's
- * curl handle flushes its own (older) in-memory jar to the main cookie file. */
-static char *
-ns_net_cookie_js_path_for_partition(const char *top_origin)
-{
-    const char *dir = ns_net_cookie_dir();
-    const char *key = (top_origin && *top_origin) ? top_origin : "default";
-    char *digest = g_compute_checksum_for_string(G_CHECKSUM_SHA256, key, -1);
-    char short_hex[33];
-    g_strlcpy(short_hex, digest, sizeof(short_hex));
-    g_free(digest);
-    char *fname = g_strdup_printf("%s.js.txt", short_hex);
-    char *path = g_build_filename(dir, fname, NULL);
-    g_free(fname);
-    return path;
-}
-
-static char *
-ns_cookie_collect(const char *url, gboolean include_httponly)
-{
-    if (!url || !*url) return NULL;
-    g_autoptr(ns_url_parts) parts = ns_url_parts_new(url);
-    if (!parts || !parts->hostname || !*parts->hostname) return NULL;
-    const char *host = parts->hostname;
-    const char *path = (parts->pathname && *parts->pathname)
-                       ? parts->pathname : "/";
-    gboolean is_https = parts->protocol &&
-                        g_ascii_strcasecmp(parts->protocol, "https:") == 0;
-
-    g_autofree char *site = ns_url_site_from(url);
-    if (!site || !*site) return NULL;
-    g_autofree char *jar_path = ns_net_cookie_path_for_partition(site);
-    g_autofree char *js_path  = ns_net_cookie_js_path_for_partition(site);
-
-    gint64 now = g_get_real_time() / G_USEC_PER_SEC;
-    gsize hl = strlen(host);
-    GPtrArray *order = g_ptr_array_new_with_free_func(g_free);
-    GHashTable *vals = g_hash_table_new_full(g_str_hash, g_str_equal,
-                                             g_free, g_free);
-
-    for (int pass = 0; pass < 2; pass++) {
-        const char *fp = pass == 0 ? jar_path : js_path;
-        char *contents = NULL;
-        if (!fp || !g_file_get_contents(fp, &contents, NULL, NULL)) {
-            g_free(contents);
-            continue;
-        }
-        char **lines = g_strsplit(contents, "\n", -1);
-        for (int i = 0; lines[i]; i++) {
-            char *line = g_strchomp(lines[i]);
-            if (!*line) continue;
-            if (line[0] == '#') {
-                if (include_httponly && g_str_has_prefix(line, "#HttpOnly_"))
-                    line += strlen("#HttpOnly_");
-                else
-                    continue;
-            }
-            char **f = g_strsplit(line, "\t", 7);
-            int nf = 0;
-            while (f[nf]) nf++;
-            if (nf < 7) { g_strfreev(f); continue; }
-            const char *cdomain = f[0];
-            const char *cpath   = f[2];
-            gboolean csecure = g_ascii_strcasecmp(f[3], "TRUE") == 0;
-            gint64 cexpiry = g_ascii_strtoll(f[4], NULL, 10);
-            const char *cname = f[5];
-            const char *cval  = f[6];
-
-            gboolean match;
-            if (cdomain[0] == '.') {
-                gsize dl = strlen(cdomain);
-                match = (hl >= dl &&
-                         g_ascii_strcasecmp(host + hl - dl, cdomain) == 0) ||
-                        g_ascii_strcasecmp(host, cdomain + 1) == 0;
-            } else {
-                match = g_ascii_strcasecmp(host, cdomain) == 0;
-            }
-            if (match && cpath && *cpath) {
-                gsize cl = strlen(cpath);
-                if (!g_str_has_prefix(path, cpath))
-                    match = FALSE;
-                else if (path[cl] != '\0' && path[cl] != '/' &&
-                         cpath[cl - 1] != '/')
-                    match = FALSE;
-            }
-            if (match && csecure && !is_https) match = FALSE;
-            if (match && cexpiry != 0 && cexpiry < now) match = FALSE;
-            if (match && cname && *cname) {
-                if (!g_hash_table_contains(vals, cname))
-                    g_ptr_array_add(order, g_strdup(cname));
-                g_hash_table_replace(vals, g_strdup(cname),
-                                     g_strdup(cval ? cval : ""));
-            }
-            g_strfreev(f);
-        }
-        g_strfreev(lines);
-        g_free(contents);
-    }
-
-    GString *out = g_string_new(NULL);
-    for (guint i = 0; i < order->len; i++) {
-        const char *nm = g_ptr_array_index(order, i);
-        const char *vv = g_hash_table_lookup(vals, nm);
-        if (out->len) g_string_append(out, "; ");
-        g_string_append(out, nm);
-        g_string_append_c(out, '=');
-        g_string_append(out, vv ? vv : "");
-    }
-    g_ptr_array_free(order, TRUE);
-    g_hash_table_destroy(vals);
-    if (out->len == 0) return g_string_free(out, TRUE), NULL;
-    return g_string_free(out, FALSE);
-}
-
-char *
-ns_net_cookies_for_js(const char *url)
-{
-    return ns_cookie_collect(url, FALSE);
-}
-
-char *
-ns_net_cookies_for_request(const char *url)
-{
-    return ns_cookie_collect(url, TRUE);
-}
-
-static void
-ns_cookie_store_impl(const char *url, const char *cookie, gboolean from_http)
-{
-    if (!url || !*url || !cookie) return;
-    if (!g_str_has_prefix(url, "http://") && !g_str_has_prefix(url, "https://"))
-        return;
-    for (const char *c = cookie; *c; c++)
-        if ((unsigned char)*c < 0x20) return;
-    g_autoptr(ns_url_parts) parts = ns_url_parts_new(url);
-    if (!parts || !parts->hostname || !*parts->hostname) return;
-
-    const char *semi = strchr(cookie, ';');
-    const char *pair_end = semi ? semi : cookie + strlen(cookie);
-    const char *eq = memchr(cookie, '=', (gsize)(pair_end - cookie));
-    if (!eq || eq == cookie) return;
-    const char *name = cookie;
-    gsize name_len = (gsize)(eq - cookie);
-    const char *value = eq + 1;
-    gsize value_len = (gsize)(pair_end - value);
-    while (name_len && (name[0] == ' ' || name[0] == '\t')) { name++; name_len--; }
-    while (name_len && (name[name_len - 1] == ' ' || name[name_len - 1] == '\t'))
-        name_len--;
-    while (value_len && (value[0] == ' ' || value[0] == '\t')) { value++; value_len--; }
-    while (value_len && (value[value_len - 1] == ' ' || value[value_len - 1] == '\t'))
-        value_len--;
-    if (name_len == 0) return;
-
-    char *domain_attr = NULL, *path_attr = NULL;
-    gboolean secure = FALSE, has_expiry = FALSE, expired = FALSE;
-    gboolean httponly = FALSE;
-    gint64 now = g_get_real_time() / G_USEC_PER_SEC;
-    gint64 expiry = 0;
-    for (const char *p = semi; p && *p; ) {
-        while (*p == ';' || *p == ' ' || *p == '\t') p++;
-        if (!*p) break;
-        const char *e = strchr(p, ';');
-        gsize alen = e ? (gsize)(e - p) : strlen(p);
-        while (alen && (p[alen - 1] == ' ' || p[alen - 1] == '\t')) alen--;
-        const char *aeq = memchr(p, '=', alen);
-        gsize klen = aeq ? (gsize)(aeq - p) : alen;
-        const char *av = aeq ? aeq + 1 : NULL;
-        gsize avlen = aeq ? (gsize)(p + alen - av) : 0;
-        while (avlen && (av[0] == ' ' || av[0] == '\t')) { av++; avlen--; }
-        if (klen == 6 && g_ascii_strncasecmp(p, "secure", 6) == 0) {
-            secure = TRUE;
-        } else if (klen == 8 && g_ascii_strncasecmp(p, "httponly", 8) == 0) {
-            httponly = TRUE;
-        } else if (klen == 7 && g_ascii_strncasecmp(p, "max-age", 7) == 0 && aeq) {
-            g_autofree char *tmp = g_strndup(av, avlen);
-            char *end = NULL;
-            gint64 ma = g_ascii_strtoll(tmp, &end, 10);
-            if (end != tmp) {
-                has_expiry = TRUE;
-                expired = ma <= 0;
-                if (ma > 0) expiry = now + ma;
-            }
-        } else if (klen == 7 && g_ascii_strncasecmp(p, "expires", 7) == 0 && aeq &&
-                   !has_expiry) {
-            g_autofree char *tmp = g_strndup(av, avlen);
-            time_t t = curl_getdate(tmp, NULL);
-            if (t != (time_t)-1) {
-                has_expiry = TRUE;
-                expiry = (gint64)t;
-                if (expiry <= now) expired = TRUE;
-            }
-        } else if (klen == 6 && g_ascii_strncasecmp(p, "domain", 6) == 0 && aeq) {
-            g_free(domain_attr);
-            domain_attr = g_strndup(av, avlen);
-        } else if (klen == 4 && g_ascii_strncasecmp(p, "path", 4) == 0 && aeq) {
-            g_free(path_attr);
-            path_attr = g_strndup(av, avlen);
-        }
-        if (!e) break;
-        p = e + 1;
-    }
-
-    gboolean is_https = parts->protocol &&
-                        g_ascii_strcasecmp(parts->protocol, "https:") == 0;
-    if (secure && !is_https) { g_free(domain_attr); g_free(path_attr); return; }
-
-    if (name_len >= 9 && g_ascii_strncasecmp(name, "__Secure-", 9) == 0 &&
-        !(secure && is_https)) {
-        g_free(domain_attr); g_free(path_attr); return;
-    }
-    if (name_len >= 7 && g_ascii_strncasecmp(name, "__Host-", 7) == 0 &&
-        (!secure || !is_https || (domain_attr && *domain_attr) ||
-         (path_attr && *path_attr && strcmp(path_attr, "/") != 0))) {
-        g_free(domain_attr); g_free(path_attr); return;
-    }
-
-    const char *host = parts->hostname;
-    char *file_domain;
-    const char *tail;
-    if (domain_attr && *domain_attr) {
-        const char *d = domain_attr[0] == '.' ? domain_attr + 1 : domain_attr;
-        gsize dl = strlen(d), hl = strlen(host);
-        gboolean ok = g_ascii_strcasecmp(host, d) == 0 ||
-                      (hl > dl && host[hl - dl - 1] == '.' &&
-                       g_ascii_strcasecmp(host + hl - dl, d) == 0);
-        if (!ok || !dl) { g_free(domain_attr); g_free(path_attr); return; }
-        g_autofree char *d_lower = g_ascii_strdown(d, -1);
-        const psl_ctx_t *psl = psl_builtin();
-        if (psl && psl_is_public_suffix(psl, d_lower)) {
-            g_free(domain_attr); g_free(path_attr); return;
-        }
-        file_domain = g_strconcat(".", d, NULL);
-        tail = "TRUE";
-    } else {
-        file_domain = g_strdup(host);
-        tail = "FALSE";
-    }
-    g_autofree char *default_path = NULL;
-    const char *path;
-    if (path_attr && path_attr[0] == '/') {
-        path = path_attr;
-    } else {
-        const char *request_path = parts->pathname;
-        const char *last_slash = request_path ? strrchr(request_path, '/') : NULL;
-        default_path = !last_slash || last_slash == request_path
-            ? g_strdup("/")
-            : g_strndup(request_path, (gsize)(last_slash - request_path));
-        path = default_path;
-    }
-
-    g_autofree char *site = ns_url_site_from(url);
-    if (!site || !*site) {
-        g_free(file_domain); g_free(domain_attr); g_free(path_attr);
-        return;
-    }
-    g_autofree char *jar_path = from_http
-        ? ns_net_cookie_path_for_partition(site)
-        : ns_net_cookie_js_path_for_partition(site);
-    g_autofree char *name_dup = g_strndup(name, name_len);
-
-    char *contents = NULL;
-    g_file_get_contents(jar_path, &contents, NULL, NULL);
-    GString *out = g_string_new(NULL);
-    gboolean blocked_httponly = FALSE;
-    if (contents) {
-        char **lines = g_strsplit(contents, "\n", -1);
-        for (int i = 0; lines[i]; i++) {
-            char *line = lines[i];
-            if (!*line) continue;
-            if (line[0] == '#') {
-                gboolean drop = FALSE;
-                if (g_str_has_prefix(line, "#HttpOnly_")) {
-                    char **hf = g_strsplit(line + 10, "\t", 7);
-                    int hn = 0;
-                    while (hf[hn]) hn++;
-                    gboolean match = hn >= 7 &&
-                        g_ascii_strcasecmp(hf[0], file_domain) == 0 &&
-                        strcmp(hf[2], path) == 0 &&
-                        strcmp(hf[5], name_dup) == 0;
-                    g_strfreev(hf);
-                    if (match) {
-                        if (from_http) drop = TRUE;
-                        else blocked_httponly = TRUE;
-                    }
-                }
-                if (!drop) {
-                    g_string_append(out, line);
-                    g_string_append_c(out, '\n');
-                }
-                continue;
-            }
-            char **f = g_strsplit(line, "\t", 7);
-            int nf = 0;
-            while (f[nf]) nf++;
-            if (nf < 7) { g_strfreev(f); continue; }
-            gint64 cexp = g_ascii_strtoll(f[4], NULL, 10);
-            gboolean dup = g_ascii_strcasecmp(f[0], file_domain) == 0 &&
-                           strcmp(f[2], path) == 0 &&
-                           strcmp(f[5], name_dup) == 0;
-            gboolean dead = cexp != 0 && cexp < now;
-            if (!dup && !dead) {
-                g_string_append(out, line);
-                g_string_append_c(out, '\n');
-            }
-            g_strfreev(f);
-        }
-        g_strfreev(lines);
-        g_free(contents);
-    }
-    if (!expired && !blocked_httponly) {
-        g_autofree char *vdup = g_strndup(value, value_len);
-        g_string_append_printf(out,
-            "%s%s\t%s\t%s\t%s\t%" G_GINT64_FORMAT "\t%s\t%s\n",
-            (from_http && httponly) ? "#HttpOnly_" : "",
-            file_domain, tail, path, secure ? "TRUE" : "FALSE",
-            expiry, name_dup, vdup);
-    }
-    if (g_file_set_contents(jar_path, out->str, out->len, NULL))
-        g_chmod(jar_path, 0600);
-    g_string_free(out, TRUE);
-    g_free(file_domain);
-    g_free(domain_attr);
-    g_free(path_attr);
-}
-
-void
-ns_net_cookie_store_from_js(const char *url, const char *cookie)
-{
-    ns_cookie_store_impl(url, cookie, FALSE);
-}
-
-void
-ns_net_store_set_cookie(const char *url, const char *set_cookie_value)
-{
-    ns_cookie_store_impl(url, set_cookie_value, TRUE);
-}
-
-static const char *
-ns_net_altsvc_path(void)
-{
-    if (ns_net_is_private())
+    if (!ns_url_is_http_or_https(url))
         return NULL;
-    return ns_net_data_path(&g_altsvc_path, "altsvc.txt");
+    if (!top_url || !*top_url || ns_url_is_same_site(url, top_url))
+        return ns_url_site_from(url);
+    const ns_config *cfg = ns_config_get();
+    ns_cookie_policy policy = cfg ? cfg->cookie_policy : NS_COOKIE_FIRST_PARTY;
+    if (policy != NS_COOKIE_ALWAYS)
+        return NULL;
+    return ns_url_site_from(top_url);
+}
+
+char *
+ns_net_cookies_for_js(const char *url, const char *top_url)
+{
+    g_autofree char *site = ns_cookie_js_partition(url, top_url);
+    if (!site || !*site) return NULL;
+    return ns_cookie_store_header(site, url, 0, FALSE);
+}
+
+char *
+ns_net_cookies_json_for_js(const char *url, const char *top_url)
+{
+    g_autofree char *site = ns_cookie_js_partition(url, top_url);
+    if (!site || !*site) return g_strdup("[]");
+    return ns_cookie_store_visible_json(site, url);
+}
+
+char *
+ns_net_cookies_json_for_webdriver(const char *url)
+{
+    g_autofree char *site = ns_cookie_js_partition(url, NULL);
+    if (!site || !*site) return g_strdup("[]");
+    return ns_cookie_store_matching_json(site, url, TRUE);
+}
+
+gboolean
+ns_net_cookie_set_for_webdriver(const char *url, const char *set_cookie)
+{
+    g_autofree char *site = ns_cookie_js_partition(url, NULL);
+    if (!site || !*site || !set_cookie) return FALSE;
+    return ns_cookie_store_set(site, url, set_cookie, TRUE);
+}
+
+void
+ns_net_curl_apply_cookies(void *curl_handle, const char *url,
+                          const char *origin, const char *top_url)
+{
+    CURL *curl = curl_handle;
+    g_autofree char *http_url = NULL;
+    if (url && g_str_has_prefix(url, "wss://"))
+        url = http_url = g_strconcat("https://", url + 6, NULL);
+    else if (url && g_str_has_prefix(url, "ws://"))
+        url = http_url = g_strconcat("http://", url + 5, NULL);
+    const ns_config *cfg = ns_config_get();
+    ns_cookie_policy policy = cfg ? cfg->cookie_policy : NS_COOKIE_FIRST_PARTY;
+    if (!curl || !url || !origin || !*origin || policy == NS_COOKIE_NEVER ||
+        !ns_url_is_http_or_https(origin))
+        return;
+    const char *top = top_url && ns_url_is_http_or_https(top_url) ? top_url
+                                                                 : origin;
+    if (policy == NS_COOKIE_FIRST_PARTY && !ns_url_is_same_site(url, top))
+        return;
+    g_autofree char *site = ns_url_site_from(top);
+    g_autofree char *top_origin = ns_url_origin_from(top);
+    const char *partition_key = (site && *site) ? site
+                              : (top_origin ? top_origin : "");
+    if (!*partition_key) return;
+    int samesite_cross = ns_url_is_same_site(url, origin) &&
+                         ns_url_is_same_site(url, top) ? 0 : 2;
+    g_autofree char *cookie = ns_cookie_store_header(partition_key, url,
+                                                     samesite_cross, TRUE);
+    if (cookie && *cookie)
+        curl_easy_setopt(curl, CURLOPT_COOKIE, cookie);
+}
+
+void
+ns_net_cookie_store_from_js(const char *url, const char *top_url,
+                            const char *cookie)
+{
+    g_autofree char *site = ns_cookie_js_partition(url, top_url);
+    if (!site || !*site) return;
+    ns_cookie_store_set(site, url, cookie, FALSE);
 }
 
 static long
@@ -1766,6 +1602,14 @@ ns_net_http_version(void)
 #endif
 }
 
+static const char *
+ns_net_altsvc_path(void)
+{
+    if (ns_net_is_private() || ns_net_http_version() == CURL_HTTP_VERSION_2TLS)
+        return NULL;
+    return ns_net_data_path(&g_altsvc_path, "altsvc.txt");
+}
+
 #define NS_NET_DOMAIN ns_net_error_quark()
 
 static GQuark
@@ -1784,9 +1628,14 @@ ns_xferinfo_cb(void *clientp, curl_off_t dltotal, curl_off_t dlnow,
     return (c && g_cancellable_is_cancelled(c)) ? 1 : 0;
 }
 
-static char *
+extern const char *ns_app_self_exe(void);
+
+char *
 ns_net_exe_dir(void)
 {
+    const char *self = ns_app_self_exe();
+    if (self && *self)
+        return g_path_get_dirname(self);
 #ifdef G_OS_WIN32
     DWORD cap = MAX_PATH;
     wchar_t *buf = g_new(wchar_t, cap);
@@ -1984,45 +1833,24 @@ ns_net_init(void)
     ns_net_resolve_ca_bundle();
     curl_global_init(CURL_GLOBAL_DEFAULT);
     curl_version_info_data *vi = curl_version_info(CURLVERSION_NOW);
-    g_has_http3 = vi && (vi->features & CURL_VERSION_HTTP3) != 0;
 
     unsigned ossl_major = 0, ossl_minor = 0;
     if (vi && vi->ssl_version &&
         sscanf(vi->ssl_version, "OpenSSL/%u.%u", &ossl_major, &ossl_minor) == 2 &&
         (ossl_major > 3 || (ossl_major == 3 && ossl_minor >= 5)))
-        g_ec_curves = "X25519MLKEM768:X25519:P-256:P-384";
+        g_ec_curves = "*X25519MLKEM768:*X25519:P-256:P-384";
 
-    GString *enc = g_string_new(NULL);
-    if (vi && (vi->features & CURL_VERSION_LIBZ) != 0)
-        g_string_append(enc, "gzip, deflate");
-#ifdef CURL_VERSION_BROTLI
-    if (vi && (vi->features & CURL_VERSION_BROTLI) != 0) {
-        if (enc->len) g_string_append(enc, ", ");
-        g_string_append(enc, "br");
-    }
-#endif
-#ifdef CURL_VERSION_ZSTD
-    if (vi && (vi->features & CURL_VERSION_ZSTD) != 0) {
-        if (enc->len) g_string_append(enc, ", ");
-        g_string_append(enc, "zstd");
-    }
-#endif
+    for (const char *const *proto = vi ? vi->protocols : NULL; proto && *proto; proto++)
+        if (g_ascii_strcasecmp(*proto, "ftp") == 0)
+            g_request_protocols = "http,https,ftp";
+
     g_free(g_accept_encoding);
-    g_accept_encoding = g_string_free(enc, FALSE);
+    g_accept_encoding = g_strdup(ns_content_decode_accept_encoding());
 
     g_share = curl_share_init();
     if (g_share) {
         curl_share_setopt(g_share, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
         curl_share_setopt(g_share, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION);
-#ifdef CURL_LOCK_DATA_CONNECT
-        curl_share_setopt(g_share, CURLSHOPT_SHARE, CURL_LOCK_DATA_CONNECT);
-#endif
-#ifdef CURL_LOCK_DATA_PSL
-        curl_share_setopt(g_share, CURLSHOPT_SHARE, CURL_LOCK_DATA_PSL);
-#endif
-#ifdef CURL_LOCK_DATA_HSTS
-        curl_share_setopt(g_share, CURLSHOPT_SHARE, CURL_LOCK_DATA_HSTS);
-#endif
         curl_share_setopt(g_share, CURLSHOPT_LOCKFUNC,   ns_share_lock);
         curl_share_setopt(g_share, CURLSHOPT_UNLOCKFUNC, ns_share_unlock);
     }
@@ -2031,7 +1859,10 @@ ns_net_init(void)
 
     ns_net_hsts_curl_path();
     ns_net_altsvc_path();
-    ns_net_cookie_dir();
+    if (ns_net_is_private())
+        ns_cookie_store_init(NULL, TRUE);
+    else
+        ns_cookie_store_init(ns_net_cookie_dir(), FALSE);
 }
 
 gboolean
@@ -2081,7 +1912,6 @@ ns_net_shutdown(void)
     ns_net_multi_shutdown();
     if (!ns_net_drain(3000))
         return;
-    ns_net_backend_shutdown();
     if (g_conn_stats) {
         g_hash_table_destroy(g_conn_stats);
         g_conn_stats = NULL;
@@ -2092,17 +1922,17 @@ ns_net_shutdown(void)
     g_accept_encoding = NULL;
     g_free(g_proxy_override);
     g_proxy_override = NULL;
+    ns_cookie_store_shutdown();
     g_free(g_cookie_dir);
     g_cookie_dir = NULL;
+    g_mutex_lock(&g_hsts_lock);
+    if (g_hsts_dirty && g_hsts_cache && g_hsts_curl_path)
+        ns_hsts_save_locked(g_hsts_curl_path);
+    g_mutex_unlock(&g_hsts_lock);
     g_free(g_hsts_curl_path);
     g_hsts_curl_path = NULL;
     g_free(g_altsvc_path);
     g_altsvc_path = NULL;
-    if (g_private_root) {
-        ns_rmrf(g_private_root);
-        g_free(g_private_root);
-        g_private_root = NULL;
-    }
     g_free(g_ca_bundle);
     g_ca_bundle = NULL;
     if (g_hsts_cache) {
@@ -2255,49 +2085,383 @@ ns_net_apply_curl_proxy(void *curl_handle, const char *url)
         curl_easy_setopt(curl, CURLOPT_NOPROXY, no_proxy);
 }
 
-const char *
-ns_net_proxy_override(void)
+static GMutex g_address_space_lock;
+static GHashTable *g_address_space_by_origin;
+
+static ns_address_space
+ns_address_space_of_inet(GInetAddress *addr)
 {
-    return g_proxy_override;
+    if (!addr) return NS_ADDRESS_SPACE_UNKNOWN;
+    if (g_inet_address_get_is_loopback(addr) || g_inet_address_get_is_any(addr))
+        return NS_ADDRESS_SPACE_LOCAL;
+    if (g_inet_address_get_is_site_local(addr) ||
+        g_inet_address_get_is_link_local(addr))
+        return NS_ADDRESS_SPACE_PRIVATE;
+    const guint8 *bytes = g_inet_address_to_bytes(addr);
+    if (g_inet_address_get_family(addr) == G_SOCKET_FAMILY_IPV6) {
+        static const guint8 v4_mapped_prefix[12] =
+            { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
+        if (memcmp(bytes, v4_mapped_prefix, sizeof v4_mapped_prefix) == 0) {
+            g_autoptr(GInetAddress) v4 =
+                g_inet_address_new_from_bytes(bytes + 12, G_SOCKET_FAMILY_IPV4);
+            return ns_address_space_of_inet(v4);
+        }
+        if ((bytes[0] & 0xfe) == 0xfc) return NS_ADDRESS_SPACE_PRIVATE;
+        return NS_ADDRESS_SPACE_PUBLIC;
+    }
+    if (bytes[0] == 0) return NS_ADDRESS_SPACE_LOCAL;
+    if (bytes[0] == 100 && (bytes[1] & 0xc0) == 64)
+        return NS_ADDRESS_SPACE_PRIVATE;
+    return NS_ADDRESS_SPACE_PUBLIC;
 }
 
-const char *
-ns_net_http_proxy(void)
+static ns_address_space
+ns_address_space_of_ip_string(const char *ip)
 {
-    const ns_config *cfg = ns_config_get();
-    return cfg ? cfg->http_proxy : NULL;
+    if (!ip || !*ip) return NS_ADDRESS_SPACE_UNKNOWN;
+    g_autofree char *bare = g_strdup(ip);
+    size_t n = strlen(bare);
+    if (n >= 2 && bare[0] == '[' && bare[n - 1] == ']') {
+        bare[n - 1] = '\0';
+        memmove(bare, bare + 1, n - 1);
+    }
+    char *zone = strchr(bare, '%');
+    if (zone) *zone = '\0';
+    g_autoptr(GInetAddress) addr = g_inet_address_new_from_string(bare);
+    return addr ? ns_address_space_of_inet(addr) : NS_ADDRESS_SPACE_UNKNOWN;
 }
 
-const char *
-ns_net_https_proxy(void)
+static gboolean
+ns_net_error_is_name_resolution(const char *error)
 {
-    const ns_config *cfg = ns_config_get();
-    return cfg ? cfg->https_proxy : NULL;
-}
-
-const char *
-ns_net_no_proxy(void)
-{
-    const ns_config *cfg = ns_config_get();
-    return cfg ? cfg->no_proxy : NULL;
-}
-
-const char *
-ns_net_ca_bundle_path(void)
-{
-    return g_ca_bundle;
-}
-
-const char *
-ns_net_ec_curves(void)
-{
-    return g_ec_curves;
+    if (!error) return FALSE;
+    g_autofree char *low = g_ascii_strdown(error, -1);
+    return strstr(low, "resolve") != NULL;
 }
 
 gboolean
-ns_net_aborting(void)
+ns_net_http_fallback_needs_consent(const char *url, const char *https_error)
 {
-    return g_atomic_int_get(&g_net_aborting) != 0;
+    if (!url || !g_str_has_prefix(url, "http://")) return FALSE;
+    if (ns_net_error_is_name_resolution(https_error)) return FALSE;
+    g_autofree char *host = ns_url_host_from(url);
+    if (!host || !strchr(host, '.')) return FALSE;
+    if (g_str_has_suffix(host, ".local") || g_str_has_suffix(host, ".internal"))
+        return FALSE;
+    ns_address_space space = ns_address_space_of_ip_string(host);
+    return space == NS_ADDRESS_SPACE_UNKNOWN || space == NS_ADDRESS_SPACE_PUBLIC;
+}
+
+static ns_address_space
+ns_address_space_of_sockaddr(const struct sockaddr *sa, gsize len)
+{
+    g_autoptr(GSocketAddress) gsa =
+        g_socket_address_new_from_native((gpointer)sa, len);
+    if (!gsa || !G_IS_INET_SOCKET_ADDRESS(gsa)) return NS_ADDRESS_SPACE_UNKNOWN;
+    return ns_address_space_of_inet(
+        g_inet_socket_address_get_address(G_INET_SOCKET_ADDRESS(gsa)));
+}
+
+static gboolean
+ns_host_name_is_private(const char *host)
+{
+    static const char *const suffixes[] = {
+        ".local", ".localdomain", ".internal", ".home.arpa", ".lan",
+        ".intranet", ".corp", ".home", ".private", NULL,
+    };
+    g_autofree char *lower = g_ascii_strdown(host, -1);
+    for (int i = 0; suffixes[i]; i++)
+        if (g_str_has_suffix(lower, suffixes[i])) return TRUE;
+    return strchr(lower, '.') == NULL;
+}
+
+static ns_address_space
+ns_address_space_of_opaque_document(const char *document_url)
+{
+    if (g_ascii_strncasecmp(document_url, "file:", 5) == 0)
+        return NS_ADDRESS_SPACE_LOCAL;
+    if (ns_net_url_is_chrome_page(document_url))
+        return NS_ADDRESS_SPACE_UNKNOWN;
+    return NS_ADDRESS_SPACE_PUBLIC;
+}
+
+static ns_address_space
+ns_address_space_of_document(const char *document_url)
+{
+    g_autofree char *origin = ns_url_origin_from(document_url);
+    if (!origin || !*origin || strcmp(origin, "null") == 0)
+        return ns_address_space_of_opaque_document(document_url);
+    g_mutex_lock(&g_address_space_lock);
+    gpointer seen = g_address_space_by_origin
+        ? g_hash_table_lookup(g_address_space_by_origin, origin) : NULL;
+    g_mutex_unlock(&g_address_space_lock);
+    if (seen) return (ns_address_space)(GPOINTER_TO_INT(seen) - 1);
+    g_autofree char *host = ns_url_host_from(document_url);
+    if (!host || !*host) return NS_ADDRESS_SPACE_UNKNOWN;
+    if (ns_host_is_loopback(host)) return NS_ADDRESS_SPACE_LOCAL;
+    ns_address_space literal = ns_address_space_of_ip_string(host);
+    if (literal != NS_ADDRESS_SPACE_UNKNOWN) return literal;
+    return ns_host_name_is_private(host) ? NS_ADDRESS_SPACE_PRIVATE
+                                         : NS_ADDRESS_SPACE_PUBLIC;
+}
+
+static void
+ns_net_record_address_space(const char *url, const char *remote_ip)
+{
+    ns_address_space space = ns_address_space_of_ip_string(remote_ip);
+    if (space == NS_ADDRESS_SPACE_UNKNOWN) return;
+    char *origin = ns_url_origin_from(url);
+    if (!origin || !*origin) {
+        g_free(origin);
+        return;
+    }
+    g_mutex_lock(&g_address_space_lock);
+    if (!g_address_space_by_origin)
+        g_address_space_by_origin =
+            g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    gpointer seen = g_hash_table_lookup(g_address_space_by_origin, origin);
+    if (seen && (int)space >= GPOINTER_TO_INT(seen) - 1)
+        g_free(origin);
+    else
+        g_hash_table_replace(g_address_space_by_origin, origin,
+                             GINT_TO_POINTER((int)space + 1));
+    g_mutex_unlock(&g_address_space_lock);
+}
+
+static gboolean
+ns_host_in_no_proxy_list(const char *host, const char *list)
+{
+    if (!host || !list || !*list) return FALSE;
+    g_auto(GStrv) entries = g_strsplit(list, ",", -1);
+    for (char **e = entries; *e; e++) {
+        g_autofree char *entry = g_ascii_strdown(g_strstrip(*e), -1);
+        if (!*entry) continue;
+        if (strcmp(entry, "*") == 0) return TRUE;
+        const char *bare = entry[0] == '.' ? entry + 1 : entry;
+        size_t hn = strlen(host), bn = strlen(bare);
+        if (g_ascii_strcasecmp(host, bare) == 0) return TRUE;
+        if (hn > bn && host[hn - bn - 1] == '.' &&
+            g_ascii_strcasecmp(host + hn - bn, bare) == 0)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static gboolean
+ns_net_environment_proxy_applies(const char *url)
+{
+    const char *proxy = NULL;
+    if (g_str_has_prefix(url, "https://") || g_str_has_prefix(url, "wss://")) {
+        proxy = g_getenv("https_proxy");
+        if (!proxy || !*proxy) proxy = g_getenv("HTTPS_PROXY");
+    } else {
+        proxy = g_getenv("http_proxy");
+    }
+    if (!proxy || !*proxy) proxy = g_getenv("all_proxy");
+    if (!proxy || !*proxy) proxy = g_getenv("ALL_PROXY");
+    if (!proxy || !*proxy) return FALSE;
+    g_autofree char *host = ns_url_host_from(url);
+    const char *no_proxy = g_getenv("no_proxy");
+    if (!no_proxy || !*no_proxy) no_proxy = g_getenv("NO_PROXY");
+    return !ns_host_in_no_proxy_list(host, no_proxy);
+}
+
+typedef struct {
+    gboolean offline;
+    gboolean block_file;
+    gboolean block_private;
+    char   **allow_hosts;
+    char   **deny_hosts;
+} ns_net_policy;
+
+static GMutex g_net_policy_lock;
+static ns_net_policy g_net_policy;
+
+static char **
+ns_net_policy_host_list(const char *text)
+{
+    if (!text) return NULL;
+    GPtrArray *hosts = g_ptr_array_new();
+    g_auto(GStrv) entries = g_strsplit_set(text, ", \t\r\n", -1);
+    for (char **e = entries; *e; e++)
+        if (**e) g_ptr_array_add(hosts, g_ascii_strdown(*e, -1));
+    g_ptr_array_add(hosts, NULL);
+    return (char **)g_ptr_array_free(hosts, FALSE);
+}
+
+void
+ns_net_policy_set(gboolean offline, gboolean block_file,
+                  gboolean block_private, const char *allow_hosts,
+                  const char *deny_hosts)
+{
+    g_mutex_lock(&g_net_policy_lock);
+    g_strfreev(g_net_policy.allow_hosts);
+    g_strfreev(g_net_policy.deny_hosts);
+    g_net_policy.offline = offline;
+    g_net_policy.block_file = block_file;
+    g_net_policy.block_private = block_private;
+    g_net_policy.allow_hosts = ns_net_policy_host_list(allow_hosts);
+    g_net_policy.deny_hosts = ns_net_policy_host_list(deny_hosts);
+    g_mutex_unlock(&g_net_policy_lock);
+}
+
+static gboolean
+ns_net_policy_host_matches(char **patterns, const char *host)
+{
+    size_t hn = strlen(host);
+    for (char **p = patterns; p && *p; p++) {
+        const char *pattern = *p;
+        if (strcmp(pattern, "*") == 0 || strcmp(pattern, host) == 0)
+            return TRUE;
+        if (pattern[0] != '*' || pattern[1] != '.') continue;
+        size_t sn = strlen(pattern + 1);
+        if (hn > sn && strcmp(host + hn - sn, pattern + 1) == 0)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static gboolean
+ns_net_policy_host_is_private(const char *host)
+{
+    if (ns_host_is_loopback(host)) return TRUE;
+    ns_address_space literal = ns_address_space_of_ip_string(host);
+    if (literal != NS_ADDRESS_SPACE_UNKNOWN)
+        return literal != NS_ADDRESS_SPACE_PUBLIC;
+    return ns_host_name_is_private(host);
+}
+
+static gboolean
+ns_net_policy_scheme_is_network(const char *url)
+{
+    static const char *const schemes[] = {
+        "http:", "https:", "ws:", "wss:", "ftp:", "ftps:", NULL,
+    };
+    for (int i = 0; schemes[i]; i++)
+        if (g_ascii_strncasecmp(url, schemes[i], strlen(schemes[i])) == 0)
+            return TRUE;
+    return FALSE;
+}
+
+static gboolean
+ns_net_policy_allows_host(const ns_net_policy *policy, const char *host)
+{
+    if (policy->offline) return FALSE;
+    if (!host || !*host) return !policy->allow_hosts;
+    if (ns_net_policy_host_matches(policy->deny_hosts, host)) return FALSE;
+    if (policy->allow_hosts &&
+        !ns_net_policy_host_matches(policy->allow_hosts, host))
+        return FALSE;
+    return !policy->block_private || !ns_net_policy_host_is_private(host);
+}
+
+gboolean
+ns_net_policy_allows(const char *url)
+{
+    if (!url) return TRUE;
+    gboolean file = g_ascii_strncasecmp(url, "file:", 5) == 0;
+    if (!file && !ns_net_policy_scheme_is_network(url)) return TRUE;
+    g_autofree char *host = file ? NULL : ns_url_host_from(url);
+    g_autofree char *lower = host ? g_ascii_strdown(host, -1) : NULL;
+    g_mutex_lock(&g_net_policy_lock);
+    gboolean allowed = file ? !g_net_policy.block_file
+                            : ns_net_policy_allows_host(&g_net_policy, lower);
+    g_mutex_unlock(&g_net_policy_lock);
+    return allowed;
+}
+
+const char *
+ns_net_policy_message(void)
+{
+    return "blocked by the embedder's resource policy";
+}
+
+static gboolean
+ns_net_policy_blocks_private(void)
+{
+    g_mutex_lock(&g_net_policy_lock);
+    gboolean blocks = g_net_policy.block_private;
+    g_mutex_unlock(&g_net_policy_lock);
+    return blocks;
+}
+
+void
+ns_net_address_guard_init(ns_net_address_guard *guard,
+                          const char *document_url, const char *request_url)
+{
+    guard->document_space = NS_ADDRESS_SPACE_UNKNOWN;
+    guard->blocked = FALSE;
+    guard->by_policy = FALSE;
+    guard->proxied = request_url &&
+        (ns_net_pick_configured_proxy(request_url) ||
+         ns_net_environment_proxy_applies(request_url));
+    if (guard->proxied || !document_url || !*document_url || !request_url)
+        return;
+    guard->document_space = ns_address_space_of_document(document_url);
+}
+
+static gboolean
+ns_net_address_guard_refuses(ns_net_address_guard *guard,
+                             ns_address_space target)
+{
+    if (guard->proxied) return FALSE;
+    if (guard->document_space != NS_ADDRESS_SPACE_UNKNOWN &&
+        target > guard->document_space) {
+        guard->blocked = TRUE;
+        return TRUE;
+    }
+    if (target > NS_ADDRESS_SPACE_PUBLIC && ns_net_policy_blocks_private()) {
+        guard->blocked = TRUE;
+        guard->by_policy = TRUE;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static curl_socket_t
+ns_net_guarded_open_socket(void *clientp, curlsocktype purpose,
+                           struct curl_sockaddr *address)
+{
+    ns_net_address_guard *guard = clientp;
+    if (purpose == CURLSOCKTYPE_IPCXN &&
+        ns_net_address_guard_refuses(
+            guard,
+            ns_address_space_of_sockaddr(&address->addr, address->addrlen)))
+        return CURL_SOCKET_BAD;
+    return socket(address->family, address->socktype, address->protocol);
+}
+
+static int
+ns_net_guarded_prereq(void *clientp, char *conn_primary_ip,
+                      char *conn_local_ip, int conn_primary_port,
+                      int conn_local_port)
+{
+    (void)conn_local_ip;
+    (void)conn_primary_port;
+    (void)conn_local_port;
+    ns_net_address_guard *guard = clientp;
+    return ns_net_address_guard_refuses(
+               guard, ns_address_space_of_ip_string(conn_primary_ip))
+        ? CURL_PREREQFUNC_ABORT : CURL_PREREQFUNC_OK;
+}
+
+void
+ns_net_apply_curl_address_guard(void *curl_handle, ns_net_address_guard *guard)
+{
+    CURL *curl = curl_handle;
+    curl_easy_setopt(curl, CURLOPT_OPENSOCKETFUNCTION,
+                     ns_net_guarded_open_socket);
+    curl_easy_setopt(curl, CURLOPT_OPENSOCKETDATA, guard);
+    curl_easy_setopt(curl, CURLOPT_PREREQFUNCTION, ns_net_guarded_prereq);
+    curl_easy_setopt(curl, CURLOPT_PREREQDATA, guard);
+}
+
+const char *
+ns_net_address_guard_message(const ns_net_address_guard *guard)
+{
+    if (guard->by_policy) return ns_net_policy_message();
+    return "blocked: a page from a more public network may not reach "
+           "a private or local network address";
 }
 
 void
@@ -2306,17 +2470,16 @@ ns_net_apply_curl_tls(void *curl_handle)
     CURL *curl = curl_handle;
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+    curl_easy_setopt(curl, CURLOPT_SSLVERSION, (long)CURL_SSLVERSION_TLSv1_2);
     curl_easy_setopt(curl, CURLOPT_SSL_CIPHER_LIST,
         "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:"
         "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:"
         "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:"
         "ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:"
         "AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA");
-#ifdef CURLOPT_TLS13_CIPHERS
     curl_easy_setopt(curl, CURLOPT_TLS13_CIPHERS,
         "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:"
         "TLS_CHACHA20_POLY1305_SHA256");
-#endif
     curl_easy_setopt(curl, CURLOPT_SSL_EC_CURVES, g_ec_curves);
 #if LIBCURL_VERSION_NUM >= 0x080800
     {
@@ -2330,16 +2493,18 @@ ns_net_apply_curl_tls(void *curl_handle)
         }
     }
 #endif
-    if (g_ca_bundle)
+    if (g_ca_bundle) {
         curl_easy_setopt(curl, CURLOPT_CAINFO, g_ca_bundle);
+#ifndef G_OS_WIN32
+        curl_easy_setopt(curl, CURLOPT_CAPATH, NULL);
+#endif
+    }
 #ifdef G_OS_WIN32
     curl_easy_setopt(curl, CURLOPT_SSL_OPTIONS, (long)CURLSSLOPT_NATIVE_CA);
 #endif
-#ifdef CURLOPT_DOH_URL
     const ns_config *cfg = ns_config_get();
     if (cfg && cfg->doh_url && g_str_has_prefix(cfg->doh_url, "https://"))
         curl_easy_setopt(curl, CURLOPT_DOH_URL, cfg->doh_url);
-#endif
 }
 
 void
@@ -2359,6 +2524,8 @@ ns_response_free(ns_response *resp)
     g_free(resp->raw_headers);
     if (resp->body)
         g_byte_array_unref(resp->body);
+    if (resp->document && resp->document_free)
+        resp->document_free(resp->document);
     g_free(resp->error);
     g_free(resp->tls_warning);
     g_free(resp->remote_ip);
@@ -2372,6 +2539,9 @@ ns_response_copy(const ns_response *src)
     if (!src) return NULL;
     ns_response *r = g_new0(ns_response, 1);
     *r = *src;
+    r->document = NULL;
+    r->document_bytes = 0;
+    r->document_free = NULL;
     r->final_url = g_strdup(src->final_url);
     r->content_type = g_strdup(src->content_type);
     r->content_disposition = g_strdup(src->content_disposition);
@@ -2578,6 +2748,125 @@ ns_net_response_budget(void)
     return half < NS_NET_RESPONSE_MIN_BUDGET ? NS_NET_RESPONSE_MIN_BUDGET : half;
 }
 
+struct ns_net_stream {
+    gatomicrefcount refs;
+    gint            closed;
+    ns_net_chunk_fn fn;
+    gpointer        user_data;
+    GMainContext   *main_ctx;
+    gboolean        discard_body;
+};
+
+static struct ns_net_stream *
+ns_net_stream_ref(struct ns_net_stream *s)
+{
+    if (s) g_atomic_ref_count_inc(&s->refs);
+    return s;
+}
+
+static void
+ns_net_stream_unref(struct ns_net_stream *s)
+{
+    if (!s || !g_atomic_ref_count_dec(&s->refs)) return;
+    g_main_context_unref(s->main_ctx);
+    g_free(s);
+}
+
+typedef struct {
+    struct ns_net_stream *stream;
+    char   *url;
+    long    status;
+    char   *raw_headers;
+    GBytes *data;
+} ns_net_stream_chunk;
+
+static __thread struct ns_net_stream *g_hop_stream;
+
+static gboolean
+ns_net_stream_chunk_dispatch(gpointer user_data)
+{
+    ns_net_stream_chunk *c = user_data;
+    if (g_atomic_int_get(&c->stream->closed)) return G_SOURCE_REMOVE;
+    gsize len = 0;
+    const guint8 *data = g_bytes_get_data(c->data, &len);
+    c->stream->fn(c->stream->user_data, c->url, c->status, c->raw_headers,
+                  data, len);
+    return G_SOURCE_REMOVE;
+}
+
+static void
+ns_net_stream_chunk_free(gpointer user_data)
+{
+    ns_net_stream_chunk *c = user_data;
+    ns_net_stream_unref(c->stream);
+    g_free(c->url);
+    g_free(c->raw_headers);
+    g_bytes_unref(c->data);
+    g_free(c);
+}
+
+static void
+ns_net_stream_emit(const ns_write_ctx *ctx, const guint8 *data, gsize len)
+{
+    const struct ns_header_ctx *hc = ctx->stream_headers;
+    long status = hc ? hc->status : 0;
+    if (status < 200 || status >= 300) return;
+    if (g_atomic_int_get(&ctx->stream->closed)) return;
+    ns_net_stream_chunk *c = g_new0(ns_net_stream_chunk, 1);
+    c->stream = ns_net_stream_ref(ctx->stream);
+    c->url = g_strdup(ctx->stream_url ? ctx->stream_url : "");
+    c->status = status;
+    c->raw_headers = g_strdup(hc->raw ? hc->raw->str : "");
+    c->data = g_bytes_new(data, len);
+    GSource *source = g_idle_source_new();
+    g_source_set_priority(source, G_PRIORITY_DEFAULT);
+    g_source_set_callback(source, ns_net_stream_chunk_dispatch, c,
+                          ns_net_stream_chunk_free);
+    g_source_attach(source, ctx->stream->main_ctx);
+    g_source_unref(source);
+}
+
+static gboolean
+ns_write_body(ns_write_ctx *ctx, const guint8 *data, size_t bytes)
+{
+    if (ctx->stream && ctx->stream->discard_body) {
+        ctx->total += bytes;
+        ns_net_stream_emit(ctx, data, bytes);
+        return TRUE;
+    }
+    if (ctx->total >= ctx->next_recheck) {
+        ctx->budget = ns_net_response_budget();
+        ctx->next_recheck = ctx->total + NS_NET_RESPONSE_RECHECK_BYTES;
+    }
+    if (ctx->total + bytes > ctx->budget) {
+        ctx->exceeded = TRUE;
+        return FALSE;
+    }
+    if (ctx->total + bytes > G_MAXUINT) {
+        ctx->exceeded = TRUE;
+        return FALSE;
+    }
+    g_byte_array_append(ctx->body, data, bytes);
+    ctx->total += bytes;
+    if (ctx->stream) ns_net_stream_emit(ctx, data, bytes);
+    return TRUE;
+}
+
+static void
+ns_write_sync_decoder(ns_write_ctx *ctx)
+{
+    const struct ns_header_ctx *hc = ctx->stream_headers;
+    if (!hc || ctx->decoder_seq == hc->response_seq) return;
+    ctx->decoder_seq = hc->response_seq;
+    g_clear_pointer(&ctx->decoder, ns_content_decoder_free);
+    gsize dictionary_len = 0;
+    const guint8 *dictionary = ctx->dictionary
+        ? ns_dictionary_data(ctx->dictionary, &dictionary_len) : NULL;
+    ctx->decoder = ns_content_decoder_new_with_dictionary(
+        hc->content_encoding, dictionary, dictionary_len,
+        ctx->dictionary ? ns_dictionary_hash(ctx->dictionary) : NULL);
+}
+
 static size_t
 ns_write_cb(char *data, size_t size, size_t nmemb, void *userdata)
 {
@@ -2590,24 +2879,34 @@ ns_write_cb(char *data, size_t size, size_t nmemb, void *userdata)
         return 0;
     if (bytes > G_MAXUINT)
         return 0;
-    if (ctx->total >= ctx->next_recheck) {
-        ctx->budget = ns_net_response_budget();
-        ctx->next_recheck = ctx->total + NS_NET_RESPONSE_RECHECK_BYTES;
-    }
-    if (ctx->total + bytes > ctx->budget) {
-        ctx->exceeded = TRUE;
+    ns_write_sync_decoder(ctx);
+    if (!ctx->decoder)
+        return ns_write_body(ctx, (const guint8 *)data, bytes) ? bytes : 0;
+    if (!ctx->decoded) ctx->decoded = g_byte_array_new();
+    g_byte_array_set_size(ctx->decoded, 0);
+    guint64 room = MIN(ctx->budget, (guint64)G_MAXUINT);
+    room = room > ctx->total ? room - ctx->total : 0;
+    if (!ns_content_decoder_feed(ctx->decoder, (const guint8 *)data, bytes,
+                                 (gsize)room, ctx->decoded)) {
+        if (ns_content_decoder_over_limit(ctx->decoder)) ctx->exceeded = TRUE;
+        else ctx->decode_failed = TRUE;
         return 0;
     }
-    if (ctx->total + bytes > G_MAXUINT) {
-        ctx->exceeded = TRUE;
+    if (ctx->decoded->len &&
+        !ns_write_body(ctx, ctx->decoded->data, ctx->decoded->len))
         return 0;
-    }
-    g_byte_array_append(ctx->body, (const guint8 *)data, bytes);
-    ctx->total += bytes;
     return bytes;
 }
 
-void
+static void
+ns_write_ctx_clear(ns_write_ctx *ctx)
+{
+    g_clear_pointer(&ctx->decoder, ns_content_decoder_free);
+    if (ctx->decoded) g_byte_array_free(ctx->decoded, TRUE);
+    ctx->decoded = NULL;
+}
+
+static void
 ns_body_sink_init(ns_write_ctx *ctx, GByteArray *body)
 {
     ctx->body = body;
@@ -2615,14 +2914,13 @@ ns_body_sink_init(ns_write_ctx *ctx, GByteArray *body)
     ctx->budget = ns_net_response_budget();
     ctx->next_recheck = NS_NET_RESPONSE_RECHECK_BYTES;
     ctx->exceeded = FALSE;
-}
-
-gboolean
-ns_body_sink_write(ns_write_ctx *ctx, const void *data, size_t len)
-{
-    if (len == 0)
-        return TRUE;
-    return ns_write_cb((char *)data, 1, len, ctx) == len;
+    ctx->stream = NULL;
+    ctx->stream_headers = NULL;
+    ctx->decoder = NULL;
+    ctx->decoder_seq = 0;
+    ctx->decode_failed = FALSE;
+    ctx->decoded = NULL;
+    ctx->dictionary = NULL;
 }
 
 static char *
@@ -2677,6 +2975,177 @@ header_append(const char *buffer, size_t bytes,
     return TRUE;
 }
 
+static void
+ns_header_store_cookie(ns_header_ctx *hc, const char *line, size_t len)
+{
+    char *url = NULL;
+    if (!hc->cookie_curl || !hc->cookie_partition ||
+        curl_easy_getinfo(hc->cookie_curl, CURLINFO_EFFECTIVE_URL, &url) != CURLE_OK ||
+        !url)
+        return;
+    g_autofree char *value = g_strndup(line + 11, len - 11);
+    ns_cookie_store_set(hc->cookie_partition, url, g_strstrip(value), TRUE);
+}
+
+#define NS_EARLY_HINTS_MAX_LINKS 32
+
+static ns_net_early_hints_fn g_early_hints_handler;
+
+void
+ns_net_set_early_hints_handler(ns_net_early_hints_fn handler)
+{
+    g_early_hints_handler = handler;
+}
+
+static void
+ns_net_link_hint_free(gpointer p)
+{
+    ns_net_link_hint *hint = p;
+    if (!hint) return;
+    g_free(hint->url);
+    g_free(hint->rel);
+    g_free(hint->as);
+    g_free(hint);
+}
+
+static const char *
+link_param_value(const char *p, const char *end, char **out)
+{
+    while (p < end && (*p == ' ' || *p == '\t')) p++;
+    const char *start = p;
+    if (p < end && *p == '"') {
+        GString *val = g_string_new(NULL);
+        for (p++; p < end && *p != '"'; p++) {
+            if (*p == '\\' && p + 1 < end) p++;
+            g_string_append_c(val, *p);
+        }
+        if (p < end) p++;
+        *out = g_string_free(val, FALSE);
+        return p;
+    }
+    while (p < end && *p != ';' && *p != ',') p++;
+    const char *stop = p;
+    while (stop > start && (stop[-1] == ' ' || stop[-1] == '\t')) stop--;
+    *out = g_strndup(start, (gsize)(stop - start));
+    return p;
+}
+
+static void
+link_header_collect(const char *value, const char *base_url, GPtrArray *out)
+{
+    const char *p = value;
+    const char *end = value + strlen(value);
+    while (p < end && out->len < NS_EARLY_HINTS_MAX_LINKS) {
+        while (p < end && (*p == ' ' || *p == '\t' || *p == ',')) p++;
+        if (p >= end || *p != '<') break;
+        const char *close = memchr(p, '>', (size_t)(end - p));
+        if (!close) break;
+        g_autofree char *href = g_strndup(p + 1, (gsize)(close - p - 1));
+        p = close + 1;
+        g_autofree char *rel = NULL;
+        g_autofree char *as = NULL;
+        while (p < end && *p != ',') {
+            while (p < end && (*p == ' ' || *p == '\t' || *p == ';')) p++;
+            const char *name = p;
+            while (p < end && *p != '=' && *p != ';' && *p != ',') p++;
+            const char *name_end = p;
+            while (name_end > name &&
+                   (name_end[-1] == ' ' || name_end[-1] == '\t')) name_end--;
+            char *param = NULL;
+            if (p < end && *p == '=')
+                p = link_param_value(p + 1, end, &param);
+            gsize nlen = (gsize)(name_end - name);
+            if (nlen == 3 && g_ascii_strncasecmp(name, "rel", 3) == 0 && !rel)
+                rel = g_steal_pointer(&param);
+            else if (nlen == 2 && g_ascii_strncasecmp(name, "as", 2) == 0 && !as)
+                as = g_steal_pointer(&param);
+            g_free(param);
+        }
+        if (!rel || !*href || g_str_has_prefix(href, "data:")) continue;
+        char *abs = ns_url_resolve(base_url, href);
+        if (!abs) continue;
+        if (!ns_url_is_http_or_https(abs)) {
+            g_free(abs);
+            continue;
+        }
+        ns_net_link_hint *hint = g_new0(ns_net_link_hint, 1);
+        hint->url = abs;
+        hint->rel = g_steal_pointer(&rel);
+        hint->as  = g_steal_pointer(&as);
+        g_ptr_array_add(out, hint);
+    }
+}
+
+typedef struct {
+    char      *document_url;
+    GPtrArray *hints;
+} ns_early_hints_batch;
+
+static gboolean
+ns_early_hints_dispatch(gpointer data)
+{
+    ns_early_hints_batch *batch = data;
+    if (g_early_hints_handler)
+        g_early_hints_handler(batch->document_url, batch->hints);
+    g_ptr_array_free(batch->hints, TRUE);
+    g_free(batch->document_url);
+    g_free(batch);
+    return G_SOURCE_REMOVE;
+}
+
+static void
+ns_header_early_hint(ns_header_ctx *hc, const char *buffer, size_t bytes)
+{
+    if (!hc->early_hints || hc->http1 || hc->status != 103 ||
+        !g_early_hints_handler)
+        return;
+    if (bytes == 2) {
+        if (!hc->early_links || hc->early_links->len == 0) return;
+        ns_early_hints_batch *batch = g_new0(ns_early_hints_batch, 1);
+        batch->document_url = g_strdup(hc->url);
+        batch->hints = g_steal_pointer(&hc->early_links);
+        g_idle_add_full(G_PRIORITY_HIGH_IDLE, ns_early_hints_dispatch,
+                        batch, NULL);
+        return;
+    }
+    if (bytes < 5 || g_ascii_strncasecmp(buffer, "Link:", 5) != 0) return;
+    if (!hc->early_links)
+        hc->early_links = g_ptr_array_new_with_free_func(ns_net_link_hint_free);
+    g_autofree char *value = header_value_dup(buffer, bytes, 5);
+    if (value && *value) link_header_collect(value, hc->url, hc->early_links);
+}
+
+static size_t ns_header_cb(char *buffer, size_t size, size_t nitems,
+                           void *userdata);
+
+static gboolean
+ns_header_ext_drops(const ns_header_ctx *hc, const char *buffer, size_t bytes)
+{
+    const char *colon = memchr(buffer, ':', bytes);
+    if (!colon) return FALSE;
+    gsize name_len = colon - buffer;
+    for (guint i = 0; i < hc->ext_response_headers->len; i++) {
+        const ns_dnr_header_op *op = g_ptr_array_index(hc->ext_response_headers, i);
+        if (op->kind != NS_DNR_HEADER_APPEND && strlen(op->name) == name_len &&
+            g_ascii_strncasecmp(buffer, op->name, name_len) == 0)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static void
+ns_header_ext_inject(ns_header_ctx *hc)
+{
+    hc->ext_injecting = TRUE;
+    for (guint i = 0; i < hc->ext_response_headers->len; i++) {
+        const ns_dnr_header_op *op = g_ptr_array_index(hc->ext_response_headers, i);
+        if (op->kind == NS_DNR_HEADER_REMOVE || !op->value) continue;
+        g_autofree char *line = g_strdup_printf("%s: %s\r\n", op->name, op->value);
+        ns_header_cb(line, 1, strlen(line), hc);
+    }
+    hc->ext_injecting = FALSE;
+}
+
 static size_t
 ns_header_cb(char *buffer, size_t size, size_t nitems, void *userdata)
 {
@@ -2687,7 +3156,28 @@ ns_header_cb(char *buffer, size_t size, size_t nitems, void *userdata)
 
     if (bytes >= 5 && g_ascii_strncasecmp(buffer, "HTTP/", 5) == 0) {
         if (hc->raw) g_string_set_size(hc->raw, 0);
-    } else if (bytes > 2) {
+        g_clear_pointer(&hc->content_encoding, g_free);
+        hc->response_seq++;
+        const char *sp = memchr(buffer, ' ', bytes);
+        hc->status = sp ? (long)g_ascii_strtoll(sp + 1, NULL, 10) : 0;
+        hc->http1 = bytes >= 7 && g_ascii_strncasecmp(buffer, "HTTP/1.", 7) == 0;
+        hc->body_framed = FALSE;
+        return bytes;
+    }
+    if ((bytes >= 15 && g_ascii_strncasecmp(buffer, "Content-Length:", 15) == 0) ||
+        (bytes >= 18 && g_ascii_strncasecmp(buffer, "Transfer-Encoding:", 18) == 0))
+        hc->body_framed = TRUE;
+    if (hc->status >= 100 && hc->status < 200) {
+        ns_header_early_hint(hc, buffer, bytes);
+        return bytes;
+    }
+    if (hc->ext_response_headers && !hc->ext_injecting) {
+        if (bytes <= 2)
+            ns_header_ext_inject(hc);
+        else if (ns_header_ext_drops(hc, buffer, bytes))
+            return bytes;
+    }
+    if (bytes > 2) {
         gboolean set_cookie =
             (bytes >= 11 && g_ascii_strncasecmp(buffer, "Set-Cookie:", 11) == 0) ||
             (bytes >= 12 && g_ascii_strncasecmp(buffer, "Set-Cookie2:", 12) == 0);
@@ -2704,6 +3194,8 @@ ns_header_cb(char *buffer, size_t size, size_t nitems, void *userdata)
     else if (header_capture(buffer, bytes, "Cache-Control:",   &hc->cache_control))           {}
     else if (header_capture(buffer, bytes, "Vary:",            &hc->vary))                    {}
     else if (header_capture(buffer, bytes, "Expires:",         &hc->expires))                 {}
+    else if (header_capture(buffer, bytes, "Date:",            &hc->date))                    {}
+    else if (header_capture(buffer, bytes, "Age:",             &hc->age))                     {}
     else if (header_append(buffer, bytes, "Content-Security-Policy:",
                             hc->csp_out))                                                     {}
     else if (header_capture(buffer, bytes, "X-Frame-Options:", hc->xframe_options_out))       {}
@@ -2716,135 +3208,307 @@ ns_header_cb(char *buffer, size_t size, size_t nitems, void *userdata)
     else if (header_capture(buffer, bytes, "Content-Language:", hc->content_language_out))      {}
     else if (header_capture(buffer, bytes, "Refresh:", hc->refresh_out))                       {}
     else if (header_capture(buffer, bytes, "Location:", &hc->location))                        {}
-    else if (header_capture(buffer, bytes, "Set-Cookie:", NULL))
+    else if (header_capture(buffer, bytes, "Content-Encoding:", &hc->content_encoding))        {}
+    else if (header_capture(buffer, bytes, "Set-Cookie:", NULL)) {
         hc->set_cookie_seen = TRUE;
+        ns_header_store_cookie(hc, buffer, bytes);
+    }
 
     return bytes;
 }
 
-void
-ns_header_sink_feed(ns_header_ctx *ctx, const char *line, size_t len)
+static void
+diag_row(GString *s, const char *row_class, const char *key,
+         const char *value_class, const char *value)
 {
-    if (line && len)
-        ns_header_cb((char *)line, 1, len, ctx);
-}
-
-extern const char *ns_app_self_exe(void);
-
-static char *
-about_read_first(const char *const *rel_paths, gsize *out_len)
-{
-    const char *exe = ns_app_self_exe();
-    char *exe_dir = exe ? g_path_get_dirname(exe) : g_strdup(".");
-    const char *user_data_dir = g_get_user_data_dir();
-    const char *const *system_data_dirs = g_get_system_data_dirs();
-    char *contents = NULL;
-    gsize len = 0;
-    for (int i = 0; rel_paths[i]; i++) {
-        char *path = g_build_filename(exe_dir, rel_paths[i], NULL);
-        gboolean ok = g_file_get_contents(path, &contents, &len, NULL);
-        g_free(path);
-        if (ok) break;
-        if (user_data_dir && *user_data_dir) {
-            path = g_build_filename(user_data_dir, rel_paths[i], NULL);
-            ok = g_file_get_contents(path, &contents, &len, NULL);
-            g_free(path);
-            if (ok) break;
-        }
-        for (int j = 0; system_data_dirs && system_data_dirs[j]; j++) {
-            path = g_build_filename(system_data_dirs[j], rel_paths[i], NULL);
-            ok = g_file_get_contents(path, &contents, &len, NULL);
-            g_free(path);
-            if (ok) break;
-        }
-        if (ok) break;
-    }
-    g_free(exe_dir);
-    if (out_len) *out_len = contents ? len : 0;
-    return contents;
-}
-
-static const char *
-about_logo_data_uri(void)
-{
-    static char *cached = NULL;
-    if (cached) return cached;
-
-    static const char *const gif_paths[] = {
-        "share/icons/hicolor/scalable/apps/nordstjernen.gif",
-        "../share/icons/hicolor/scalable/apps/nordstjernen.gif",
-        "../../data/icons/hicolor/scalable/apps/nordstjernen.gif",
-        "data/icons/hicolor/scalable/apps/nordstjernen.gif",
-        NULL,
-    };
-    gsize gif_len = 0;
-    char *gif = about_read_first(gif_paths, &gif_len);
-    if (gif) {
-        gchar *b64 = g_base64_encode((const guchar *)gif, gif_len);
-        g_free(gif);
-        cached = g_strconcat("data:image/gif;base64,", b64, NULL);
-        g_free(b64);
-        return cached;
-    }
-
-    cached = g_strconcat("data:image/gif;base64,", about_logo_gif_b64, NULL);
-    return cached;
-}
-
-static char *
-about_logo_markup(void)
-{
-    return g_strdup_printf("<img class=\"mark-img\" src=\"%s\" alt=\"\" "
-                           "aria-hidden=\"true\">",
-                           about_logo_data_uri());
-}
-
-static char *
-about_splash_markup(void)
-{
-    char *uri = g_strconcat("data:image/gif;base64,", about_splash_gif_b64, NULL);
-    char *markup = g_strdup_printf(
-        "<img class=\"splash\" src=\"%s\" "
-        "alt=\"Nordstjernen " NS_VERSION " splash\" "
-        "style=\"display:block;width:940px;max-width:96%%;height:auto;"
-        "margin:2px auto 36px;border-radius:4px;\">",
-        uri);
-    g_free(uri);
-    return markup;
-}
-
-static char *
-about_substitute(const char *template_text,
-                 const char *placeholder, const char *value)
-{
-    char **parts = g_strsplit(template_text, placeholder, -1);
-    char *joined = g_strjoinv(value, parts);
-    g_strfreev(parts);
-    return joined;
+    char *ek = g_markup_escape_text(ns_i18n(key), -1);
+    char *ev = g_markup_escape_text(value, -1);
+    g_string_append_printf(s,
+        "<div class=\"%s\"><span class=\"dk\">%s</span>"
+        "<span class=\"%s\">%s</span></div>", row_class, ek, value_class, ev);
+    g_free(ev);
+    g_free(ek);
 }
 
 static void
 diag_kv(GString *s, const char *key, const char *value)
 {
-    char *ev = g_markup_escape_text((value && *value) ? value : "\xe2\x80\x94",
-                                    -1);
-    g_string_append_printf(s,
-        "<div class=\"drow\"><span class=\"dk\">%s</span>"
-        "<span class=\"dv\">%s</span></div>", key, ev);
-    g_free(ev);
+    diag_row(s, "drow", key, "dv",
+             (value && *value) ? value : ns_i18n("Unknown"));
+}
+
+static void
+diag_kv_long(GString *s, const char *key, const char *value)
+{
+    diag_row(s, "drow long", key, "dv",
+             (value && *value) ? value : ns_i18n("Unknown"));
 }
 
 static void
 diag_feature(GString *s, const char *key, gboolean on)
 {
-    g_string_append_printf(s,
-        "<div class=\"drow\"><span class=\"dk\">%s</span>"
-        "<span class=\"dv %s\">%s</span></div>",
-        key, on ? "on" : "off", on ? "Enabled" : "Not built");
+    diag_row(s, "drow", key, on ? "dv on" : "dv off",
+             ns_i18n(on ? "On" : "Not built"));
+}
+
+static void
+diag_state(GString *s, const char *key, gboolean on, const char *text)
+{
+    diag_row(s, "drow", key, on ? "dv on" : "dv off", ns_i18n(text));
+}
+
+static void
+diag_heading(GString *s, const char *text)
+{
+    char *et = g_markup_escape_text(ns_i18n(text), -1);
+    g_string_append_printf(s, "<h3>%s</h3>", et);
+    g_free(et);
 }
 
 static char *
-about_diagnostics_html(void)
+diag_count(guint64 n)
+{
+    char digits[32];
+    g_snprintf(digits, sizeof digits, "%" G_GUINT64_FORMAT, n);
+    GString *out = g_string_new(NULL);
+    gsize len = strlen(digits);
+    for (gsize i = 0; i < len; i++) {
+        if (i > 0 && (len - i) % 3 == 0)
+            g_string_append_c(out, ',');
+        g_string_append_c(out, digits[i]);
+    }
+    return g_string_free(out, FALSE);
+}
+
+static char *
+diag_relative_time(gint64 when, gint64 now)
+{
+    gint64 delta = when - now;
+    gboolean future = delta > 0;
+    gint64 mag = future ? delta : -delta;
+    char *span;
+    if (mag < 60)
+        span = g_strdup("less than a minute");
+    else if (mag < 7200)
+        span = g_strdup_printf("%d min", (int)(mag / 60));
+    else if (mag < 172800)
+        span = g_strdup_printf("%d h", (int)(mag / 3600));
+    else
+        span = g_strdup_printf("%d days", (int)(mag / 86400));
+    char *out = future ? g_strdup_printf("in %s", span)
+                       : g_strdup_printf("%s ago", span);
+    g_free(span);
+    return out;
+}
+
+static void
+about_safe_browsing_rows(GString *s)
+{
+    static const char *const list_labels[NS_SB_GOOGLE_LISTS] = {
+        "Phishing list", "Malware list", "Unwanted software list",
+    };
+    ns_sb_stats st;
+    ns_safebrowsing_get_stats(&st);
+    gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+    gboolean google = st.enabled && st.have_key;
+    diag_state(s, "Google Safe Browsing", google,
+               !st.enabled ? "Off in Settings"
+               : !st.have_key ? "No API key in this build (local list only)"
+               : "On");
+    if (google)
+        diag_kv(s, "API", "Google Safe Browsing " NS_SBG_API_VERSION ", "
+                NS_SBG_API_MODE);
+    char *hosts = diag_count(st.local_hosts);
+    char *local = g_strdup_printf("%s %s", hosts,
+                                  st.local_hosts == 1 ? "host" : "hosts");
+    diag_state(s, "Local blocklist", st.enabled, st.enabled ? local : "Off");
+    g_free(local);
+    g_free(hosts);
+    if (google) {
+        for (gsize i = 0; i < NS_SB_GOOGLE_LISTS; i++) {
+            const ns_sb_list_stats *ls = &st.lists[i];
+            g_autofree char *label = g_strdup_printf("%s (%s)", list_labels[i],
+                                                     ls->name);
+            if (!ls->present) {
+                diag_kv(s, label, "Not downloaded yet");
+                continue;
+            }
+            g_autofree char *count = diag_count(ls->prefixes);
+            g_autofree char *updated = diag_relative_time(ls->updated, now);
+            g_autofree char *next = ls->next_update > now
+                ? diag_relative_time(ls->next_update, now) : g_strdup("due now");
+            g_autofree char *value = g_strdup_printf(
+                "%s prefixes, updated %s, next update %s", count, updated, next);
+            diag_kv(s, label, value);
+        }
+    }
+    g_autofree char *checks = diag_count(st.checks);
+    diag_kv(s, "Addresses checked in this tab", checks);
+    g_autofree char *local_blocks = diag_count(st.local_blocks);
+    diag_kv(s, "Blocked by the local list", local_blocks);
+    if (google) {
+        g_autofree char *matches = diag_count(st.prefix_matches);
+        diag_kv(s, "Hash-prefix matches", matches);
+        g_autofree char *searches = diag_count(st.searches);
+        g_autofree char *failures = diag_count(st.search_failures);
+        g_autofree char *lookups = st.search_failures
+            ? g_strdup_printf("%s (%s failed)", searches, failures)
+            : g_strdup(searches);
+        diag_kv(s, "Prefix lookups sent to Google", lookups);
+        g_autofree char *blocks = diag_count(st.google_blocks);
+        diag_kv(s, "Blocked by Google Safe Browsing", blocks);
+    }
+}
+
+static void
+about_privacy_rows(GString *s)
+{
+    const ns_config *cfg = ns_config_get();
+    diag_state(s, "Telemetry", TRUE, "None");
+    gboolean https_first = cfg && cfg->https_first;
+    diag_state(s, "HTTPS-First", https_first, https_first ? "On" : "Off");
+    gboolean strip = cfg && cfg->strip_tracking_params;
+    diag_state(s, "Strip tracking parameters", strip, strip ? "On" : "Off");
+    gboolean gpc = cfg && cfg->global_privacy_control;
+    diag_state(s, "Send Global Privacy Control", gpc, gpc ? "On" : "Off");
+    gboolean dnt = cfg && cfg->do_not_track;
+    diag_state(s, "Send \xe2\x80\x9c" "Do Not Track\xe2\x80\x9d", dnt,
+               dnt ? "On" : "Off");
+    gboolean js_on = !cfg || cfg->javascript_enabled;
+    diag_state(s, "JavaScript", js_on, js_on ? "On" : "Off");
+}
+
+static void
+about_sandbox_rows(GString *s)
+{
+    ns_security_status st;
+    ns_security_get_status(&st);
+#if defined(__linux__)
+    if (st.landlock_abi > 0) {
+        char *abi = g_strdup_printf("Supported (ABI v%d)", st.landlock_abi);
+        diag_state(s, "Kernel Landlock support", TRUE, abi);
+        g_free(abi);
+    } else {
+        diag_state(s, "Kernel Landlock support", FALSE, "Unavailable");
+    }
+    if (st.sandbox_disabled)
+        diag_state(s, "Filesystem sandbox (Landlock)", FALSE,
+                   "Disabled by NS_NO_SANDBOX");
+    else if (st.landlock_enforced && st.landlock_all_threads)
+        diag_state(s, "Filesystem sandbox (Landlock)", TRUE,
+                   "Enforced on all threads");
+    else if (st.landlock_enforced)
+        diag_state(s, "Filesystem sandbox (Landlock)", TRUE,
+                   "Enforced on new threads only");
+    else
+        diag_state(s, "Filesystem sandbox (Landlock)", FALSE,
+                   "Not enforced in this process");
+#ifdef NS_HAVE_SECCOMP
+    if (st.seccomp_enforced)
+        diag_state(s, "Syscall filter (seccomp)", TRUE, "Enforced");
+    else if (st.sandbox_disabled || st.seccomp_disabled)
+        diag_state(s, "Syscall filter (seccomp)", FALSE,
+                   st.sandbox_disabled ? "Disabled by NS_NO_SANDBOX"
+                                       : "Disabled by NS_NO_SECCOMP");
+    else
+        diag_state(s, "Syscall filter (seccomp)", FALSE,
+                   "Not enforced in this process");
+#else
+    diag_feature(s, "Syscall filter (seccomp)", FALSE);
+#endif
+    diag_state(s, "No new privileges", st.no_new_privs,
+               st.no_new_privs ? "Set" : "Not set");
+#elif defined(__APPLE__)
+    if (st.sandbox_disabled)
+        diag_state(s, "Page sandbox", FALSE, "Off (NS_NO_SANDBOX)");
+    else if (st.seatbelt_inherited)
+        diag_state(s, "Page sandbox", FALSE,
+                   "Inherited from the browser process (wider profile)");
+    else
+        diag_state(s, "Page sandbox", st.seatbelt_enforced,
+                   st.seatbelt_enforced ? "On" : "Off");
+#elif defined(G_OS_WIN32)
+    diag_state(s, "Process mitigations", st.win32_mitigations,
+               st.win32_mitigations
+                   ? "ASLR, strict handles, no extension points, "
+                     "no remote images"
+                   : "Not applied");
+    diag_state(s, "Child process creation", st.win32_child_processes_blocked,
+               st.win32_child_processes_blocked ? "Blocked" : "Allowed");
+#endif
+#if defined(__linux__) || defined(__APPLE__)
+    gboolean root = geteuid() == 0 || getuid() == 0;
+    diag_state(s, "Administrator rights", !root,
+               root ? "In use (NS_ALLOW_ROOT)" : "Not used");
+#endif
+#ifdef __GLIBC__
+    diag_state(s, "Hardened allocator", st.allocator_hardened,
+               st.allocator_hardened ? "Freed memory is poisoned" : "Off");
+#endif
+}
+
+static char *
+about_security_html(void)
+{
+    GString *s = g_string_new("<div class=\"diag\">");
+    diag_heading(s, "Privacy");
+    about_privacy_rows(s);
+    diag_heading(s, "Sandbox and hardening");
+    about_sandbox_rows(s);
+    diag_heading(s, "Safe Browsing");
+    about_safe_browsing_rows(s);
+    g_string_append(s, "</div>");
+    return g_string_free(s, FALSE);
+}
+
+static char *
+about_extensions_html(void)
+{
+    guint n = ns_ext_count();
+    GString *s = g_string_new("<div class=\"diag\">");
+    if (n == 0) {
+        g_autofree char *root = ns_ext_default_root();
+        g_autofree char *esc_root = ns_html_escape_text(root ? root : "");
+        g_autofree char *note = g_markup_escape_text(
+            ns_i18n("No extensions installed. Nordstjernen loads "
+                    "WebExtensions, unpacked or as .zip, .xpi or .crx "
+                    "packages, from %s."), -1);
+        g_autofree char *code = g_strdup_printf("<code>%s</code>", esc_root);
+        g_autofree char *line = ns_about_format(note, code);
+        g_string_append_printf(s, "<p>%s</p>", line);
+    }
+    for (guint i = 0; i < n; i++) {
+        ns_ext_info info;
+        if (!ns_ext_get_info(i, &info)) continue;
+        const char *label = info.name && *info.name ? info.name : info.id;
+        g_autofree char *esc_name = ns_html_escape_text(label ? label : "");
+        g_autofree char *esc_id = ns_html_escape_text(info.id ? info.id : "");
+        g_autofree char *esc_ver =
+            ns_html_escape_text(info.version && *info.version
+                                ? info.version : "Unknown");
+        GString *what = g_string_new(NULL);
+        if (info.content_scripts)
+            g_string_append_printf(what, "%u content script%s",
+                                   info.content_scripts,
+                                   info.content_scripts == 1 ? "" : "s");
+        if (info.blocking_rules)
+            g_string_append_printf(what, "%s%u blocking rule%s",
+                                   what->len ? ", " : "", info.blocking_rules,
+                                   info.blocking_rules == 1 ? "" : "s");
+        g_string_append_printf(s,
+            "<div class=\"drow\"><span class=\"dk\">%s"
+            "<span class=\"ext-id\">%s%s%s</span></span>"
+            "<span class=\"dv\">%s</span></div>",
+            esc_name, esc_id, what->len ? " \xc2\xb7 " : "", what->str,
+            esc_ver);
+        g_string_free(what, TRUE);
+    }
+    g_string_append(s, "</div>");
+    return g_string_free(s, FALSE);
+}
+
+static char *
+about_os_name(void)
 {
     const char *platform =
 #if defined(G_OS_WIN32)
@@ -2856,7 +3520,15 @@ about_diagnostics_html(void)
 #else
         "Unknown";
 #endif
-    const char *arch =
+    char *os = g_get_os_info(G_OS_INFO_KEY_PRETTY_NAME);
+    if (!os) os = g_get_os_info(G_OS_INFO_KEY_NAME);
+    return os ? os : g_strdup(platform);
+}
+
+static const char *
+about_arch_name(void)
+{
+    return
 #if defined(__x86_64__) || defined(_M_X64)
         "x86-64";
 #elif defined(__aarch64__) || defined(_M_ARM64)
@@ -2868,34 +3540,46 @@ about_diagnostics_html(void)
 #else
         "unknown";
 #endif
+}
 
+static char *
+about_build_line(void)
+{
+    g_autofree char *os = about_os_name();
+    g_autofree char *version = ns_about_format(ns_i18n("Version %s"),
+                                               NS_VERSION);
+    g_autofree char *built = ns_about_format(ns_i18n("built %s"),
+                                             NS_BUILD_DATE);
+    char *line = g_strdup_printf("%s \xc2\xb7 %s \xc2\xb7 %s, %s", version,
+                                 built, os, about_arch_name());
+    char *escaped = g_markup_escape_text(line, -1);
+    g_free(line);
+    return escaped;
+}
+
+static char *
+about_diagnostics_html(void)
+{
     GString *s = g_string_new("<div class=\"diag\">");
-
-    g_string_append(s, "<h3>System</h3>");
-    char *os = g_get_os_info(G_OS_INFO_KEY_PRETTY_NAME);
-    if (!os) os = g_get_os_info(G_OS_INFO_KEY_NAME);
-    diag_kv(s, "Operating system", os ? os : platform);
+    diag_heading(s, "System");
+    char *os = about_os_name();
+    diag_kv(s, "Operating system", os);
     g_free(os);
-    diag_kv(s, "Platform", platform);
-    diag_kv(s, "Architecture", arch);
+    diag_kv(s, "Architecture", about_arch_name());
     char *cores = g_strdup_printf("%u", g_get_num_processors());
     diag_kv(s, "Logical CPUs", cores);
     g_free(cores);
 
-    g_string_append(s, "<h3>Version &amp; libraries</h3>");
-    diag_kv(s, "Nordstjernen", NS_VERSION " (built " NS_BUILD_DATE ")");
+    diag_heading(s, "Engine and libraries");
     {
         const ns_config *ua_cfg = ns_config_get();
         const char *ua = ua_cfg && ua_cfg->user_agent && *ua_cfg->user_agent
                        ? ua_cfg->user_agent
                        : ns_user_agent_for_mode(ua_cfg ? ua_cfg->compat_mode
                                                        : NULL);
-        diag_kv(s, "User agent", ua);
+        diag_kv_long(s, "User agent", ua);
     }
     diag_kv(s, "JavaScript engine", ns_js_engine_version());
-#ifdef NS_LEXBOR_VERSION
-    diag_kv(s, "HTML / CSS (lexbor)", NS_LEXBOR_VERSION);
-#endif
     char *glibv = g_strdup_printf("%u.%u.%u", glib_major_version,
                                   glib_minor_version, glib_micro_version);
     diag_kv(s, "GLib", glibv);
@@ -2912,19 +3596,23 @@ about_diagnostics_html(void)
     diag_kv(s, "Video (FFmpeg libav*)", av_version_info());
 #endif
     diag_kv(s, "TLS / crypto", OpenSSL_version(OPENSSL_VERSION));
-    diag_kv(s, "Networking", curl_version());
+    diag_kv_long(s, "Networking", curl_version());
 
-    g_string_append(s, "<h3>Features</h3>");
+    diag_heading(s, "Features");
 #ifdef NS_ENABLE_WEBGL
     diag_feature(s, "WebGL (3D canvas)", TRUE);
 #else
     diag_feature(s, "WebGL (3D canvas)", FALSE);
 #endif
 #ifdef ND_HAVE_WEBGPU
-    diag_kv(s, "WebGPU (experimental)",
-            g_getenv("NS_WEBGPU_ALLOW")
-                ? "Enabled (--enable-webgpu)"
-                : "Built \xe2\x80\x94 start with --enable-webgpu");
+    {
+        gboolean forced = g_getenv("NS_WEBGPU_ALLOW") != NULL;
+        gboolean on = forced ||
+            (ns_config_get() && ns_config_get()->webgpu_enabled);
+        diag_state(s, "WebGPU (experimental)", on,
+                   forced ? "On (--enable-webgpu)"
+                   : on ? "On" : "Off in Settings");
+    }
 #else
     diag_feature(s, "WebGPU (experimental)", FALSE);
 #endif
@@ -2938,9 +3626,14 @@ about_diagnostics_html(void)
 #else
     diag_feature(s, "AVIF images", FALSE);
 #endif
+#ifdef NS_HAVE_JXL
+    diag_feature(s, "JPEG XL images", TRUE);
+#else
+    diag_feature(s, "JPEG XL images", FALSE);
+#endif
     diag_feature(s, "SVG images", TRUE);
-#ifdef NS_HAVE_POPPLER
-    diag_feature(s, "Inline PDF viewer", TRUE);
+#ifdef NS_HAVE_PDFJS
+    diag_feature(s, "Inline PDF viewer (PDF.js)", TRUE);
 #else
     diag_feature(s, "Inline PDF viewer", FALSE);
 #endif
@@ -2948,11 +3641,6 @@ about_diagnostics_html(void)
     diag_feature(s, "Spell checking", TRUE);
 #else
     diag_feature(s, "Spell checking", FALSE);
-#endif
-#ifdef NS_HAVE_SECCOMP
-    diag_feature(s, "Seccomp sandbox", TRUE);
-#else
-    diag_feature(s, "Seccomp sandbox", FALSE);
 #endif
 
     g_string_append(s, "</div>");
@@ -2964,7 +3652,7 @@ build_about_markdown_page(const char *const *paths, const char *title,
                           const char *back_href, const char *back_label,
                           const char *missing_file)
 {
-    char *text = about_read_first(paths, NULL);
+    char *text = ns_about_read_first(paths, NULL);
     if (!text) {
         return g_strdup_printf(
             "<!doctype html><meta charset=utf-8>"
@@ -2976,25 +3664,23 @@ build_about_markdown_page(const char *const *paths, const char *title,
     char *escaped = ns_html_escape_text(text);
     g_free(text);
     char *html = g_strconcat(
-        "<!doctype html><html><head>"
+        "<!doctype html><html lang=\"en\"><head>"
         "<meta charset=\"utf-8\">"
+        "<meta name=\"color-scheme\" content=\"light dark\">"
         "<title>", title, "</title>"
-        "<style>"
-        "body{font-family:system-ui,-apple-system,\"Segoe UI\","
-        "Helvetica,Arial,sans-serif;max-width:780px;margin:2em auto;"
-        "padding:0 24px;color:#111;line-height:1.5}"
-        "pre{white-space:pre-wrap;word-wrap:break-word;"
-        "font-family:ui-monospace,\"SF Mono\",Menlo,Consolas,monospace;"
-        "font-size:0.95em;background:#f7f7f9;border:1px solid #e3e3e8;"
-        "border-radius:6px;padding:1em 1.2em}"
-        ".nav{color:#666;font-size:0.9em;margin:0 0 1.5em 0}"
-        ".nav a{color:#3a63d0}"
-        "</style></head><body>"
-        "<p class=\"nav\"><a href=\"", back_href, "\">"
-        "&larr; ", back_label, "</a></p>"
+        "<style>" NS_ABOUT_BASE_CSS
+        ".wrap{max-width:860px;margin:0 auto;padding:28px 24px 56px}"
+        "h1{margin:22px 4px 20px;font-size:28px;letter-spacing:-.02em}"
+        ".card{padding:26px 30px}"
+        "pre{margin:0;white-space:pre-wrap;word-wrap:break-word;"
+        "font-family:var(--mono);font-size:13px;line-height:1.65;"
+        "color:var(--muted)}"
+        "</style></head><body><main class=\"wrap\">"
+        "<a class=\"crumb\" href=\"", back_href, "\">"
+        "&larr; ", back_label, "</a>"
         "<h1>", title, "</h1>"
-        "<pre>", escaped, "</pre>"
-        "</body></html>", NULL);
+        "<div class=\"card\"><pre>", escaped, "</pre></div>"
+        "</main></body></html>", NULL);
     g_free(escaped);
     return html;
 }
@@ -3011,9 +3697,27 @@ build_about_license(void)
         "License.md",
         NULL,
     };
-    return build_about_markdown_page(paths, "Nordstjernen Source License",
-                                     "about:nordstjernen", "About Nordstjernen",
+    return build_about_markdown_page(paths, "Nordstjernen License",
+                                     "about:nordstjernen", "About Nordstjernen Web Browser",
                                      "License.md");
+}
+
+static char *
+build_about_gpl(void)
+{
+    static const char *const paths[] = {
+        "nordstjernen/COPYING",
+        "share/nordstjernen/COPYING",
+        "../share/nordstjernen/COPYING",
+        "../../../COPYING",
+        "../../COPYING",
+        "COPYING",
+        NULL,
+    };
+    return build_about_markdown_page(paths,
+                                     "GNU General Public License, version 3",
+                                     "about:nordstjernen", "About Nordstjernen Web Browser",
+                                     "COPYING");
 }
 
 static char *
@@ -3029,9 +3733,52 @@ build_about_third_party(void)
         NULL,
     };
     return build_about_markdown_page(paths, "Third-party software notices",
-                                     "about:nordstjernen", "About Nordstjernen",
+                                     "about:nordstjernen", "About Nordstjernen Web Browser",
                                      "THIRD-PARTY-LICENSES.md");
 }
+
+#define ERROR_ICON(paths) \
+    "<svg width=\"30\" height=\"30\" viewBox=\"0 0 16 16\" fill=\"none\" " \
+    "stroke=\"currentColor\" stroke-width=\"1.4\" " \
+    "stroke-linecap=\"round\" stroke-linejoin=\"round\">" paths "</svg>"
+
+#define ERROR_ICON_OFFLINE ERROR_ICON( \
+    "<path d=\"M1.75 6.25a9 9 0 0 1 12.5 0M4 8.75a5.75 5.75 0 0 1 8" \
+    " 0M6.25 11.1a2.5 2.5 0 0 1 3.5 0M2.75 2l10.5 12\"/>")
+
+#define ERROR_ICON_SEARCH ERROR_ICON( \
+    "<circle cx=\"7\" cy=\"7\" r=\"4.75\"/>" \
+    "<path d=\"M10.5 10.5 14 14\"/>")
+
+#define ERROR_ICON_BLOCKED ERROR_ICON( \
+    "<circle cx=\"8\" cy=\"8\" r=\"5.75\"/>" \
+    "<path d=\"M3.95 3.95l8.1 8.1\"/>")
+
+#define ERROR_ICON_CLOCK ERROR_ICON( \
+    "<circle cx=\"8\" cy=\"8\" r=\"5.75\"/>" \
+    "<path d=\"M8 4.75V8l2.25 1.5\"/>")
+
+#define ERROR_ICON_LOCK ERROR_ICON( \
+    "<rect x=\"3.25\" y=\"7\" width=\"9.5\" height=\"7\" rx=\"1.75\"/>" \
+    "<path d=\"M5.25 7V5.25a2.75 2.75 0 0 1 5.5 0V7\"/>")
+
+#define ERROR_ICON_LINK ERROR_ICON( \
+    "<path d=\"M6.75 9.25l2.5-2.5M7.25 4.5l1-1a2.47 2.47 0 0 1 3.5" \
+    " 3.5l-1 1M8.75 11.5l-1 1a2.47 2.47 0 0 1-3.5-3.5l1-1\"/>")
+
+#define ERROR_ICON_PAGE ERROR_ICON( \
+    "<path d=\"M4 1.75h4.75L12 5v9.25H4zM8.5 1.75V5.25H12M6.25" \
+    " 8.25l3.5 3.5M9.75 8.25l-3.5 3.5\"/>")
+
+#define ERROR_ICON_SERVER ERROR_ICON( \
+    "<rect x=\"2.75\" y=\"2.75\" width=\"10.5\" height=\"4.25\"" \
+    " rx=\"1.25\"/>" \
+    "<rect x=\"2.75\" y=\"9\" width=\"10.5\" height=\"4.25\"" \
+    " rx=\"1.25\"/>" \
+    "<path d=\"M5 4.9h.5M5 11.1h.5\"/>")
+
+#define ERROR_ICON_ALERT ERROR_ICON( \
+    "<path d=\"M8 2.25 14.25 13.25H1.75zM8 6.5v3M8 11.4v.1\"/>")
 
 typedef struct ns_error_info {
     const char *icon;
@@ -3040,138 +3787,183 @@ typedef struct ns_error_info {
     const char *summary;
 } ns_error_info;
 
+static char *
+error_host_port(const char *url)
+{
+    GUri *uri = g_uri_parse(url, G_URI_FLAGS_PARSE_RELAXED, NULL);
+    if (!uri)
+        return NULL;
+    const char *host = g_uri_get_host(uri);
+    int port = g_uri_get_port(uri);
+    char *out = NULL;
+    if (host && *host)
+        out = port > 0 ? g_strdup_printf("%s:%d", host, port) : g_strdup(host);
+    g_uri_unref(uri);
+    return out;
+}
+
+static void
+append_error_favicon(GString *out, const char *icon_svg)
+{
+    GString *svg = g_string_new(icon_svg);
+    g_string_replace(svg, "currentColor", "#8a93a3", 0);
+    g_string_replace(svg, "width=\"30\" height=\"30\"",
+                     "width=\"32\" height=\"32\"", 1);
+    g_string_replace(svg, "<svg ",
+                     "<svg xmlns=\"http://www.w3.org/2000/svg\" ", 1);
+    g_string_append(out, "<link rel=\"icon\" href=\"data:image/svg+xml,");
+    for (const char *p = svg->str; *p; p++) {
+        switch (*p) {
+        case '<': g_string_append(out, "%3C"); break;
+        case '>': g_string_append(out, "%3E"); break;
+        case '#': g_string_append(out, "%23"); break;
+        case '"': g_string_append_c(out, '\''); break;
+        default:  g_string_append_c(out, *p); break;
+        }
+    }
+    g_string_append(out, "\">");
+    g_string_free(svg, TRUE);
+}
+
 static const ns_error_info *
 classify_error(long status, const char *transport_error, gboolean is_file_url)
 {
     static const ns_error_info NO_NETWORK = {
-        "📡",
-        "Can't reach the network",
-        "Can't reach the network",
-        "Nordstjernen couldn't connect to any server. Your device may be "
+        ERROR_ICON_OFFLINE,
+        "Can’t reach the network",
+        "Can’t reach the network",
+        "Nordstjernen couldn’t connect to any server. Your device may be "
         "offline, or a firewall is blocking outbound traffic."
     };
     static const ns_error_info DNS = {
-        "🔍",
+        ERROR_ICON_SEARCH,
         "Server address not found",
         "Server address not found",
-        "Nordstjernen couldn't look up the host name. The address may be "
-        "mistyped, or your DNS resolver isn't responding."
+        "Nordstjernen couldn’t look up the host name. The address may be "
+        "mistyped, or your DNS resolver isn’t responding."
     };
     static const ns_error_info REFUSED = {
-        "🚫",
+        ERROR_ICON_BLOCKED,
         "Server refused the connection",
         "Server refused the connection",
         "The host is reachable but no service is listening on that port, "
         "or it actively closed the connection."
     };
+    static const ns_error_info CONNECT = {
+        ERROR_ICON_SERVER,
+        "This site can’t be reached",
+        "This site can’t be reached",
+        "Nordstjernen couldn’t connect to the server. It may be down, "
+        "or it isn’t accepting connections at this address."
+    };
     static const ns_error_info TIMEOUT = {
-        "⌛",
+        ERROR_ICON_CLOCK,
         "The connection timed out",
         "The connection timed out",
-        "The server didn't respond within the allowed time. It may be "
+        "The server didn’t respond within the allowed time. It may be "
         "overloaded or temporarily unreachable."
     };
     static const ns_error_info TLS = {
-        "🔒",
+        ERROR_ICON_LOCK,
         "Secure connection failed",
         "Secure connection failed",
-        "Nordstjernen couldn't establish a trustworthy TLS connection. "
+        "Nordstjernen couldn’t establish a trustworthy TLS connection. "
         "The certificate may be invalid, expired, or self-signed."
     };
     static const ns_error_info BAD_URL = {
-        "📝",
+        ERROR_ICON_LINK,
         "That address looks malformed",
         "That address looks malformed",
-        "The URL couldn't be parsed. Check for typos, missing slashes, "
+        "The URL couldn’t be parsed. Check for typos, missing slashes, "
         "or an unsupported scheme."
     };
     static const ns_error_info HTTP_404 = {
-        "🗺",
+        ERROR_ICON_PAGE,
         "Page not found",
         "Page not found",
         "The server is reachable, but it has no resource at that URL. "
         "The link may be outdated or the page may have moved."
     };
     static const ns_error_info HTTP_410 = {
-        "🪦",
+        ERROR_ICON_PAGE,
         "This page is gone",
         "This page is gone",
         "The server is telling us the resource has been permanently removed."
     };
     static const ns_error_info HTTP_401 = {
-        "🔐",
+        ERROR_ICON_LOCK,
         "Authentication required",
         "Authentication required",
-        "The server needs credentials Nordstjernen doesn't have. Sign in "
+        "The server needs credentials Nordstjernen doesn’t have. Sign in "
         "elsewhere first, or try a different URL."
     };
     static const ns_error_info HTTP_403 = {
-        "🚪",
+        ERROR_ICON_BLOCKED,
         "Access denied",
         "Access denied",
         "The server understood the request but refused to share this "
         "resource with us."
     };
     static const ns_error_info HTTP_429 = {
-        "🌊",
+        ERROR_ICON_CLOCK,
         "Too many requests",
         "Too many requests",
         "The server is throttling us. Wait a moment and try again."
     };
     static const ns_error_info HTTP_500 = {
-        "💥",
+        ERROR_ICON_SERVER,
         "Server error",
         "Server error",
         "The server hit an internal error processing this request. "
         "Nothing to do on our end — try again later."
     };
     static const ns_error_info HTTP_502 = {
-        "🪢",
+        ERROR_ICON_SERVER,
         "Bad gateway",
         "Bad gateway",
-        "An upstream server returned an invalid response. The site's "
+        "An upstream server returned an invalid response. The site’s "
         "infrastructure may be misconfigured."
     };
     static const ns_error_info HTTP_503 = {
-        "🛠",
+        ERROR_ICON_SERVER,
         "Service unavailable",
         "Service unavailable",
         "The server is temporarily refusing requests, usually because it "
         "is overloaded or down for maintenance."
     };
     static const ns_error_info HTTP_504 = {
-        "⏱",
+        ERROR_ICON_CLOCK,
         "Gateway timeout",
         "Gateway timeout",
-        "An upstream server didn't answer in time."
+        "An upstream server didn’t answer in time."
     };
     static const ns_error_info HTTP_GENERIC_4XX = {
-        "⚠",
+        ERROR_ICON_ALERT,
         "Request rejected",
         "Request rejected",
-        "The server didn't accept this request."
+        "The server didn’t accept this request."
     };
     static const ns_error_info HTTP_GENERIC_5XX = {
-        "⚠",
+        ERROR_ICON_SERVER,
         "Server error",
         "Server error",
         "The server reported a failure handling this request."
     };
     static const ns_error_info GENERIC = {
-        "⚠",
-        "Couldn't load page",
-        "Couldn't load page",
+        ERROR_ICON_ALERT,
+        "Couldn’t load page",
+        "Couldn’t load page",
         "Something went wrong fetching this URL."
     };
     static const ns_error_info FILE_MISSING = {
-        "📄",
+        ERROR_ICON_PAGE,
         "File not found",
         "File not found",
         "There is nothing at that path. The file may have been moved, "
         "renamed or deleted."
     };
     static const ns_error_info FILE_DENIED = {
-        "🔒",
+        ERROR_ICON_LOCK,
         "Cannot read that file",
         "Cannot read that file",
         "The file exists but this account is not allowed to read it."
@@ -3207,9 +3999,10 @@ classify_error(long status, const char *transport_error, gboolean is_file_url)
             return &BAD_URL;
         if (g_strstr_len(e, -1, "network") ||
             g_strstr_len(e, -1, "unreachable") ||
-            g_strstr_len(e, -1, "No route") ||
-            g_strstr_len(e, -1, "onnect"))
+            g_strstr_len(e, -1, "No route"))
             return &NO_NETWORK;
+        if (g_strstr_len(e, -1, "onnect"))
+            return &CONNECT;
     }
 
     switch (status) {
@@ -3237,13 +4030,17 @@ ns_build_error_page(const char *url, long status, const char *transport_error)
                                                is_file_url);
     const char *safe_url = url && *url ? url : "(no URL)";
     char *esc_url = ns_html_escape_text(safe_url);
-    char *esc_title = ns_html_escape_text(info->title);
+    char *title_host = url && *url && !is_file_url ? ns_url_host_from(url)
+                                                   : NULL;
+    char *esc_title = ns_html_escape_text(title_host && *title_host
+                                          ? title_host : info->title);
+    g_free(title_host);
     char *esc_heading = ns_html_escape_text(info->heading);
     char *esc_summary = ns_html_escape_text(info->summary);
     char *esc_detail = NULL;
     if (transport_error && *transport_error) {
         char *esc_err = ns_html_escape_text(transport_error);
-        esc_detail = g_strdup_printf("Technical detail: %s", esc_err);
+        esc_detail = g_strdup(esc_err);
         g_free(esc_err);
     } else if (status > 0) {
         esc_detail = g_strdup_printf("HTTP status: %ld", status);
@@ -3257,53 +4054,35 @@ ns_build_error_page(const char *url, long status, const char *transport_error)
         "<!doctype html><html><head><meta charset=\"utf-8\">"
         "<title>");
     g_string_append(out, esc_title);
-    g_string_append(out, " — Nordstjernen</title>"
-        "<style>"
-        "body{font-family:system-ui,-apple-system,\"Segoe UI\","
-        "Helvetica,Arial,sans-serif;background:#f5f5f8;color:#1b1b22;"
-        "margin:0;padding:0;min-height:100vh;"
-        "display:flex;align-items:center;justify-content:center}"
-        ".card{background:#fff;border:1px solid #e3e3e8;border-radius:10px;"
-        "box-shadow:0 4px 24px rgba(0,0,0,0.06);padding:36px 40px;"
-        "max-width:640px;margin:32px 16px;line-height:1.5}"
-        ".icon{font-size:48px;line-height:1;margin-bottom:14px}"
-        "h1{font-size:22px;margin:0 0 12px 0;color:#1b1b22}"
-        "p.summary{font-size:16px;color:#33333d;margin:0 0 16px 0}"
-        ".url{font-family:ui-monospace,\"SF Mono\",Menlo,Consolas,monospace;"
-        "background:#f0f0f4;border:1px solid #e3e3e8;border-radius:6px;"
-        "padding:8px 12px;font-size:13px;color:#444;overflow-wrap:anywhere;"
-        "margin:0 0 16px 0}"
-        ".detail{font-family:ui-monospace,\"SF Mono\",Menlo,Consolas,monospace;"
-        "font-size:12px;color:#666;margin:0 0 24px 0;"
-        "overflow-wrap:anywhere}"
-        ".actions{display:flex;gap:10px;flex-wrap:wrap}"
-        ".btn{display:inline-block;padding:9px 16px;border-radius:6px;"
-        "text-decoration:none;font-size:14px;font-weight:500;"
-        "border:1px solid transparent;cursor:pointer;"
-        "font-family:inherit}"
-        ".btn.primary{background:#3a63d0;color:#fff;border-color:#3a63d0}"
-        ".btn.primary:hover{background:#2f55c2}"
-        ".btn.secondary{background:#fff;color:#1b1b22;"
-        "border-color:#d0d0d8}"
-        ".btn.secondary:hover{background:#f5f5f8}"
-        ".tips{margin-top:24px;padding-top:18px;border-top:1px solid #ececf0;"
-        "color:#555;font-size:13px}"
-        ".tips ul{margin:8px 0 0 0;padding-left:20px}"
-        ".tips li{margin:3px 0}"
-        "@media (prefers-color-scheme: dark){"
-        "body{background:#101218;color:#e6e8ec}"
-        ".card{background:#1d2027;border-color:#2a2e36;"
-        "box-shadow:0 4px 24px rgba(0,0,0,0.4)}"
-        "h1{color:#e6e8ec}"
-        "p.summary{color:#c3c9d4}"
-        ".url{background:#14161b;border-color:#2a2e36;color:#aab2c0}"
-        ".detail{color:#8b93a1}"
-        ".btn.secondary{background:#2a2e36;color:#e6e8ec;border-color:#3a3f49}"
-        ".btn.secondary:hover{background:#333842}"
-        ".tips{border-top-color:#2a2e36;color:#9aa3b2}"
-        "}"
+    g_string_append(out, "</title>");
+    append_error_favicon(out, info->icon);
+    g_string_append(out,
+        "<meta name=\"color-scheme\" content=\"light dark\">"
+        "<style>" NS_ABOUT_BASE_CSS
+        "body{display:flex;align-items:center;justify-content:center;"
+        "min-height:100vh;padding:32px 18px}"
+        ".card{width:100%;max-width:600px;padding:36px 38px 30px}"
+        ".icon{display:flex;align-items:center;justify-content:center;"
+        "width:64px;height:64px;margin-bottom:20px;border-radius:20px;"
+        "background:var(--accent-soft);color:var(--accent)}"
+        "h1{margin:0 0 10px;font-size:24px;letter-spacing:-.01em;"
+        "line-height:1.25}"
+        "p.summary{margin:0 0 20px;color:var(--muted);font-size:15.5px}"
+        ".actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:4px}"
+        ".host{display:inline-block;margin:0 0 22px;padding:6px 12px;"
+        "border-radius:8px;background:var(--field);font-family:var(--mono);"
+        "font-size:13px;overflow-wrap:anywhere}"
+        ".tips{margin-top:26px;padding-top:20px;"
+        "border-top:1px solid var(--line);"
+        "color:var(--muted);font-size:13.5px}"
+        ".tips strong{color:var(--text)}"
+        ".tips ul{margin:8px 0 0;padding-left:20px}"
+        ".tips li{margin:4px 0}"
+        "details{margin-top:14px}"
+        ".detail{margin:8px 0 0;font-family:var(--mono);font-size:12px;"
+        "color:var(--muted);overflow-wrap:anywhere}"
         "</style></head><body>"
-        "<div class=\"card\">"
+        "<main class=\"card\">"
         "<div class=\"icon\">");
     g_string_append(out, info->icon);
     g_string_append(out, "</div>"
@@ -3312,15 +4091,16 @@ ns_build_error_page(const char *url, long status, const char *transport_error)
     g_string_append(out, "</h1>"
         "<p class=\"summary\">");
     g_string_append(out, esc_summary);
-    g_string_append(out, "</p>"
-        "<p class=\"url\">");
-    g_string_append(out, esc_url);
     g_string_append(out, "</p>");
-    if (esc_detail) {
-        g_string_append(out, "<p class=\"detail\">");
-        g_string_append(out, esc_detail);
+    char *host = url && *url && !is_file_url ? error_host_port(url) : NULL;
+    if (host && *host) {
+        char *esc_host = ns_html_escape_text(host);
+        g_string_append(out, "<p class=\"host\">");
+        g_string_append(out, esc_host);
         g_string_append(out, "</p>");
+        g_free(esc_host);
     }
+    g_free(host);
     g_string_append(out, "<div class=\"actions\">");
     if (can_retry) {
         g_string_append(out, "<a class=\"btn primary\" href=\"");
@@ -3328,12 +4108,11 @@ ns_build_error_page(const char *url, long status, const char *transport_error)
         g_string_append(out, "\">Try again</a>");
     }
     g_string_append(out,
-        "<button class=\"btn secondary\" "
+        "<button class=\"btn\" "
         "onclick=\"history.back()\">Go back</button>"
-        "<a class=\"btn secondary\" href=\"about:start\">Start page</a>"
         "</div>"
         "<div class=\"tips\">"
-        "<strong>What to try:</strong>"
+        "<strong>What to try</strong>"
         "<ul>");
     if (is_file_url) {
         g_string_append(out,
@@ -3342,15 +4121,30 @@ ns_build_error_page(const char *url, long status, const char *transport_error)
             "<li>Open the enclosing folder to browse what is there.</li>");
     } else {
         g_string_append(out,
-            "<li>Double-check the address bar for typos.</li>"
-            "<li>Make sure your internet connection is working.</li>"
-            "<li>Reload the page in a moment — temporary outages do "
-            "happen.</li>");
+            "<li>Double-check the address bar for typos.</li>");
+        if (strcmp(info->icon, ERROR_ICON_OFFLINE) == 0 ||
+            strcmp(info->icon, ERROR_ICON_SEARCH) == 0)
+            g_string_append(out,
+                "<li>Make sure your internet connection is working.</li>");
+        else
+            g_string_append(out,
+                "<li>Check that the server at this address is running.</li>");
+
+    }
+    g_string_append(out, "</ul>");
+    g_string_append(out, "<details><summary>Details</summary>"
+                         "<p class=\"detail\">");
+    g_string_append(out, esc_url);
+    g_string_append(out, "</p>");
+    if (esc_detail) {
+        g_string_append(out, "<p class=\"detail\">");
+        g_string_append(out, esc_detail);
+        g_string_append(out, "</p>");
     }
     g_string_append(out,
-        "</ul>"
+        "</details>"
         "</div>"
-        "</div></body></html>");
+        "</main></body></html>");
 
     g_free(esc_url);
     g_free(esc_title);
@@ -3673,9 +4467,17 @@ file_mtime_label(gint64 mtime)
     if (mtime <= 0) return g_strdup("");
     GDateTime *dt = g_date_time_new_from_unix_local(mtime);
     if (!dt) return g_strdup("");
-    char *out = g_date_time_format(dt, "%Y-%m-%d %H:%M");
+    static const char *const months[] = {
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct",
+        "Nov", "Dec" };
+    char *out = g_strdup_printf("%d %s %d, %02d:%02d",
+                                g_date_time_get_day_of_month(dt),
+                                months[g_date_time_get_month(dt) - 1],
+                                g_date_time_get_year(dt),
+                                g_date_time_get_hour(dt),
+                                g_date_time_get_minute(dt));
     g_date_time_unref(dt);
-    return out ? out : g_strdup("");
+    return out;
 }
 
 static char *
@@ -3700,6 +4502,123 @@ file_directory_error_page(const char *url, long status, const char *error)
     return html ? html : g_strdup("<!doctype html><meta charset=utf-8>"
                                   "<title>Cannot read folder</title>"
                                   "<p>Cannot read folder.</p>");
+}
+
+#define DIR_LISTING_ICON(paths) \
+    "<svg width=\"18\" height=\"18\" viewBox=\"0 0 16 16\" fill=\"none\" " \
+    "stroke=\"currentColor\" stroke-width=\"1.4\" stroke-linecap=\"round\" " \
+    "stroke-linejoin=\"round\">" paths "</svg>"
+#define DIR_LISTING_ICON_FOLDER DIR_LISTING_ICON( \
+    "<path d=\"M1.75 4.25c0-.83.67-1.5 1.5-1.5h2.9l1.5 1.75h5.1c.83 0 " \
+    "1.5.67 1.5 1.5v5.75c0 .83-.67 1.5-1.5 1.5H3.25c-.83 0-1.5-.67-1.5" \
+    "-1.5z\"/>")
+#define DIR_LISTING_ICON_FILE DIR_LISTING_ICON( \
+    "<path d=\"M4 1.75h4.75L12 5v9.25H4zM8.5 1.75V5.25H12\"/>")
+#define DIR_LISTING_ICON_PARENT DIR_LISTING_ICON( \
+    "<path d=\"M8 13.25V3.5M4.25 7.25 8 3.5l3.75 3.75\"/>")
+
+static char *
+dir_listing_heading(const char *title)
+{
+    char *trimmed = g_strdup(title);
+    gsize len = strlen(trimmed);
+    while (len > 1 && trimmed[len - 1] == '/')
+        trimmed[--len] = '\0';
+    const char *slash = strrchr(trimmed, '/');
+    char *name = g_strdup(slash && slash[1] ? slash + 1 : trimmed);
+    g_free(trimmed);
+    return name;
+}
+
+static GString *
+dir_listing_begin(const char *title, const char *parent_uri)
+{
+    char *esc_title = ns_html_escape_text(title);
+    char *heading = dir_listing_heading(title);
+    char *esc_heading = ns_html_escape_text(heading);
+    char *esc_parent = parent_uri ? ns_html_escape_text(parent_uri) : NULL;
+    GString *out = g_string_new(NULL);
+    g_string_append(out, "<!doctype html><html lang=\"en\"><head>"
+        "<meta charset=\"utf-8\">"
+        "<meta name=\"color-scheme\" content=\"light dark\">");
+    g_string_append(out, "<title>");
+    g_string_append(out, esc_heading);
+    g_string_append(out, "</title>" NS_ABOUT_ICON_FOLDER
+        "<style>" NS_ABOUT_BASE_CSS
+        ".wrap{max-width:860px;margin:0 auto;padding:36px 24px 56px}"
+        "h1{margin:0;font-size:28px;letter-spacing:-.02em;line-height:1.2;"
+        "overflow-wrap:anywhere}"
+        ".path{margin:6px 0 22px;font-family:var(--mono);font-size:12.5px;"
+        "color:var(--muted);overflow-wrap:anywhere}"
+        ".card{padding:4px 8px}"
+        "table{width:100%;border-collapse:collapse;font-size:14px}"
+        "th{padding:12px 12px 10px;text-align:left;font-size:12.5px;"
+        "font-weight:600;color:var(--muted);border-bottom:1px solid var(--line)}"
+        "td{height:32px;padding:0 12px;border-bottom:1px solid var(--line)}"
+        "tbody tr:last-child td{border-bottom:0}"
+        "td.name{width:100%;overflow-wrap:anywhere}"
+        "td.name a{display:flex;align-items:center;gap:10px;"
+        "color:var(--text);font-weight:500}"
+        "td.name a:hover{color:var(--accent);text-decoration:none}"
+        ".size,.date{white-space:nowrap;color:var(--muted);"
+        "font-variant-numeric:tabular-nums}"
+        "th.size,td.size,th.date,td.date{text-align:right}"
+        ".ic{flex:0 0 auto;display:flex;color:var(--faint)}"
+        ".dir .ic,.up .ic{color:var(--accent)}"
+        "</style></head><body><main class=\"wrap\"><h1>");
+    g_string_append(out, esc_heading);
+    g_string_append(out, "</h1><p class=\"path\">");
+    g_string_append(out, esc_title);
+    g_string_append(out, "</p><div class=\"card\"><table><thead><tr>"
+        "<th>Name</th><th class=\"size\">Size</th>"
+        "<th class=\"date\">Date modified</th>"
+        "</tr></thead><tbody>");
+    if (parent_uri) {
+        g_string_append(out, "<tr class=\"up\"><td class=\"name\"><a href=\"");
+        g_string_append(out, esc_parent);
+        g_string_append(out, "\"><span class=\"ic\" aria-hidden=\"true\">"
+            DIR_LISTING_ICON_PARENT "</span>Parent folder</a></td>"
+            "<td class=\"size\"></td><td class=\"date\"></td></tr>");
+    }
+    g_free(esc_title);
+    g_free(heading);
+    g_free(esc_heading);
+    g_free(esc_parent);
+    return out;
+}
+
+static void
+dir_listing_row(GString *out, const char *uri, const char *name,
+                gboolean is_dir, const char *size, const char *date)
+{
+    char *esc_uri = ns_html_escape_text(uri);
+    char *esc_name = ns_html_escape_text(name);
+    char *esc_size = ns_html_escape_text(size);
+    char *esc_date = ns_html_escape_text(date);
+    g_string_append(out, is_dir ? "<tr class=\"dir\">" : "<tr class=\"file\">");
+    g_string_append(out, "<td class=\"name\"><a href=\"");
+    g_string_append(out, esc_uri);
+    g_string_append(out, "\"><span class=\"ic\" aria-hidden=\"true\">");
+    g_string_append(out, is_dir ? DIR_LISTING_ICON_FOLDER
+                                : DIR_LISTING_ICON_FILE);
+    g_string_append(out, "</span>");
+    g_string_append(out, esc_name);
+    g_string_append(out, "</a></td><td class=\"size\">");
+    g_string_append(out, esc_size);
+    g_string_append(out, "</td><td class=\"date\">");
+    g_string_append(out, esc_date);
+    g_string_append(out, "</td></tr>");
+    g_free(esc_uri);
+    g_free(esc_name);
+    g_free(esc_size);
+    g_free(esc_date);
+}
+
+static char *
+dir_listing_end(GString *out)
+{
+    g_string_append(out, "</tbody></table></div></main></body></html>");
+    return g_string_free(out, FALSE);
 }
 
 static char *
@@ -3745,75 +4664,22 @@ file_directory_listing_page(const char *path, const char *url, long *status_out)
     g_ptr_array_sort(entries, file_listing_entry_compare);
 
     char *display_path = g_filename_display_name(path);
-    char *esc_path = ns_html_escape_text(display_path ? display_path : path);
     char *parent_uri = file_listing_parent_uri(path);
-    char *esc_parent = parent_uri ? ns_html_escape_text(parent_uri) : NULL;
-    GString *out = g_string_new(NULL);
-    g_string_append(out, "<!doctype html><html><head><meta charset=\"utf-8\">");
-    g_string_append(out, "<title>Index of ");
-    g_string_append(out, esc_path);
-    g_string_append(out, "</title><style>"
-        "body{font-family:serif;margin:8px;color:#000;background:#fff}"
-        "h1{font-size:2em;margin:.4em 0}"
-        "table{border-collapse:collapse}"
-        "th{text-align:left;font-weight:bold;padding:0 3em .25em 0}"
-        "td{padding:0 3em 0 0;white-space:nowrap}"
-        "td.name{min-width:22em}"
-        "td.size{text-align:right}"
-        ".ico{display:inline-block;width:1.35em;margin-right:.35em;"
-        "text-align:center;font-family:\"Segoe UI Emoji\",\"Apple Color Emoji\","
-        "\"Noto Color Emoji\",sans-serif}"
-        "a{color:#00e;text-decoration:underline}"
-        "hr{border:0;border-top:1px solid #bbb;margin:.6em 0}"
-        "</style></head><body><h1>Index of ");
-    g_string_append(out, esc_path);
-    g_string_append(out, "</h1><hr><table><thead><tr>"
-        "<th>Name</th><th>Size</th><th>Date modified</th>"
-        "</tr></thead><tbody>");
-    if (parent_uri) {
-        g_string_append(out, "<tr><td class=\"name\"><span class=\"ico dir\""
-            " aria-hidden=\"true\">&#128193;</span><a href=\"");
-        g_string_append(out, esc_parent);
-        g_string_append(out, "\">../</a></td><td class=\"size\"></td>"
-            "<td></td></tr>");
-    }
+    GString *out = dir_listing_begin(display_path ? display_path : path,
+                                     parent_uri);
     for (guint i = 0; i < entries->len; i++) {
         ns_file_listing_entry *e = g_ptr_array_index(entries, i);
-        char *esc_uri = ns_html_escape_text(e->uri);
-        char *esc_name = ns_html_escape_text(e->display ? e->display : e->name);
         char *size = e->is_dir ? g_strdup("") : file_size_label(e->size);
         char *date = e->have_stat ? file_mtime_label(e->mtime) : g_strdup("");
-        char *esc_size = ns_html_escape_text(size);
-        char *esc_date = ns_html_escape_text(date);
-        g_string_append(out, "<tr><td class=\"name\"><span class=\"ico ");
-        g_string_append(out, e->is_dir ? "dir" : "file");
-        g_string_append(out, "\" aria-hidden=\"true\">");
-        g_string_append(out, e->is_dir ? "&#128193;" : "&#128196;");
-        g_string_append(out, "</span><a href=\"");
-        g_string_append(out, esc_uri);
-        g_string_append(out, "\">");
-        g_string_append(out, esc_name);
-        if (e->is_dir)
-            g_string_append_c(out, '/');
-        g_string_append(out, "</a></td><td class=\"size\">");
-        g_string_append(out, esc_size);
-        g_string_append(out, "</td><td>");
-        g_string_append(out, esc_date);
-        g_string_append(out, "</td></tr>");
-        g_free(esc_uri);
-        g_free(esc_name);
+        dir_listing_row(out, e->uri, e->display ? e->display : e->name,
+                        e->is_dir, size, date);
         g_free(size);
         g_free(date);
-        g_free(esc_size);
-        g_free(esc_date);
     }
-    g_string_append(out, "</tbody></table><hr></body></html>");
     g_ptr_array_free(entries, TRUE);
     g_free(display_path);
-    g_free(esc_path);
     g_free(parent_uri);
-    g_free(esc_parent);
-    return g_string_free(out, FALSE);
+    return dir_listing_end(out);
 }
 
 typedef struct ns_ftp_listing_entry {
@@ -4041,73 +4907,19 @@ ftp_directory_listing_page(const char *url, GByteArray *body)
     g_free(listing);
     g_ptr_array_sort(entries, ftp_listing_entry_compare);
 
-    char *esc_url = ns_html_escape_text(url ? url : "ftp://");
     char *parent_uri = ftp_listing_parent_uri(url);
-    char *esc_parent = parent_uri ? ns_html_escape_text(parent_uri) : NULL;
-    GString *out = g_string_new(NULL);
-    g_string_append(out, "<!doctype html><html><head><meta charset=\"utf-8\">");
-    g_string_append(out, "<title>Index of ");
-    g_string_append(out, esc_url);
-    g_string_append(out, "</title><style>"
-        "body{font-family:serif;margin:8px;color:#000;background:#fff}"
-        "h1{font-size:2em;margin:.4em 0}"
-        "table{border-collapse:collapse}"
-        "th{text-align:left;font-weight:bold;padding:0 3em .25em 0}"
-        "td{padding:0 3em 0 0;white-space:nowrap}"
-        "td.name{min-width:22em}"
-        "td.size{text-align:right}"
-        ".ico{display:inline-block;width:1.35em;margin-right:.35em;"
-        "text-align:center;font-family:\"Segoe UI Emoji\",\"Apple Color Emoji\","
-        "\"Noto Color Emoji\",sans-serif}"
-        "a{color:#00e;text-decoration:underline}"
-        "hr{border:0;border-top:1px solid #bbb;margin:.6em 0}"
-        "</style></head><body><h1>Index of ");
-    g_string_append(out, esc_url);
-    g_string_append(out, "</h1><hr><table><thead><tr>"
-        "<th>Name</th><th>Size</th><th>Date modified</th>"
-        "</tr></thead><tbody>");
-    if (parent_uri) {
-        g_string_append(out, "<tr><td class=\"name\"><span class=\"ico dir\""
-            " aria-hidden=\"true\">&#128193;</span><a href=\"");
-        g_string_append(out, esc_parent);
-        g_string_append(out, "\">../</a></td><td class=\"size\"></td>"
-            "<td></td></tr>");
-    }
+    GString *out = dir_listing_begin(url ? url : "ftp://", parent_uri);
     for (guint i = 0; i < entries->len; i++) {
         ns_ftp_listing_entry *e = g_ptr_array_index(entries, i);
-        char *esc_uri = ns_html_escape_text(e->uri);
-        char *esc_name = ns_html_escape_text(e->display ? e->display : e->name);
         char *size = (!e->is_dir && e->have_size) ? file_size_label(e->size)
                                                   : g_strdup("");
-        char *esc_size = ns_html_escape_text(size);
-        char *esc_date = ns_html_escape_text(e->date ? e->date : "");
-        g_string_append(out, "<tr><td class=\"name\"><span class=\"ico ");
-        g_string_append(out, e->is_dir ? "dir" : "file");
-        g_string_append(out, "\" aria-hidden=\"true\">");
-        g_string_append(out, e->is_dir ? "&#128193;" : "&#128196;");
-        g_string_append(out, "</span><a href=\"");
-        g_string_append(out, esc_uri);
-        g_string_append(out, "\">");
-        g_string_append(out, esc_name);
-        if (e->is_dir)
-            g_string_append_c(out, '/');
-        g_string_append(out, "</a></td><td class=\"size\">");
-        g_string_append(out, esc_size);
-        g_string_append(out, "</td><td>");
-        g_string_append(out, esc_date);
-        g_string_append(out, "</td></tr>");
-        g_free(esc_uri);
-        g_free(esc_name);
+        dir_listing_row(out, e->uri, e->display ? e->display : e->name,
+                        e->is_dir, size, e->date ? e->date : "");
         g_free(size);
-        g_free(esc_size);
-        g_free(esc_date);
     }
-    g_string_append(out, "</tbody></table><hr></body></html>");
     g_ptr_array_free(entries, TRUE);
-    g_free(esc_url);
     g_free(parent_uri);
-    g_free(esc_parent);
-    return g_string_free(out, FALSE);
+    return dir_listing_end(out);
 }
 
 static gboolean
@@ -4153,23 +4965,63 @@ maybe_guess_ftp_content_type(ns_response *resp)
     g_free(ctype);
 }
 
-static gboolean
-ns_file_access_allowed(const char *top_url)
+static char *
+file_url_canonical_path(const char *url)
 {
-    if (!g_allow_file_urls) return FALSE;
-    if (!top_url || !*top_url) return TRUE;
-    return g_str_has_prefix(top_url, "file:");
+    g_autofree char *bare = g_strdup(url);
+    char *cut = strpbrk(bare, "?#");
+    if (cut) *cut = '\0';
+    g_autofree char *uri_path = g_filename_from_uri(bare, NULL, NULL);
+    return uri_path ? g_canonicalize_filename(uri_path, NULL) : NULL;
+}
+
+static char *
+file_url_directory(const char *url)
+{
+    g_autofree char *canon = file_url_canonical_path(url);
+    if (!canon) return NULL;
+    g_autofree char *bare = g_strdup(url);
+    char *cut = strpbrk(bare, "?#");
+    if (cut) *cut = '\0';
+    gboolean is_dir = g_str_has_suffix(bare, "/") ||
+                      g_file_test(canon, G_FILE_TEST_IS_DIR);
+    g_autofree char *dir = is_dir ? g_strdup(canon) : g_path_get_dirname(canon);
+    if (g_str_has_suffix(dir, G_DIR_SEPARATOR_S)) return g_steal_pointer(&dir);
+    return g_strconcat(dir, G_DIR_SEPARATOR_S, NULL);
 }
 
 static gboolean
-synthesize_file_response(const char *url, const char *top_url, ns_response *resp)
+ns_file_access_allowed(const char *url, const char *top_url,
+                       gboolean is_navigation, const char **reason)
+{
+    if (!g_allow_file_urls) {
+        *reason = "local file access is disabled";
+        return FALSE;
+    }
+    if (!top_url || !*top_url) return TRUE;
+    if (!g_str_has_prefix(top_url, "file:")) {
+        *reason = "local file access is not allowed from a remote page";
+        return FALSE;
+    }
+    if (is_navigation) return TRUE;
+    g_autofree char *dir = file_url_directory(top_url);
+    g_autofree char *canon = file_url_canonical_path(url);
+    if (dir && canon && g_str_has_prefix(canon, dir)) return TRUE;
+    *reason = "a local page may only load files from its own directory "
+              "and the directories below it";
+    return FALSE;
+}
+
+static gboolean
+synthesize_file_response(const char *url, const char *top_url,
+                         gboolean is_navigation, ns_response *resp)
 {
     if (!url || !g_str_has_prefix(url, "file:")) return FALSE;
-    if (!ns_file_access_allowed(top_url)) {
+    const char *reason = NULL;
+    if (!ns_file_access_allowed(url, top_url, is_navigation, &reason)) {
         resp->final_url = g_strdup(url);
         resp->status = 0;
-        resp->error = g_strdup("local file access is not allowed from a "
-                               "remote page");
+        resp->error = g_strdup(reason);
         return TRUE;
     }
     char *uri_path = g_filename_from_uri(url, NULL, NULL);
@@ -4219,291 +5071,350 @@ synthesize_file_response(const char *url, const char *top_url, ns_response *resp
     return TRUE;
 }
 
-static const char k_about_start_template[] =
-    "<!doctype html><html lang=\"en\"><head>"
-    "<meta charset=\"utf-8\">"
-    "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
-    "<meta name=\"color-scheme\" content=\"light dark\">"
-    "<title>Home</title>"
-    "<style>\n"
-    "html, body { background:#ffffff; color:#111418;"
-    " font-family: system-ui, -apple-system, \"Segoe UI\","
-    " Helvetica, Arial, sans-serif; margin:0; padding:0; min-height:100%; }\n"
-    ".wrap { max-width: 760px; margin: 0 auto; padding: 34px 24px 32px;"
-    " box-sizing:border-box; }\n"
-    ".head { text-align:center; margin-bottom:18px; }\n"
-    ".mark { display:block; width:58px; height:58px; line-height:58px;"
-    " margin:0 auto 12px; border:1px solid #d9dee7; border-radius:14px;"
-    " background:#f6f8fb; color:#1b2a4a; font-weight:700;"
-    " font-size:1.7em; text-align:center; }\n"
-    ".mark-img { display:block; width:58px; height:58px;"
-    " margin:0 auto 12px; border-radius:14px; object-fit:cover; }\n"
-    ".hgroup { display:block; text-align:center; }\n"
-    ".title { font-size: 1.5em; font-weight: 600; line-height:1.2; }\n"
-    ".tagline { color:#5b6470; font-style: italic; font-size: 0.84em;"
-    " margin:4px auto 0; line-height:1.25; max-width:36em; }\n"
-    ".intro { color:#4b5563; text-align:center; line-height:1.5;"
-    " margin:0 auto 22px; max-width:620px; }\n"
-    ".search { display:flex; gap:10px; margin:0 0 18px; }\n"
-    ".search input { flex:1 1 auto; border:1px solid #c9cfd9;"
-    " background:#ffffff; color:#111418; border-radius:10px;"
-    " padding:13px 16px; font:inherit; font-size:1.03em; outline:none; }\n"
-    ".search input:focus { border-color:#2d6cf6; }\n"
-    ".search button { border:0; background:#2d6cf6; color:#fff;"
-    " border-radius:10px; padding:13px 22px; font:inherit; font-weight:600;"
-    " cursor:pointer; }\n"
-    ".search button:hover { background:#2560d8; }\n"
-    ".links { text-align:center; color:#6b7280; font-size:0.86em;"
-    " line-height:1.7; }\n"
-    ".links a { color:#2d6cf6; margin:0 8px; }\n"
-    "@media (max-width:560px) { .wrap { padding:24px 24px 28px; }"
-    " .head { margin-bottom:18px; }"
-    " .mark { width:48px; height:48px; line-height:48px; font-size:1.4em;"
-    " margin-bottom:10px; }"
-    " .mark-img { width:48px; height:48px; margin-bottom:10px; }"
-    " .title { font-size:1.28em; }"
-    " .tagline { display:none; }"
-    " .intro { display:none; }"
-    " .search { flex-direction:column; gap:8px; }"
-    " .search button { width:100%; }"
-    " .links a { display:inline-block; margin:0 5px 4px; } }\n"
-    "@media (prefers-color-scheme: dark) {"
-    " html, body { background:#16181d; color:#e6e8ec; }"
-    " .mark { border-color:#343841; background:#20232a; color:#cfd6e4; }"
-    " .tagline { color:#9aa3b2; }"
-    " .intro { color:#aab2c0; }"
-    " .search input { background:#20232a; border-color:#343841;"
-    " color:#e6e8ec; }"
-    " .links { color:#8b93a1; } }\n"
-    "</style></head>"
-    "<body><main class=\"wrap\">"
-    "__ND_SPLASH__"
-    "<form class=\"search\" id=\"dsearch\">"
-    "<input id=\"sq\" name=\"q\" autocomplete=\"off\" autofocus dir=\"auto\""
-    " aria-label=\"Search the web\""
-    " size=\"__ND_SEARCH_SIZE__\""
-    " placeholder=\"Search (__ND_SEARCH_NAME__):\">"
-    "<button type=\"submit\">Search</button>"
-    "</form>"
-    "<p class=\"links\">"
-    "<a href=\"about:history\">History</a>"
-    "<a href=\"about:license\">License</a>"
-    "<a href=\"https://nordstjernen.org/privacy\">Privacy</a>"
-    "<a href=\"https://nordstjernen.org\">nordstjernen.org</a>"
-    "</p>"
-    "</main>"
-    "<script>\n"
-    "var searchUrl='__ND_SEARCH_URL__';\n"
-    "var dsearch=document.getElementById('dsearch');\n"
-    "var sq=document.getElementById('sq');\n"
-    "dsearch.addEventListener('submit',function(e){e.preventDefault();\n"
-    " var s=sq.value.trim(); if(!s) return;\n"
-    " window.location.href=searchUrl.indexOf('%s')>=0\n"
-    "  ? searchUrl.replace('%s',encodeURIComponent(s))\n"
-    "  : searchUrl+encodeURIComponent(s);});\n"
-    "try{sq.focus();}catch(e){}\n"
-    "</script></body></html>";
-
 static const char k_about_nordstjernen_template[] =
     "<!doctype html><html lang=\"en\"><head>"
     "<meta charset=\"utf-8\">"
     "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
     "<meta name=\"color-scheme\" content=\"light dark\">"
-    "<title>About Nordstjernen</title>"
-    "<style>\n"
-    "html, body { background:#ffffff; color:#111418;"
-    " font-family: system-ui, -apple-system, \"Segoe UI\","
-    " Helvetica, Arial, sans-serif; margin:0; padding:0; min-height:100%; }\n"
-    ".wrap { max-width: 640px; margin: 0 auto; padding: 40px 24px 32px;"
-    " box-sizing:border-box; }\n"
-    ".head { text-align:center; margin-bottom:22px; }\n"
-    ".mark-img { display:block; width:104px; height:104px;"
-    " margin:0 auto 16px; border-radius:22px; object-fit:cover; }\n"
-    ".title { font-size: 1.7em; font-weight: 600; line-height:1.15; }\n"
-    ".ver { color:#6b7280; font-size:0.92em; margin-top:5px; }\n"
-    ".intro { color:#4b5563; text-align:center; line-height:1.55;"
-    " margin:0 auto 18px; max-width:560px; }\n"
-    ".intro b { color:#111418; }\n"
-    ".license { max-width:560px; margin:24px auto 8px;"
-    " border-top:1px solid #e6e9ef; padding-top:22px; }\n"
-    ".license h2 { font-size:1.02em; font-weight:600; margin:0 0 8px;"
-    " text-align:center; }\n"
-    ".license p { color:#4b5563; line-height:1.55; font-size:0.92em;"
-    " margin:0 auto 10px; text-align:center; }\n"
-    ".license .third { color:#6b7280; font-size:0.86em; }\n"
-    ".docs { list-style:none; margin:16px auto 0; padding:0;"
-    " max-width:400px; }\n"
-    ".docs li { margin:0 0 8px; }\n"
-    ".docs a { color:#2d6cf6; font-weight:600; font-size:0.95em;"
-    " text-decoration:none; }\n"
-    ".docs a:hover { text-decoration:underline; }\n"
-    ".diag { max-width:560px; margin:26px auto 0; text-align:left;"
-    " border-top:1px solid #e6e9ef; padding-top:20px; }\n"
-    ".diag h3 { font-size:0.72em; text-transform:uppercase;"
-    " letter-spacing:0.05em; color:#8a94a3; font-weight:700;"
-    " margin:18px 0 6px; }\n"
-    ".diag h3:first-child { margin-top:0; }\n"
-    ".drow { display:flex; justify-content:space-between; gap:18px;"
-    " padding:5px 0; border-bottom:1px solid #f0f2f5; font-size:0.85em; }\n"
-    ".dk { color:#4b5563; flex:0 0 auto; }\n"
-    ".dv { color:#111418; text-align:right; word-break:break-word;"
-    " font-family:ui-monospace,\"SF Mono\",Menlo,Consolas,monospace; }\n"
-    ".dv.on { color:#137a3f; font-family:inherit; }\n"
-    ".dv.off { color:#9aa3af; font-family:inherit; }\n"
-    ".copy { text-align:center; color:#6b7280; font-size:0.85em;"
-    " margin:26px 0 14px; }\n"
-    ".links { text-align:center; color:#6b7280; font-size:0.86em;"
-    " line-height:1.7; }\n"
-    ".links a { color:#2d6cf6; margin:0 8px; }\n"
-    "@media (max-width:560px) { .wrap { padding:28px 22px; }"
-    " .mark-img { width:84px; height:84px; }"
-    " .title { font-size:1.42em; }"
-    " .drow { font-size:0.8em; }"
-    " .links a { display:inline-block; margin:0 5px 4px; } }\n"
-    "@media (prefers-color-scheme: dark) {"
-    " html, body { background:#16181d; color:#e6e8ec; }"
-    " .ver, .copy, .links, .license .third { color:#8b93a1; }"
-    " .intro, .license p, .dk { color:#aab2c0; }"
-    " .intro b, .dv { color:#e6e8ec; }"
-    " .license, .diag { border-top-color:#2a2e36; }"
-    " .drow { border-bottom-color:#23262d; }"
-    " .diag h3 { color:#79818f; }"
-    " .dv.on { color:#4ac97e; }"
-    " .dv.off { color:#6b7480; } }\n"
+    "<title>" NS_TR("About Nordstjernen") "</title>" NS_ABOUT_ICON_INFO
+    "<style>\n" NS_ABOUT_BASE_CSS
+    ".wrap{max-width:860px;margin:0 auto;padding:36px 24px 48px}\n"
+    ".head{display:flex;align-items:center;gap:18px;margin:0 4px 26px}\n"
+    ".mark-img{width:64px;height:64px;border-radius:17px}\n"
+    ".head h1{margin:0;font-size:30px;font-weight:700;letter-spacing:-.02em;"
+    "line-height:1.15}\n"
+    ".head p{margin:2px 0 0;color:var(--muted);font-size:14px}\n"
+    ".head .actions{margin-top:12px}\n"
+    ".card{padding:20px;margin-bottom:26px}\n"
+    ".card p{margin:0 0 10px;color:var(--muted);font-size:14px}\n"
+    ".card p b{color:var(--text)}\n"
+    ".actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:14px}\n"
+    ".diag h3{margin:20px 0 6px;font-size:13.5px;font-weight:600;"
+    "color:var(--muted)}\n"
+    ".diag h3:first-child{margin-top:0}\n"
+    ".drow{display:flex;justify-content:space-between;gap:20px;"
+    "padding:7px 0;border-bottom:1px solid var(--line);font-size:13.5px}\n"
+    ".drow:last-child{border-bottom:0}\n"
+    ".dk{color:var(--text);font-weight:500;flex:0 0 auto}\n"
+    ".dv{color:var(--text);text-align:right;word-break:break-word;"
+    "font-size:13px;font-variant-numeric:tabular-nums}\n"
+    ".dv.on{color:var(--ok);font-weight:600}\n"
+    ".dv.on::before{content:\"\";display:inline-block;width:9px;"
+    "height:5px;margin:0 7px 3px 0;border-left:1.7px solid currentColor;"
+    "border-bottom:1.7px solid currentColor;transform:rotate(-45deg)}\n"
+    ".dv.off{color:var(--muted)}\n"
+    ".drow.long{flex-direction:column;gap:3px}\n"
+    ".drow.long .dv{text-align:left;font-family:var(--mono);font-size:12px;"
+    "color:var(--muted);overflow-wrap:anywhere}\n"
+    "details.tech{margin:0 0 26px}\n"
+    "details.tech > summary{margin:0 0 10px 12px;font-size:16px}\n"
+    "details.tech .card{margin-bottom:0}\n"
+    ".group-label .edit{margin-right:20px;font-size:13px;"
+    "font-weight:600;color:var(--accent-text)}\n"
+    ".ext-id{display:block;color:var(--muted);font-weight:400;"
+    "font-size:12.5px;overflow-wrap:anywhere}\n"
+    ".card code{font-family:var(--mono);font-size:12.5px;"
+    "overflow-wrap:anywhere}\n"
+    ".foot{display:flex;flex-wrap:wrap;justify-content:center;gap:18px;"
+    "margin-top:26px;font-size:13px}\n"
+    ".foot a{color:var(--muted)}\n"
+    "@media (max-width:560px){.head{flex-direction:column;"
+    "align-items:flex-start}.drow{font-size:12.5px}}\n"
     "</style></head>"
     "<body><main class=\"wrap\">"
-    "<div class=\"head\">"
-    "__ND_LOGO_MARK__"
-    "<div class=\"title\">Nordstjernen</div>"
-    "<div class=\"ver\">Version " NS_VERSION "</div>"
+    "<div class=\"head\">__ND_LOGO_MARK__<div>"
+    "<h1>Nordstjernen Web Browser</h1>"
+    "<p>__ND_BUILD__</p>"
+    "<div class=\"actions\">"
+    "<button class=\"btn primary\" id=\"copy\" type=\"button\">"
+    NS_TR("Copy details") "</button>"
+    "<a class=\"btn\" href=\"about:settings\">" NS_TR("Settings") "</a>"
+    "</div></div></div>"
+    "<h2 class=\"group-label\">" NS_TR("Privacy & security")
+    "<a class=\"edit\" href=\"about:settings#privacy\">"
+    NS_TR("Change in Settings") "</a></h2>"
+    "<section class=\"card\">__ND_SECURITY__</section>"
+    "<h2 class=\"group-label\">" NS_TR("Extensions") "</h2>"
+    "<section class=\"card\">__ND_EXTENSIONS__</section>"
+    "<details class=\"tech\" open><summary>" NS_TR("Technical details")
+    "</summary><section class=\"card\">__ND_DIAG__</section></details>"
+    "<h2 class=\"group-label\">" NS_TR("License") "</h2>"
+    "<section class=\"card\">"
+    "<p>" NS_TR("Nordstjernen is \xc2\xa9 2026 Andreas R\xc3\xb8sdal, free to "
+    "use, change and share under the Nordstjernen Source License 1.0 or the "
+    "GNU GPL, version 3 or later, at your option, and comes with no warranty. "
+    "The third-party software it includes is listed, with its licenses, in "
+    "the notices.") "</p>"
+    "<div class=\"actions\">"
+    "<a class=\"btn\" href=\"about:license\">"
+    NS_TR("Nordstjernen Source License") "</a>"
+    "<a class=\"btn\" href=\"about:gpl\">" NS_TR("GNU GPL v3") "</a>"
+    "<a class=\"btn\" href=\"about:third-party\">"
+    NS_TR("Third-party notices") "</a>"
     "</div>"
-    "<p class=\"intro\">A web browser implemented in C.</p>"
-    "<section class=\"license\">"
-    "<h2>License</h2>"
-    "<p>Nordstjernen is distributed under the <b>Nordstjernen Source "
-    "License v1.0 (NSL-1.0)</b>, \xc2\xa9 2026 Andreas R\xc3\xb8sdal.</p>"
-    "<p class=\"third\">It bundles third-party open-source software under "
-    "the MIT, BSD, Apache\xc2\xa0" "2.0, LGPL, MPL and zlib licenses \xe2"
-    "\x80\x94 including lexbor, QuickJS, Wuffs, GTK\xc2\xa0" "4, Cairo, "
-    "libcurl, OpenSSL, uchardet, libwebp, libpsl, SQLite and zlib. Each "
-    "component\xe2\x80\x99s copyright notice and full license text is "
-    "reproduced in the notices below.</p>"
-    "<ul class=\"docs\">"
-    "<li><a href=\"about:license\">Nordstjernen Source License (NSL-1.0)"
-    " \xe2\x86\x92</a></li>"
-    "<li><a href=\"about:third-party\">Third-party software notices \xe2"
-    "\x86\x92</a></li>"
-    "</ul>"
     "</section>"
-    "__ND_DIAG__"
-    "<p class=\"copy\">Nordstjernen Web Browser \xc2\xa9 2026 "
-    "Andreas R\xc3\xb8sdal</p>"
-    "<p class=\"links\">"
-    "<a href=\"about:start\">\xe2\x86\x90 Start</a>"
-    "<a href=\"about:license\">License</a>"
-    "<a href=\"https://nordstjernen.org/privacy\">Privacy</a>"
+    "<nav class=\"foot\" aria-label=\"" NS_TR("Project") "\">"
+    "<a href=\"https://nordstjernen.org/privacy\">" NS_TR("Privacy policy")
+    "</a>"
     "<a href=\"https://nordstjernen.org\">nordstjernen.org</a>"
-    "</p>"
-    "</main></body></html>";
+    "</nav>"
+    "</main>"
+    "<script>\n"
+    "var copyLabel='" NS_TR_JS("Copy details") "';\n"
+    "var copiedLabel='" NS_TR_JS("Copied") "';\n"
+    "var failedLabel='" NS_TR_JS("Could not copy") "';\n"
+    "var copy=document.getElementById('copy');\n"
+    "function detailsText(){\n"
+    " var out=[document.querySelector('.head h1').textContent,"
+    "document.querySelector('.head p').textContent],section=null;\n"
+    " document.querySelectorAll('.group-label,details.tech>summary,"
+    ".diag h3,.drow').forEach(function(el){\n"
+    "  if(el.classList.contains('drow')){\n"
+    "   var k=el.querySelector('.dk'),v=el.querySelector('.dv');\n"
+    "   if(section){out.push('',section);section=null;}\n"
+    "   out.push('  '+k.firstChild.textContent.trim()+': '+"
+    "v.textContent.trim());\n"
+    "  } else if(el.tagName==='H3'){\n"
+    "   if(section){out.push('',section);section=null;}\n"
+    "   out.push(' '+el.textContent.trim());\n"
+    "  } else {\n"
+    "   section=el.firstChild.textContent.trim();\n"
+    "  }});\n"
+    " return out.join('\\n')+'\\n';}\n"
+    "function label(t){copy.textContent=t;"
+    "setTimeout(function(){copy.textContent=copyLabel;},2000);}\n"
+    "copy.addEventListener('click',function(){\n"
+    " navigator.clipboard.writeText(detailsText()).then(\n"
+    "  function(){label(copiedLabel);},function(){label(failedLabel);});});\n"
+    "</script></body></html>";
+
+#define SETTINGS_NAV_ICON(paths) \
+    "<svg width=\"16\" height=\"16\" viewBox=\"0 0 16 16\" fill=\"none\" " \
+    "stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" " \
+    "stroke-linejoin=\"round\">" paths "</svg>"
+
+#define SETTINGS_SWITCH(id, label, desc) \
+    "<label class=\"row\"><span class=\"txt\">" \
+    "<span class=\"lbl\">" label "</span>" \
+    "<span class=\"desc\">" desc "</span></span>" \
+    "<span class=\"sw\"><input type=\"checkbox\" id=\"" id "\">" \
+    "<span></span></span></label>"
 
 static const char k_about_settings_html[] =
 "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\n"
 "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
 "<meta name=\"color-scheme\" content=\"light dark\">\n"
-"<title>Settings</title>\n"
-"<style>\n"
-"html,body{margin:0;background:#f4f6f9;color:#16202e;font-family:system-ui,"
-"-apple-system,\"Segoe UI\",Helvetica,Arial,sans-serif;min-height:100%}\n"
-".bar{display:flex;align-items:center;gap:12px;padding:11px 18px;"
-"background:#1b2a4a;color:#fff;position:sticky;top:0;z-index:5}\n"
-".brand{font-weight:700;font-size:1.12em}\n"
-"main{max-width:680px;margin:0 auto;padding:18px}\n"
-".card{background:#fff;border-radius:12px;padding:18px 20px;margin:0 0 14px;"
-"box-shadow:0 1px 3px rgba(20,30,50,.08)}\n"
-"h2{font-size:1.1em;margin:.1em 0 .7em}\n"
-".field{display:flex;flex-direction:column;gap:6px;font-size:.84em;"
-"color:#5b6470;font-weight:600;margin:0 0 14px}\n"
-".field:last-child{margin-bottom:0}\n"
-"input,select{font:inherit;color:#16202e;border:1px solid #ccd3de;"
-"border-radius:8px;padding:9px 11px;background:#fff;font-weight:400}\n"
-"input:focus,select:focus{outline:2px solid #2d6cf6;outline-offset:-1px;"
-"border-color:#2d6cf6}\n"
-".toggle{display:flex;align-items:center;gap:10px;font-size:.92em;"
-"color:#27313f;font-weight:500;margin:0 0 12px;cursor:pointer}\n"
-".toggle:last-child{margin-bottom:0}\n"
-".toggle input{width:18px;height:18px;accent-color:#2d6cf6;margin:0}\n"
-"button{font:inherit;border:0;border-radius:8px;padding:9px 18px;cursor:pointer;"
-"background:#2d6cf6;color:#fff;font-weight:600}\n"
-"button.ghost{background:#e7ebf2;color:#16202e}\n"
-"button:hover{filter:brightness(1.05)}\n"
-".row{display:flex;align-items:center;gap:12px;margin-top:6px}\n"
-".spacer{flex:1 1 auto}\n"
-".note{color:#8a93a3;font-size:.85em;text-align:center;margin-top:14px}\n"
-".ok{color:#1a8a4a;font-weight:600}\n"
-"#custom_wrap[hidden]{display:none}\n"
-"@media (prefers-color-scheme: dark){\n"
-"html,body{background:#16181d;color:#e6e8ec}\n"
-".bar{background:#10131a}\n"
-".card{background:#1d2027;box-shadow:0 1px 3px rgba(0,0,0,.4)}\n"
-".field{color:#9aa3b2}\n"
-"input,select{background:#14161b;border-color:#343841;color:#e6e8ec}\n"
-".toggle{color:#d3d8e0}\n"
-"button.ghost{background:#2a2e36;color:#e6e8ec}\n"
-".note{color:#79818f}\n"
-".ok{color:#4ac97e}\n"
-"}\n"
+"<title>Settings</title>" NS_ABOUT_ICON_SETTINGS "\n"
+"<style>\n" NS_ABOUT_BASE_CSS
+".page{max-width:980px;margin:0 auto;padding:36px 28px 60px}\n"
+".page > h1{margin:0 0 22px 12px;font-size:28px;letter-spacing:-.02em;"
+"line-height:1.2}\n"
+".layout{display:flex;gap:32px}\n"
+".side{flex:0 0 200px;position:sticky;top:24px;align-self:flex-start;"
+"display:flex;flex-direction:column;gap:2px}\n"
+".side a{display:flex;align-items:center;gap:10px;height:38px;"
+"padding:0 12px;border-radius:999px;color:var(--muted);font-size:14px;"
+"font-weight:600}\n"
+".side a:hover{background:var(--field);color:var(--text);"
+"text-decoration:none}\n"
+".side a.on{background:var(--accent-soft);color:var(--accent-text)}\n"
+".side svg{color:currentColor}\n"
+"main{flex:1 1 auto;min-width:0;padding-top:8px}\n"
+"section{margin:0 0 26px}\n"
+".card{padding:6px 20px}\n"
+".row{display:flex;align-items:center;justify-content:space-between;"
+"gap:20px;padding:9px 0;cursor:pointer}\n"
+".card > * + *{border-top:1px solid var(--line)}\n"
+".txt{display:flex;flex-direction:column;gap:2px;min-width:0}\n"
+".lbl{font-size:14.5px;font-weight:500}\n"
+".row select{flex:0 0 220px;width:220px}\n"
+".desc{font-size:13px;color:var(--muted)}\n"
+".field{display:flex;flex-direction:column;gap:8px;padding:14px 0}\n"
+"input[type=text],select{width:100%;padding:9px 14px;"
+"border-radius:999px;border:1px solid var(--line);background:var(--field);"
+"color:var(--text);font:inherit;font-size:14px;outline:none}\n"
+"input[type=text]:focus,select:focus{border-color:var(--accent);"
+"box-shadow:0 0 0 3px var(--accent-soft)}\n"
+".sw{position:relative;flex:0 0 auto;width:42px;height:24px}\n"
+".sw input{position:absolute;opacity:0;width:0;height:0;margin:0}\n"
+".sw span{position:absolute;top:0;left:0;right:0;bottom:0;"
+"border-radius:999px;background:var(--switch-off)}\n"
+".sw span::after{content:\"\";position:absolute;top:3px;left:3px;"
+"width:18px;height:18px;border-radius:50%;background:#fff;"
+"box-shadow:0 1px 3px rgba(0,0,0,.3)}\n"
+".ready .sw span{transition:background .18s}\n"
+".ready .sw span::after{transition:left .18s}\n"
+".sw input:checked + span{background:var(--switch-on)}\n"
+".sw input:checked + span::after{left:21px}\n"
+
+".sw input:focus-visible + span{box-shadow:0 0 0 3px var(--accent-soft)}\n"
+".danger-row{display:flex;align-items:center;justify-content:space-between;"
+"gap:20px;padding:9px 0}\n"
+"#custom_wrap[hidden],#home_wrap[hidden],#cookie_sites[hidden],"
+"#plugin_list[hidden]{display:none}\n"
+".site-row .acts{display:flex;align-items:center;gap:14px;flex:0 0 auto}\n"
+".site-row.off .lbl{color:var(--muted)}\n"
+".site-row{display:flex;align-items:center;justify-content:space-between;"
+"gap:20px;padding:12px 0}\n"
+".site-row .lbl{word-break:break-all}\n"
+".btn.small{height:32px;padding:0 14px;font-size:13px}\n"
+".empty{padding:14px 0}\n"
+".toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);"
+"padding:10px 18px;border-radius:999px;background:var(--text);"
+"color:var(--bg);font-size:13.5px;font-weight:600;"
+"box-shadow:0 8px 24px rgba(0,0,0,.2);opacity:0;transition:opacity .2s}\n"
+".toast.show{opacity:1}\n"
+"@media (max-width:760px){.page{padding:24px 18px 48px}"
+".layout{flex-direction:column;gap:8px}.side{position:static}"
+".side a{display:none}}\n"
 "</style></head><body>\n"
-"<header class=\"bar\"><div class=\"brand\">\xe2\x9a\x99 Settings</div></header>\n"
+"<div class=\"page\"><h1>Settings</h1><div class=\"layout\">\n"
+"<nav class=\"side\">"
+"<a class=\"on\" href=\"#general\">" SETTINGS_NAV_ICON(
+    "<path d=\"M2.25 7.5 8 2.5l5.75 5\"/>"
+    "<path d=\"M3.75 6.5v7h8.5v-7\"/>")
+    "General</a>"
+"<a href=\"#privacy\">" SETTINGS_NAV_ICON(
+    "<path d=\"M8 1.75 13.25 3.75v4c0 3.25-2.25 5.5-5.25 6.5"
+    "-3-1-5.25-3.25-5.25-6.5v-4z\"/>")
+    "Privacy</a>"
+"<a href=\"#content\">" SETTINGS_NAV_ICON(
+    "<rect x=\"2.25\" y=\"2.75\" width=\"11.5\" height=\"10.5\""
+    " rx=\"2\"/><path d=\"M2.25 6h11.5\"/>")
+    "Content</a>"
+"<a href=\"#plugins\">" SETTINGS_NAV_ICON(
+    "<path d=\"M6.25 2.75h3.5v2.5h3.5v3h-1.5a1.5 1.5 0 0 0 0 3h1.5v2H2.75v-2"
+    "h1.5a1.5 1.5 0 0 0 0-3h-1.5v-3h3.5z\"/>")
+    "Plug-ins</a>"
+"<a href=\"#cookies\">" SETTINGS_NAV_ICON(
+    "<circle cx=\"8\" cy=\"8\" r=\"5.75\"/>"
+    "<circle cx=\"6\" cy=\"6.5\" r=\".6\"/><circle cx=\"9.5\" cy=\"9.5\" r=\".6\"/>"
+    "<circle cx=\"6.5\" cy=\"10\" r=\".6\"/>")
+    "Site data</a>"
+"<a href=\"#data\">" SETTINGS_NAV_ICON(
+    "<path d=\"M3.25 4.5h9.5M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.75h5.8l.6-8.75\"/>")
+    "Browsing data</a></nav>\n"
 "<main>\n"
-"<section class=\"card\"><h2>General</h2>"
-"<label class=\"field\">Home page<input id=\"home_url\" type=\"text\"></label>"
-"<label class=\"field\">Search engine<select id=\"search_pick\"></select></label>"
-"<label class=\"field\" id=\"custom_wrap\">Custom search URL"
-"<input id=\"search_engine\" type=\"text\" "
+"<section id=\"general\"><h2 class=\"group-label\">General</h2>"
+"<div class=\"card\">"
+"<div class=\"row\"><span class=\"txt\"><span class=\"lbl\">Home page"
+"</span><span class=\"desc\">Opens with the Home button and in new "
+"windows.</span></span>"
+"<select id=\"home_pick\" aria-label=\"Home page\">"
+"<option value=\"start\">New Tab page</option>"
+"<option value=\"custom\">Custom address\xe2\x80\xa6</option></select></div>"
+"<label class=\"field\" id=\"home_wrap\"><span class=\"lbl\">"
+"Home page address</span>"
+"<input id=\"home_url\" type=\"text\" spellcheck=\"false\" "
+"placeholder=\"https://example.com\"></label>"
+"<div class=\"row\"><span class=\"txt\"><span class=\"lbl\">Search engine"
+"</span><span class=\"desc\">Used for searches from the address bar."
+"</span></span>"
+"<select id=\"search_pick\" aria-label=\"Search engine\"></select></div>"
+"<label class=\"field\" id=\"custom_wrap\"><span class=\"lbl\">"
+"Custom search URL</span>"
+"<input id=\"search_engine\" type=\"text\" spellcheck=\"false\" "
 "placeholder=\"https://example.com/?q=%s\"></label>"
-"</section>\n"
-"<section class=\"card\"><h2>Privacy</h2>"
-"<label class=\"field\">Cookies<select id=\"cookie_policy\">"
-"<option value=\"0\">Accept all cookies</option>"
-"<option value=\"1\">Block third-party cookies</option>"
-"<option value=\"2\">Block all cookies</option></select></label>"
-"<label class=\"toggle\"><input type=\"checkbox\" id=\"do_not_track\">"
-"Send \xe2\x80\x9c" "Do Not Track\xe2\x80\x9d</label>"
-"<label class=\"toggle\"><input type=\"checkbox\" id=\"global_privacy_control\">"
-"Send Global Privacy Control (GPC)</label>"
-"<label class=\"toggle\"><input type=\"checkbox\" id=\"strip_tracking_params\">"
-"Strip tracking parameters from links</label>"
-"<label class=\"toggle\"><input type=\"checkbox\" id=\"https_first\">"
-"Try HTTPS first on every site</label>"
-"</section>\n"
-"<section class=\"card\"><h2>Content</h2>"
-"<label class=\"toggle\"><input type=\"checkbox\" id=\"images_enabled\">"
-"Load images</label>"
-"<label class=\"toggle\"><input type=\"checkbox\" id=\"javascript_enabled\">"
-"Enable JavaScript</label>"
-"<label class=\"toggle\"><input type=\"checkbox\" id=\"webgl_enabled\">"
-"Enable WebGL</label>"
-"<label class=\"toggle\"><input type=\"checkbox\" id=\"local_storage_enabled\">"
-"Enable local storage</label>"
-"<label class=\"toggle\"><input type=\"checkbox\" id=\"cache_enabled\">"
-"Enable cache</label>"
-"</section>\n"
-"<div class=\"row\">"
-"<button id=\"clear\" class=\"ghost\">Clear all browsing data</button>"
-"<span class=\"spacer\"></span><span id=\"status\"></span>"
-"<button id=\"save\">Save</button></div>\n"
-"<p class=\"note\">Changes apply to newly opened pages.</p>\n"
-"</main>\n"
+"</div></section>\n"
+"<section id=\"privacy\"><h2 class=\"group-label\">Privacy</h2>"
+"<div class=\"card\">"
+"<div class=\"row\"><span class=\"txt\"><span class=\"lbl\">Cookies"
+"</span><span class=\"desc\">Which sites may store cookies on this "
+"device.</span></span>"
+"<select id=\"cookie_policy\" aria-label=\"Cookies\">"
+"<option value=\"0\">Allow all</option>"
+"<option value=\"1\">Block third-party</option>"
+"<option value=\"2\">Block all</option></select></div>\n"
+SETTINGS_SWITCH("do_not_track",
+    "Send \xe2\x80\x9c" "Do Not Track\xe2\x80\x9d",
+    "Ask every site not to track you.")
+SETTINGS_SWITCH("global_privacy_control",
+    "Send Global Privacy Control",
+    "Tell sites not to sell or share your data.")
+SETTINGS_SWITCH("strip_tracking_params",
+    "Strip tracking parameters",
+    "Remove tracking codes from the links you open.")
+SETTINGS_SWITCH("safe_browsing",
+    "Block dangerous sites",
+    "Warn before opening known phishing and malware sites, using Google Safe Browsing and a local list.")
+SETTINGS_SWITCH("https_first",
+    "HTTPS-First",
+    "Try a secure connection before plain HTTP on every site, and ask before falling back to HTTP.")
+SETTINGS_SWITCH("remote_control",
+    "Allow remote control",
+    "Let automation tools on this computer control the browser. "
+    "Other devices can\xe2\x80\x99t connect.")
+"</div></section>\n"
+"<section id=\"content\"><h2 class=\"group-label\">Content</h2>"
+"<div class=\"card\">\n"
+SETTINGS_SWITCH("images_enabled",
+    "Load images",
+    "Show pictures on web pages.")
+SETTINGS_SWITCH("javascript_enabled",
+    "JavaScript",
+    "Run scripts that pages need for interactive features.")
+SETTINGS_SWITCH("webgl_enabled",
+    "WebGL",
+    "Let pages draw 3D graphics.")
+SETTINGS_SWITCH("webgpu_enabled",
+    "WebGPU",
+    "Let pages use the graphics card directly for 3D and compute work.")
+SETTINGS_SWITCH("local_storage_enabled",
+    "Local storage",
+    "Let sites keep data on this device.")
+SETTINGS_SWITCH("cache_enabled",
+    "Cache",
+    "Keep copies of pages and files to load them faster.")
+"</div></section>\n"
+"<section id=\"plugins\"><h2 class=\"group-label\">Plug-ins</h2>"
+"<div class=\"card\">"
+"<div class=\"danger-row\"><span class=\"txt\"><span class=\"lbl\">"
+"Installed plug-ins</span><span class=\"desc\" id=\"plugin_desc\">"
+"Browser extensions, as .xpi, .crx or .zip packages.</span></span>"
+"<button id=\"plugin_add\" class=\"btn\">Install from file\xe2\x80\xa6"
+"</button></div><div id=\"plugin_list\"></div>"
+"<div class=\"danger-row\"><span class=\"txt\"><span class=\"lbl\">"
+"uBlock Origin Lite</span><span class=\"desc\" id=\"ubol_desc\">"
+"Blocks ads and trackers. Downloaded from addons.mozilla.org.</span>"
+"</span><button id=\"ubol_install\" class=\"btn\">Install</button></div>"
+"</div></section>\n"
+"<section id=\"cookies\"><h2 class=\"group-label\">Site data</h2>"
+"<div class=\"card\">"
+"<div class=\"danger-row\"><span class=\"txt\"><span class=\"lbl\">"
+"Cookies by site</span><span class=\"desc\" id=\"cookie_desc\">Remove "
+"the cookies of one site, or of all sites.</span>"
+"</span><button id=\"cookies_clear\" class=\"btn danger\">Remove all"
+"</button></div><div id=\"cookie_sites\"></div>"
+"</div></section>\n"
+"<section id=\"data\"><h2 class=\"group-label\">Browsing data</h2>"
+"<div class=\"card\">"
+"<div class=\"danger-row\"><span class=\"txt\"><span class=\"lbl\">"
+"History, cookies and cache</span><span class=\"desc\">Everything "
+"stored on this device by sites and by Nordstjernen.</span></span>"
+"<button id=\"clear\" class=\"btn\">Clear browsing data\xe2\x80\xa6"
+"</button></div>"
+"</div></section>\n"
+"</main></div></div>\n"
+"<div class=\"toast\" id=\"status\" role=\"status\"></div>\n"
 "<script>\n"
 "function $(i){return document.getElementById(i);}\n"
 "function enc(o){var p=[];for(var k in o)p.push(encodeURIComponent(k)+'='+"
 "encodeURIComponent(o[k]==null?'':o[k]));return p.join('&');}\n"
-"var engines=[{n:'DuckDuckGo',u:'https://lite.duckduckgo.com/lite/?q=%s'},"
+"var engines=[{n:'Google',u:'" NS_DEFAULT_SEARCH_ENGINE "'},"
+"{n:'DuckDuckGo',u:'https://duckduckgo.com/?q=%s'},"
 "{n:'Startpage',u:'https://www.startpage.com/sp/search?query=%s'},"
-"{n:'Google',u:'https://www.google.com/search?q=%s'},"
 "{n:'Bing',u:'https://www.bing.com/search?q=%s'},"
 "{n:'Brave',u:'https://search.brave.com/search?q=%s'},"
-"{n:'Wikipedia',u:'https://en.wikipedia.org/w/index.php?search=%s'}];\n"
+"{n:'Wikipedia',u:'https://en.wikipedia.org/w/index.php?search=%s'},"
+"{n:'GronnFalk',u:'https://liamprosser77.github.io/gronnfalk/results.html?q=%s'}];\n"
+"var toggles=['do_not_track','global_privacy_control','safe_browsing',"
+"'strip_tracking_params','https_first','remote_control','images_enabled',"
+"'javascript_enabled','webgl_enabled','webgpu_enabled','local_storage_enabled',"
+"'cache_enabled'];\n"
+"var loaded=false,toastTimer=0;\n"
+"function toast(t){var s=$('status');s.textContent=t;s.className='toast show';"
+"clearTimeout(toastTimer);toastTimer=setTimeout(function(){"
+"s.className='toast';},1800);}\n"
 "function buildPick(cur){var sel=$('search_pick');sel.textContent='';"
 "var matched=false;engines.forEach(function(e){var o=document.createElement("
 "'option');o.value=e.u;o.textContent=e.n;if(e.u===cur){o.selected=true;"
@@ -4512,49 +5423,133 @@ static const char k_about_settings_html[] =
 "oc.textContent='Custom\\u2026';if(!matched)oc.selected=true;"
 "sel.appendChild(oc);"
 "$('custom_wrap').hidden=matched;}\n"
-"$('search_pick')&&($('search_pick').onchange=function(){"
-"var v=this.value;if(v==='custom'){$('custom_wrap').hidden=false;}"
-"else{$('custom_wrap').hidden=true;$('search_engine').value=v;}});\n"
 "function load(){fetch('about:settings-data').then(function(r){"
 "return r.json();}).then(function(c){"
-"$('home_url').value=c.home_url||'';"
+"$('home_url').value=c.home_url||'';showHome(c.home_url||'');"
 "$('search_engine').value=c.search_engine||'';buildPick(c.search_engine||'');"
 "$('cookie_policy').value=''+(c.cookie_policy||0);"
-"['do_not_track','global_privacy_control','strip_tracking_params',"
-"'https_first','images_enabled','javascript_enabled','webgl_enabled',"
-"'local_storage_enabled',"
-"'cache_enabled'].forEach(function(k){$(k).checked=!!c[k];});});}\n"
+"toggles.forEach(function(k){$(k).checked=!!c[k];});loaded=true;});}\n"
+"function ready(){document.body.classList.add('ready');}\n"
+"document.addEventListener('pointerdown',ready,{once:true});\n"
+"document.addEventListener('keydown',ready,{once:true});\n"
 "function bv(id){return $(id).checked?'1':'0';}\n"
-"function save(){var se=$('search_pick').value;"
-"if(se!=='custom')$('search_engine').value=se;"
+"function save(o){if(!loaded)return;"
 "fetch('about:settings-save',{method:'POST',headers:{'Content-Type':"
-"'application/x-www-form-urlencoded'},body:enc({"
-"home_url:$('home_url').value,search_engine:$('search_engine').value,"
-"cookie_policy:$('cookie_policy').value,do_not_track:bv('do_not_track'),"
-"global_privacy_control:bv('global_privacy_control'),"
-"strip_tracking_params:bv('strip_tracking_params'),"
-"https_first:bv('https_first'),images_enabled:bv('images_enabled'),"
-"javascript_enabled:bv('javascript_enabled'),"
-"webgl_enabled:bv('webgl_enabled'),"
-"local_storage_enabled:bv('local_storage_enabled'),"
-"cache_enabled:bv('cache_enabled')})}).then(function(){"
-"$('status').textContent='Saved.';$('status').className='ok';"
-"setTimeout(function(){$('status').textContent='';},2500);});}\n"
-"function clearData(){var b=$('clear');b.disabled=true;"
-"fetch('about:settings-clear',{method:'POST'}).then(function(){"
-"b.textContent='Browsing data cleared';});}\n"
-"$('save').onclick=save;$('clear').onclick=clearData;\n"
-"load();\n"
+"'application/x-www-form-urlencoded'},body:enc(o)}).then(function(){"
+"toast('Saved. Applies to newly opened pages.');});}\n"
+"function saveField(k){var o={};o[k]=$(k).value;save(o);}\n"
+"function showHome(u){var start=!u||u==='about:start';"
+"$('home_pick').value=start?'start':'custom';$('home_wrap').hidden=start;}\n"
+"$('home_pick').onchange=function(){if(this.value==='start'){"
+"$('home_url').value='about:start';$('home_wrap').hidden=true;"
+"saveField('home_url');}else{if($('home_url').value==='about:start')"
+"$('home_url').value='';$('home_wrap').hidden=false;$('home_url').focus();}};\n"
+"$('search_pick').onchange=function(){"
+"var v=this.value;$('custom_wrap').hidden=v!=='custom';"
+"if(v!=='custom'){$('search_engine').value=v;saveField('search_engine');}};\n"
+"['home_url','search_engine','cookie_policy'].forEach(function(k){"
+"$(k).onchange=function(){saveField(k);};});\n"
+"toggles.forEach(function(k){$(k).onchange=function(){"
+"var o={};o[k]=bv(k);save(o);};});\n"
+
+"var clearArmed=0;\n"
+"function disarmClear(){var b=$('clear');clearArmed=0;b.className='btn';"
+"b.textContent='Clear browsing data\\u2026';}\n"
+"$('clear').onclick=function(){var b=$('clear');"
+"if(!clearArmed){b.className='btn danger';b.textContent='Click again to clear';"
+"clearArmed=setTimeout(disarmClear,5000);return;}"
+"clearTimeout(clearArmed);clearArmed=0;b.disabled=true;b.textContent='Clearing\\u2026';"
+"fetch('about:settings-clear',{method:'POST'}).then(function(r){return r.json();})"
+".then(function(res){if(!res.ok)throw 0;b.className='btn';b.textContent='Cleared';"
+"toast('Browsing data cleared');loadCookies();setTimeout(function(){"
+"b.disabled=false;disarmClear();},2000);}).catch(function(){b.disabled=false;"
+"disarmClear();toast('Could not clear browsing data');});};\n"
+"function el(tag,cls,text){var e=document.createElement(tag);if(cls)e.className=cls;"
+"if(text!=null)e.textContent=text;return e;}\n"
+"function removeCookies(site){fetch('about:settings-cookies-delete',{method:'POST',"
+"headers:{'Content-Type':'application/x-www-form-urlencoded'},"
+"body:enc({site:site})}).then(function(){"
+"toast(site?'Cookies removed for '+site:'All cookies removed');loadCookies();});}\n"
+"function loadCookies(){fetch('about:settings-cookies').then(function(r){"
+"return r.json();}).then(function(list){var box=$('cookie_sites');box.textContent='';"
+"$('cookies_clear').hidden=!list.length;"
+"$('cookie_desc').textContent=list.length?'Remove the cookies of one site, "
+"or of all sites.':'Sites that store cookies will be listed here.';"
+"box.hidden=!list.length;if(!list.length)return;"
+"list.forEach(function(s){var row=el('div','site-row');var txt=el('span','txt');"
+"txt.appendChild(el('span','lbl',s.site));"
+"txt.appendChild(el('span','desc',s.count+(s.count===1?' cookie':' cookies')));"
+"var b=el('button','btn small','Remove');b.type='button';"
+"b.onclick=function(){b.disabled=true;removeCookies(s.site);};"
+"row.appendChild(txt);row.appendChild(b);box.appendChild(row);});});}\n"
+"$('cookies_clear').onclick=function(){removeCookies('');};\n"
+"var pluginSeen='',pluginPoll=0,pluginPolls=0;\n"
+"function pluginAct(o,done){return fetch('about:settings-plugins-action',"
+"{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},"
+"body:enc(o)}).then(function(r){return r.json();}).then(function(res){"
+"watchPlugins();if(done)done(res);return res;});}\n"
+"function watchPlugins(){pluginPolls=90;if(pluginPoll)return;"
+"pluginPoll=setInterval(function(){loadPlugins();"
+"if(--pluginPolls<=0){clearInterval(pluginPoll);pluginPoll=0;}},1000);}\n"
+"function loadPlugins(){fetch('about:settings-plugins').then(function(r){"
+"return r.json();}).then(function(d){var key=JSON.stringify(d.items);"
+"var changed=pluginSeen&&pluginSeen!==key;if(pluginSeen===key)return;"
+"pluginSeen=key;var box=$('plugin_list');box.textContent='';"
+"var list=d.items,ubol=false;box.hidden=!list.length;"
+"$('plugin_desc').textContent=list.length?'Browser extensions, as .xpi, "
+".crx or .zip packages.':'No plug-ins are installed.';"
+"list.forEach(function(p){if(/^uBOLite/i.test(p.id))ubol=true;"
+"var row=el('div','site-row'+(p.enabled?'':' off'));var txt=el('span','txt');"
+"txt.appendChild(el('span','lbl',p.name+(p.version?' '+p.version:'')));"
+"var note=p.enabled?(p.loaded?(p.rules?p.rules+' blocking rules':'Active')"
+":'Active in newly opened tabs'):'Turned off';"
+"txt.appendChild(el('span','desc',note+' \\u00b7 '+p.file));"
+"var acts=el('span','acts');var sw=el('label','sw');"
+"var cb=document.createElement('input');cb.type='checkbox';cb.checked=p.enabled;"
+"cb.setAttribute('aria-label','Turn '+p.name+' on or off');"
+"cb.onchange=function(){cb.disabled=true;"
+"pluginAct({op:cb.checked?'enable':'disable',file:p.file});};"
+"sw.appendChild(cb);sw.appendChild(el('span'));"
+"var b=el('button','btn small','Remove');b.type='button';"
+"b.onclick=function(){pluginAct({op:'remove',file:p.file});};"
+"if(p.options){var o=el('a','btn small','Options');o.href=p.options;"
+"o.target='_blank';o.rel='noopener';acts.appendChild(o);}"
+"acts.appendChild(sw);acts.appendChild(b);"
+"row.appendChild(txt);row.appendChild(acts);box.appendChild(row);});"
+"var ub=$('ubol_install');ub.disabled=ubol;"
+"ub.textContent=ubol?'Installed':'Install';"
+"if(changed)toast('Plug-ins changed. Applies to newly opened tabs.');});}\n"
+"$('plugin_add').onclick=function(){pluginAct({op:'choose'});};\n"
+"$('ubol_install').onclick=function(){var b=$('ubol_install');b.disabled=true;"
+"b.textContent='Downloading\\u2026';pluginAct({op:'ubol'},function(res){"
+"if(!res.ok){b.disabled=false;b.textContent='Install';"
+"toast('Could not download uBlock Origin Lite');}"
+"else b.textContent='Confirm in the dialog\\u2026';});};\n"
+"var navLinks=document.querySelectorAll('.side a');\n"
+"function markNav(){var cur=navLinks[0];for(var i=0;i<navLinks.length;i++){"
+"var sec=$(navLinks[i].getAttribute('href').slice(1));"
+"if(sec&&sec.getBoundingClientRect().top<=window.innerHeight/3)"
+"cur=navLinks[i];}"
+"if(window.innerHeight+window.scrollY>=document.documentElement.scrollHeight-2)"
+"cur=navLinks[navLinks.length-1];"
+"for(var j=0;j<navLinks.length;j++)"
+"navLinks[j].className=navLinks[j]===cur?'on':'';}\n"
+"window.addEventListener('scroll',markNav);\n"
+"load();loadCookies();loadPlugins();markNav();\n"
 "</script></body></html>";
 
-static char *
-about_request_form(const char *url, const char *method,
-                   const void *body, gsize body_len)
+static gboolean
+about_request_is_post(const char *method)
 {
-    if (method && g_ascii_strcasecmp(method, "POST") == 0 && body && body_len)
+    return method && g_ascii_strcasecmp(method, "POST") == 0;
+}
+
+static char *
+about_request_form(const char *method, const void *body, gsize body_len)
+{
+    if (about_request_is_post(method) && body && body_len)
         return g_strndup((const char *)body, body_len);
-    const char *qs = strchr(url, '?');
-    return g_strdup(qs ? qs + 1 : "");
+    return NULL;
 }
 
 static void
@@ -4581,26 +5576,34 @@ about_json_escape(const char *s)
 static char *
 about_settings_json(void)
 {
+    ns_config_lock();
+    ns_config_reload();
     const ns_config *c = ns_config_get();
     char *home = about_json_escape(c && c->home_url ? c->home_url : "");
     char *eng = about_json_escape(c && c->search_engine ? c->search_engine : "");
     char *json = g_strdup_printf(
         "{\"home_url\":\"%s\",\"search_engine\":\"%s\",\"cookie_policy\":%d,"
         "\"do_not_track\":%s,\"global_privacy_control\":%s,"
+        "\"safe_browsing\":%s,"
         "\"strip_tracking_params\":%s,\"https_first\":%s,"
         "\"images_enabled\":%s,\"javascript_enabled\":%s,"
-        "\"webgl_enabled\":%s,"
-        "\"local_storage_enabled\":%s,\"cache_enabled\":%s}",
+        "\"webgl_enabled\":%s,\"webgpu_enabled\":%s,"
+        "\"local_storage_enabled\":%s,\"cache_enabled\":%s,"
+        "\"remote_control\":%s}",
         home, eng, c ? (int)c->cookie_policy : 1,
         (c && c->do_not_track) ? "true" : "false",
         (c && c->global_privacy_control) ? "true" : "false",
+        (c && c->safe_browsing) ? "true" : "false",
         (c && c->strip_tracking_params) ? "true" : "false",
         (c && c->https_first) ? "true" : "false",
         (c && c->images_enabled) ? "true" : "false",
         (c && c->javascript_enabled) ? "true" : "false",
         (c && c->webgl_enabled) ? "true" : "false",
+        (c && c->webgpu_enabled) ? "true" : "false",
         (c && c->local_storage_enabled) ? "true" : "false",
-        (c && c->cache_enabled) ? "true" : "false");
+        (c && c->cache_enabled) ? "true" : "false",
+        (c && c->remote_control) ? "true" : "false");
+    ns_config_unlock();
     g_free(home);
     g_free(eng);
     return json;
@@ -4614,6 +5617,7 @@ about_settings_save(const char *form)
         : NULL;
     if (!q) return;
     ns_config_lock();
+    ns_config_reload();
     ns_config *c = ns_config_mut();
     const char *v;
     if ((v = g_hash_table_lookup(q, "home_url"))) {
@@ -4626,6 +5630,8 @@ about_settings_save(const char *form)
         c->cookie_policy = (ns_cookie_policy)atoi(v);
     if ((v = g_hash_table_lookup(q, "do_not_track")))
         c->do_not_track = atoi(v) != 0;
+    if ((v = g_hash_table_lookup(q, "safe_browsing")))
+        c->safe_browsing = atoi(v) != 0;
     if ((v = g_hash_table_lookup(q, "global_privacy_control")))
         c->global_privacy_control = atoi(v) != 0;
     if ((v = g_hash_table_lookup(q, "strip_tracking_params")))
@@ -4638,54 +5644,217 @@ about_settings_save(const char *form)
         c->javascript_enabled = atoi(v) != 0;
     if ((v = g_hash_table_lookup(q, "webgl_enabled")))
         c->webgl_enabled = atoi(v) != 0;
+    if ((v = g_hash_table_lookup(q, "webgpu_enabled")))
+        c->webgpu_enabled = atoi(v) != 0;
     if ((v = g_hash_table_lookup(q, "local_storage_enabled")))
         c->local_storage_enabled = atoi(v) != 0;
     if ((v = g_hash_table_lookup(q, "cache_enabled")))
         c->cache_enabled = atoi(v) != 0;
+    if ((v = g_hash_table_lookup(q, "remote_control")))
+        c->remote_control = atoi(v) != 0;
     ns_config_save(NULL);
     ns_config_unlock();
     g_hash_table_destroy(q);
 }
 
 static void
+about_settings_cookies_delete(const char *form)
+{
+    GHashTable *q = form && *form
+        ? g_uri_parse_params(form, -1, "&", G_URI_PARAMS_WWW_FORM, NULL)
+        : NULL;
+    const char *site = q ? g_hash_table_lookup(q, "site") : NULL;
+    if (site && *site)
+        ns_cookie_store_clear_site(site);
+    else
+        ns_cookie_store_clear();
+    if (q) g_hash_table_destroy(q);
+}
+
+static GMutex g_plugin_request_lock;
+static char *g_plugin_request;
+
+#define NS_UBOL_PACKAGE_NAME "ublock-origin-lite.xpi"
+#define NS_UBOL_PACKAGE_URL \
+    "https://addons.mozilla.org/firefox/downloads/latest/" \
+    "ublock-origin-lite/latest.xpi"
+
+char *
+ns_net_take_plugin_request(void)
+{
+    g_mutex_lock(&g_plugin_request_lock);
+    char *request = g_steal_pointer(&g_plugin_request);
+    g_mutex_unlock(&g_plugin_request_lock);
+    return request;
+}
+
+static void
+about_plugin_request(const char *op, const char *file)
+{
+    g_autofree char *escaped = file ? g_uri_escape_string(file, NULL, FALSE)
+                                    : NULL;
+    g_mutex_lock(&g_plugin_request_lock);
+    g_free(g_plugin_request);
+    g_plugin_request = escaped ? g_strconcat(op, " ", escaped, NULL)
+                               : g_strdup(op);
+    g_mutex_unlock(&g_plugin_request_lock);
+}
+
+static gboolean
+about_plugin_file_ok(const char *file)
+{
+    return file && *file && file[0] != '.' && strlen(file) < 120 &&
+           !strpbrk(file, "/\\:");
+}
+
+static char *
+about_plugin_download(const char *url, const char *name)
+{
+    ns_response *resp = ns_net_request_blocking(url, "about:settings", "GET",
+                                                NULL, 0, NULL, NULL, NULL,
+                                                NULL);
+    char *staged = NULL;
+    if (resp && resp->status == 200 && resp->body && resp->body->len &&
+        g_str_has_prefix(resp->final_url ? resp->final_url : url, "https://"))
+        staged = ns_ext_stage_package(resp->body->data, resp->body->len, name);
+    if (resp) ns_response_free(resp);
+    return staged;
+}
+
+static gboolean
+about_settings_plugin_action(const char *form)
+{
+    GHashTable *q = g_uri_parse_params(form, -1, "&", G_URI_PARAMS_WWW_FORM,
+                                       NULL);
+    if (!q) return FALSE;
+    const char *op = g_hash_table_lookup(q, "op");
+    const char *file = g_hash_table_lookup(q, "file");
+    gboolean ok = FALSE;
+    if (g_strcmp0(op, "choose") == 0) {
+        about_plugin_request("choose", NULL);
+        ok = TRUE;
+    } else if (g_strcmp0(op, "ubol") == 0) {
+        g_autofree char *staged = about_plugin_download(NS_UBOL_PACKAGE_URL,
+                                                       NS_UBOL_PACKAGE_NAME);
+        if (staged) {
+            about_plugin_request("staged", staged);
+            ok = TRUE;
+        }
+    } else if ((g_strcmp0(op, "remove") == 0 ||
+                g_strcmp0(op, "enable") == 0 ||
+                g_strcmp0(op, "disable") == 0) &&
+               about_plugin_file_ok(file)) {
+        about_plugin_request(op, file);
+        ok = TRUE;
+    }
+    g_hash_table_destroy(q);
+    return ok;
+}
+
+static gboolean g_history_clear_pending;
+
+static void
 about_settings_clear(void)
 {
     ns_history_clear();
+    g_history_clear_pending = TRUE;
     ns_cache_clear();
+    ns_dictionary_clear_all();
     ns_net_cookies_clear();
     ns_net_site_storage_clear();
 }
 
-static const char *
-about_start_tagline(void)
+gboolean
+ns_net_history_clear_pending(void)
 {
-    static const char *const taglines[] = {
-        "Nordstjernen the unique web browser",
-        "Northstar the unique web browser",
-        "Nordstjärnan the unique web browser",
-        "Étoile du Nord the unique web browser",
-        "Nordstern the unique web browser",
-    };
-    return taglines[g_random_int_range(0, G_N_ELEMENTS(taglines))];
+    gboolean pending = g_history_clear_pending;
+    g_history_clear_pending = FALSE;
+    return pending;
+}
+
+gboolean
+ns_net_url_is_chrome_page(const char *url)
+{
+    if (!url || g_ascii_strncasecmp(url, "about:", 6) != 0) return FALSE;
+    const char *page = url + strlen("about:");
+    gsize page_len = strcspn(page, "?#");
+    if (page_len == 5 && g_ascii_strncasecmp(page, "blank", 5) == 0)
+        return FALSE;
+    if (page_len == 6 && g_ascii_strncasecmp(page, "srcdoc", 6) == 0)
+        return FALSE;
+    return TRUE;
 }
 
 static gboolean
-about_request_from_chrome(const char *top_url)
+about_page_is_privileged(const char *page)
 {
-    return !top_url || !*top_url || g_str_has_prefix(top_url, "about:");
+    static const char *const exact[] = {
+        "history", "config", "nordstjernen", "about", "start", "home", "newtab"
+    };
+    static const char *const prefixes[] = { "ai", "settings" };
+    for (gsize i = 0; i < G_N_ELEMENTS(exact); i++)
+        if (g_ascii_strcasecmp(page, exact[i]) == 0)
+            return TRUE;
+    for (gsize i = 0; i < G_N_ELEMENTS(prefixes); i++)
+        if (g_ascii_strncasecmp(page, prefixes[i], strlen(prefixes[i])) == 0)
+            return TRUE;
+    return FALSE;
+}
+
+static gboolean
+about_page_is_settings_page(const char *url)
+{
+    if (!url || g_ascii_strncasecmp(url, "about:", 6) != 0) return FALSE;
+    const char *page = url + 6;
+    gsize len = 0;
+    if (g_ascii_strncasecmp(page, "settings", 8) == 0)
+        len = 8;
+    else if (g_ascii_strncasecmp(page, "config", 6) == 0)
+        len = 6;
+    else
+        return FALSE;
+    char c = page[len];
+    return c == '\0' || c == '?' || c == '#';
+}
+
+static gboolean
+about_page_is_settings_api(const char *url)
+{
+    if (!url || g_ascii_strncasecmp(url, "about:", 6) != 0) return FALSE;
+    const char *page = url + 6;
+    return g_ascii_strncasecmp(page, "settings-", 9) == 0;
+}
+
+gboolean
+ns_net_url_is_privileged_page(const char *url)
+{
+    if (!url || g_ascii_strncasecmp(url, "about:", 6) != 0) return FALSE;
+    g_autofree char *what = g_strndup(url + strlen("about:"),
+                                      strcspn(url + strlen("about:"), "?#"));
+    return about_page_is_privileged(what);
+}
+
+static gboolean
+about_request_refused(const char *url, const char *top_url,
+                      gboolean is_navigation)
+{
+    if (about_page_is_settings_api(url))
+        return is_navigation || !about_page_is_settings_page(top_url);
+    if (ns_net_url_is_chrome_page(top_url)) return FALSE;
+    if (ns_net_url_is_privileged_page(url)) return TRUE;
+    return !is_navigation && ns_net_url_is_chrome_page(url);
 }
 
 static gboolean
 synthesize_about_response(const char *url, const char *top_url,
+                          gboolean is_navigation,
                           const char *method, const void *req_body,
                           gsize req_body_len, ns_response *resp)
 {
-    if (!g_str_has_prefix(url, "about:")) return FALSE;
-    const char *what = url + strlen("about:");
-    if ((g_str_has_prefix(what, "ai") || g_str_equal(what, "history") ||
-         g_str_equal(what, "config") ||
-         g_str_has_prefix(what, "settings")) &&
-        !about_request_from_chrome(top_url)) {
+    if (!url || !g_str_has_prefix(url, "about:")) return FALSE;
+    g_autofree char *what = g_strndup(url + strlen("about:"),
+                                      strcspn(url + strlen("about:"), "?#"));
+    if (about_request_refused(url, top_url, is_navigation)) {
         resp->status = 403;
         resp->final_url = g_strdup(url);
         resp->content_type = g_strdup("text/plain; charset=utf-8");
@@ -4702,97 +5871,56 @@ synthesize_about_response(const char *url, const char *top_url,
         g_byte_array_append(resp->body, (const guint8 *)body, (guint)strlen(body));
     } else if (g_str_equal(what, "start") || g_str_equal(what, "home") ||
                g_str_equal(what, "newtab")) {
-        ns_config_lock();
-        const ns_config *scfg = ns_config_get();
-        g_autofree char *engine_dup =
-            (scfg && scfg->search_engine && *scfg->search_engine)
-            ? g_strdup(scfg->search_engine)
-            : g_strdup("https://lite.duckduckgo.com/lite/?q=%s");
-        ns_config_unlock();
-        const char *engine = engine_dup;
-        GString *esc_engine = g_string_new(NULL);
-        for (const char *p = engine; *p; p++) {
-            if (*p == '\'' || *p == '\\' || *p == '<' || *p == '"')
-                g_string_append_printf(esc_engine, "\\u%04x", (guchar)*p);
-            else
-                g_string_append_c(esc_engine, *p);
-        }
-        char *engine_host = ns_url_host_from(engine);
-        const char *search_name = "the web";
-        g_autofree char *engine_host_lower = NULL;
-        if (engine_host && *engine_host) {
-            engine_host_lower = g_ascii_strdown(engine_host, -1);
-            const psl_ctx_t *psl = psl_builtin();
-            const char *reg =
-                psl ? psl_registrable_domain(psl, engine_host_lower) : NULL;
-            search_name = (reg && *reg) ? reg
-                : (g_str_has_prefix(engine_host, "www.") ? engine_host + 4
-                                                         : engine_host);
-        }
-        char *with_search = about_substitute(k_about_start_template,
-                                             "__ND_SEARCH_URL__",
-                                             esc_engine->str);
-        char *esc_name = g_markup_escape_text(search_name, -1);
-        char *with_name = about_substitute(with_search,
-                                           "__ND_SEARCH_NAME__",
-                                           esc_name);
-        g_free(esc_name);
-        g_free(with_search);
-        glong ph_len = g_utf8_strlen(search_name, -1) + 10;
-        if (ph_len < 20) ph_len = 20;
-        if (ph_len > 80) ph_len = 80;
-        char *size_val = g_strdup_printf("%ld", ph_len);
-        char *with_size = about_substitute(with_name,
-                                           "__ND_SEARCH_SIZE__",
-                                           size_val);
-        g_free(size_val);
-        g_free(with_name);
-        with_name = with_size;
-        g_string_free(esc_engine, TRUE);
-        g_free(engine_host);
-        char *logo_markup = about_logo_markup();
-        char *with_logo = about_substitute(with_name,
-                                           "__ND_LOGO_MARK__",
-                                           logo_markup);
-        g_free(logo_markup);
-        g_free(with_name);
-        char *splash_markup = about_splash_markup();
-        char *with_splash = about_substitute(with_logo, "__ND_SPLASH__",
-                                             splash_markup);
-        g_free(splash_markup);
-        g_free(with_logo);
-        char *body = about_substitute(with_splash, "__ND_TAGLINE__",
-                                      about_start_tagline());
-        g_free(with_splash);
+        char *body = ns_about_start_html(ns_net_is_private());
         g_byte_array_append(resp->body, (const guint8 *)body,
                             (guint)strlen(body));
         g_free(body);
     } else if (g_str_equal(what, "nordstjernen") || g_str_equal(what, "about")) {
-        char *logo_markup = about_logo_markup();
-        char *with_logo = about_substitute(k_about_nordstjernen_template,
-                                           "__ND_LOGO_MARK__", logo_markup);
-        g_free(logo_markup);
-        char *diag = about_diagnostics_html();
-        char *body = about_substitute(with_logo, "__ND_DIAG__", diag);
-        g_free(diag);
-        g_free(with_logo);
+        char *values[] = {
+            ns_about_logo_markup(), about_build_line(), about_security_html(),
+            about_extensions_html(), about_diagnostics_html(),
+        };
+        static const char *const keys[G_N_ELEMENTS(values)] = {
+            "__ND_LOGO_MARK__", "__ND_BUILD__", "__ND_SECURITY__",
+            "__ND_EXTENSIONS__", "__ND_DIAG__",
+        };
+        char *body = ns_about_fill(k_about_nordstjernen_template, keys,
+                                   values, G_N_ELEMENTS(values));
         g_byte_array_append(resp->body, (const guint8 *)body, (guint)strlen(body));
         g_free(body);
     } else if (g_str_equal(what, "mozilla")) {
         const char *body =
             "<!doctype html><html><head><meta charset=\"utf-8\">"
-            "<title>The Book of Mozilla, 11:9</title><style>"
+            "<title>Dune</title><style>"
             "body{background:maroon;color:#fff;margin:0;height:100vh;"
             "display:flex;align-items:center;justify-content:center}"
             "p{font-family:serif;font-style:italic;font-size:1.3em;"
-            "max-width:34em;text-align:center;padding:0 1em}"
-            "</style></head><body><p>"
-            "And the beast begat a bird of fire, and the bird flew out among "
-            "the people and gave the web back to them. Those who came after "
-            "walked by its light, and kindled fires of their own, so that no "
-            "one power should ever again hold the roads alone."
-            "<br><br>from <strong>The Book of Mozilla,</strong> 11:9"
-            "</p></body></html>";
+            "max-width:34em;text-align:center;padding:0 1em;cursor:pointer;"
+            "transition:opacity .6s}"
+            "</style></head><body><p id=\"q\" aria-live=\"polite\">"
+            "<span id=\"t\">I must not fear. Fear is the mind-killer. Fear is "
+            "the little-death that brings total obliteration.</span>"
+            "<br><br>from <span id=\"s\"><strong>Dune,</strong> by Frank "
+            "Herbert</span></p><script>"
+            "var Q=["
+            "['I must not fear. Fear is the mind-killer. Fear is the "
+            "little-death that brings total obliteration.',''],"
+            "['Thou shalt not make a machine in the likeness of a human mind.',"
+            "'the Orange Catholic Bible, in '],"
+            "['The mystery of life isn\\u2019t a problem to solve, but a "
+            "reality to experience.','']];"
+            "var p=document.getElementById('q'),t=document.getElementById('t'),"
+            "s=document.getElementById('s'),i=Math.floor(Math.random()*Q.length);"
+            "function show(n){i=n%Q.length;t.textContent=Q[i][0];"
+            "s.textContent=Q[i][1];var b=document.createElement('strong');"
+            "b.textContent='Dune,';s.appendChild(b);"
+            "s.appendChild(document.createTextNode(' by Frank Herbert'));}"
+            "function next(){p.style.opacity=0;setTimeout(function(){"
+            "show(i+1);p.style.opacity=1;},600);}"
+            "show(i);var timer=setInterval(next,10000);"
+            "p.addEventListener('click',function(){clearInterval(timer);"
+            "next();timer=setInterval(next,10000);});"
+            "</script></body></html>";
         g_byte_array_append(resp->body, (const guint8 *)body,
                             (guint)strlen(body));
     } else if (g_str_equal(what, "book")) {
@@ -4816,6 +5944,10 @@ synthesize_about_response(const char *url, const char *top_url,
         char *body = build_about_license();
         g_byte_array_append(resp->body, (const guint8 *)body, (guint)strlen(body));
         g_free(body);
+    } else if (g_str_equal(what, "gpl") || g_str_equal(what, "copying")) {
+        char *body = build_about_gpl();
+        g_byte_array_append(resp->body, (const guint8 *)body, (guint)strlen(body));
+        g_free(body);
     } else if (g_str_equal(what, "third-party") ||
                g_str_equal(what, "third-party-licenses") ||
                g_str_equal(what, "credits")) {
@@ -4833,13 +5965,36 @@ synthesize_about_response(const char *url, const char *top_url,
     } else if (g_str_has_prefix(what, "settings-data")) {
         about_emit_json(resp, about_settings_json());
     } else if (g_str_has_prefix(what, "settings-save")) {
-        char *form = about_request_form(url, method, req_body, req_body_len);
+        char *form = about_request_form(method, req_body, req_body_len);
+        gboolean saved = form != NULL;
         about_settings_save(form);
         g_free(form);
-        about_emit_json(resp, g_strdup("{\"ok\":true}"));
+        about_emit_json(resp, g_strdup(saved ? "{\"ok\":true}"
+                                             : "{\"ok\":false}"));
     } else if (g_str_has_prefix(what, "settings-clear")) {
-        about_settings_clear();
-        about_emit_json(resp, g_strdup("{\"ok\":true}"));
+        gboolean post = about_request_is_post(method);
+        if (post)
+            about_settings_clear();
+        about_emit_json(resp, g_strdup(post ? "{\"ok\":true}"
+                                            : "{\"ok\":false}"));
+    } else if (g_str_has_prefix(what, "settings-plugins-action")) {
+        char *form = about_request_form(method, req_body, req_body_len);
+        gboolean ok = form && about_settings_plugin_action(form);
+        g_free(form);
+        about_emit_json(resp, g_strdup(ok ? "{\"ok\":true}"
+                                          : "{\"ok\":false}"));
+    } else if (g_str_has_prefix(what, "settings-plugins")) {
+        g_autofree char *items = ns_ext_installed_json();
+        about_emit_json(resp, g_strdup_printf("{\"items\":%s}", items));
+    } else if (g_str_has_prefix(what, "settings-cookies-delete")) {
+        char *form = about_request_form(method, req_body, req_body_len);
+        gboolean ok = form != NULL;
+        if (ok) about_settings_cookies_delete(form);
+        g_free(form);
+        about_emit_json(resp, g_strdup(ok ? "{\"ok\":true}"
+                                          : "{\"ok\":false}"));
+    } else if (g_str_has_prefix(what, "settings-cookies")) {
+        about_emit_json(resp, ns_cookie_store_sites_json());
     } else {
         const char *body = "<!doctype html><title>Nordstjernen</title>";
         g_byte_array_append(resp->body, (const guint8 *)body, (guint)strlen(body));
@@ -4977,9 +6132,8 @@ synthesize_view_source_response(const char *url, const char *top_url,
     if (!g_str_has_prefix(url, prefix)) return FALSE;
     const char *inner = url + sizeof prefix - 1;
     resp->final_url = g_strdup(url);
-    gboolean from_chrome = !top_url || !*top_url ||
-        g_str_has_prefix(top_url, prefix) ||
-        g_str_has_prefix(top_url, "about:");
+    gboolean from_chrome = ns_net_url_is_chrome_page(top_url) ||
+        (top_url && g_str_has_prefix(top_url, prefix));
     gboolean inner_allowed =
         g_str_has_prefix(inner, "http:") ||
         g_str_has_prefix(inner, "https:") ||
@@ -4995,7 +6149,8 @@ synthesize_view_source_response(const char *url, const char *top_url,
         return TRUE;
     }
     GError *err = NULL;
-    ns_response *in = ns_net_request_blocking(inner, NULL, "GET", NULL, 0,
+    const char *inner_site = g_str_has_prefix(inner, "about:") ? inner : NULL;
+    ns_response *in = ns_net_request_blocking(inner, inner_site, "GET", NULL, 0,
                                               NULL, NULL, cancellable, &err);
     if (!in || in->error || (in->status != 0 && in->status >= 400 &&
                              (!in->body || in->body->len == 0))) {
@@ -5026,6 +6181,92 @@ is_simple_get(const char *method)
     return !method || !*method || g_ascii_strcasecmp(method, "GET") == 0;
 }
 
+static const struct {
+    const char *name;
+    gsize       offset;
+} k_cached_policy_headers[] = {
+    { "Content-Security-Policy", G_STRUCT_OFFSET(ns_response, csp_header) },
+    { "X-Frame-Options",         G_STRUCT_OFFSET(ns_response, xframe_options) },
+    { "X-Content-Type-Options",
+      G_STRUCT_OFFSET(ns_response, x_content_type_options) },
+    { "Content-Disposition",
+      G_STRUCT_OFFSET(ns_response, content_disposition) },
+    { "Content-Language",        G_STRUCT_OFFSET(ns_response, content_language) },
+    { "Refresh",                 G_STRUCT_OFFSET(ns_response, refresh) },
+};
+
+static char *
+response_policy_headers(const ns_response *resp)
+{
+    GString *out = g_string_new(NULL);
+    for (gsize i = 0; i < G_N_ELEMENTS(k_cached_policy_headers); i++) {
+        const char *v = G_STRUCT_MEMBER(const char *, resp,
+                                        k_cached_policy_headers[i].offset);
+        if (v && *v && !strpbrk(v, "\r\n"))
+            g_string_append_printf(out, "%s: %s\n",
+                                   k_cached_policy_headers[i].name, v);
+    }
+    if (out->len == 0) {
+        g_string_free(out, TRUE);
+        return NULL;
+    }
+    return g_string_free(out, FALSE);
+}
+
+static void
+response_restore_policy_headers(ns_response *resp, const char *block)
+{
+    if (!block) return;
+    for (gsize i = 0; i < G_N_ELEMENTS(k_cached_policy_headers); i++) {
+        char **slot = &G_STRUCT_MEMBER(char *, resp,
+                                       k_cached_policy_headers[i].offset);
+        if (!*slot)
+            *slot = ns_net_raw_header_values(block,
+                                             k_cached_policy_headers[i].name);
+    }
+}
+
+static gboolean
+cached_header_skipped(const char *line, gsize len)
+{
+    static const char *const skip[] = {
+        "connection", "keep-alive", "transfer-encoding", "content-encoding",
+        "content-length", "proxy-connection", "upgrade", "trailer", "te",
+        "set-cookie", "set-cookie2", "age",
+    };
+    const char *colon = memchr(line, ':', len);
+    if (!colon) return TRUE;
+    gsize n = (gsize)(colon - line);
+    for (gsize i = 0; i < G_N_ELEMENTS(skip); i++)
+        if (n == strlen(skip[i]) && g_ascii_strncasecmp(line, skip[i], n) == 0)
+            return TRUE;
+    return FALSE;
+}
+
+static char *
+response_cached_header_block(const char *raw)
+{
+    if (!raw || !*raw) return NULL;
+    GString *out = g_string_new(NULL);
+    for (const char *line = raw; *line; ) {
+        const char *eol = strchr(line, '\n');
+        gsize len = eol ? (gsize)(eol - line) : strlen(line);
+        gsize vis = len;
+        while (vis > 0 && line[vis - 1] == '\r') vis--;
+        if (vis > 0 && !cached_header_skipped(line, vis)) {
+            g_string_append_len(out, line, (gssize)vis);
+            g_string_append_c(out, '\n');
+        }
+        if (!eol) break;
+        line = eol + 1;
+    }
+    if (out->len == 0) {
+        g_string_free(out, TRUE);
+        return NULL;
+    }
+    return g_string_free(out, FALSE);
+}
+
 static ns_response *
 response_from_cache_entry(ns_cache_entry *e)
 {
@@ -5034,6 +6275,8 @@ response_from_cache_entry(ns_cache_entry *e)
     resp->final_url    = g_strdup(e->final_url);
     resp->content_type = g_strdup(e->content_type);
     resp->cors_allow_origin = g_strdup(e->cors_allow_origin);
+    response_restore_policy_headers(resp, e->policy_headers);
+    resp->raw_headers  = g_strdup(e->policy_headers);
     resp->body         = e->body;
     e->body = NULL;
     return resp;
@@ -5055,7 +6298,118 @@ ns_fetch_has_user_activation(GPtrArray *extra_headers)
     return FALSE;
 }
 
-void
+static gboolean
+ns_fetch_omits_credentials(GPtrArray *extra_headers)
+{
+    for (guint i = 0; extra_headers && i < extra_headers->len; i++) {
+        const char *h = g_ptr_array_index(extra_headers, i);
+        if (h && g_ascii_strncasecmp(h, "X-ND-Credentials:", 17) == 0) {
+            const char *v = h + 17;
+            while (*v == ' ' || *v == '\t') v++;
+            if (g_ascii_strncasecmp(v, "omit", 4) == 0) return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static const char *
+ns_fetch_marker_value(GPtrArray *extra_headers, const char *marker)
+{
+    if (!extra_headers) return NULL;
+    gsize marker_len = strlen(marker);
+    for (guint i = 0; i < extra_headers->len; i++) {
+        const char *header = g_ptr_array_index(extra_headers, i);
+        if (header && g_ascii_strncasecmp(header, marker, marker_len) == 0) {
+            const char *v = header + marker_len;
+            while (*v == ' ' || *v == '\t') v++;
+            return *v ? v : NULL;
+        }
+    }
+    return NULL;
+}
+
+static gboolean
+ns_fetch_origin_is_opaque(GPtrArray *extra_headers)
+{
+    return ns_fetch_marker_value(extra_headers, "X-ND-Opaque-Origin:") != NULL;
+}
+
+static const char *
+ns_fetch_initiator(GPtrArray *extra_headers)
+{
+    return ns_fetch_marker_value(extra_headers, "X-ND-Initiator:");
+}
+
+static const char *
+ns_fetch_top_level(GPtrArray *extra_headers)
+{
+    return ns_fetch_marker_value(extra_headers, "X-ND-Top-Level:");
+}
+
+static gboolean
+ns_fetch_chain_cross_site(GPtrArray *extra_headers)
+{
+    if (!extra_headers) return FALSE;
+    for (guint i = 0; i < extra_headers->len; i++) {
+        const char *header = g_ptr_array_index(extra_headers, i);
+        if (header &&
+            g_ascii_strncasecmp(header, "X-ND-Redirect-Cross-Site:", 25) == 0)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static gboolean
+ns_fetch_is_reload(GPtrArray *extra_headers)
+{
+    if (!extra_headers) return FALSE;
+    for (guint i = 0; i < extra_headers->len; i++) {
+        const char *header = g_ptr_array_index(extra_headers, i);
+        if (header && g_ascii_strncasecmp(header, "X-ND-Reload:", 12) == 0)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static gboolean
+ns_fetch_is_revalidation(GPtrArray *extra_headers)
+{
+    if (!extra_headers) return FALSE;
+    for (guint i = 0; i < extra_headers->len; i++) {
+        const char *header = g_ptr_array_index(extra_headers, i);
+        if (header && g_ascii_strncasecmp(header, "X-ND-Revalidate:", 16) == 0)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static void
+ns_revalidate_done(GObject *src, GAsyncResult *res, gpointer user_data)
+{
+    (void)src;
+    (void)user_data;
+    ns_response *resp = ns_net_fetch_finish(res, NULL);
+    if (resp) ns_response_free(resp);
+}
+
+static void
+ns_revalidate_in_background(const char *url, const char *top_url,
+                            GPtrArray *extra_headers)
+{
+    GPtrArray *headers = g_ptr_array_new();
+    for (guint i = 0; extra_headers && i < extra_headers->len; i++)
+        g_ptr_array_add(headers, g_ptr_array_index(extra_headers, i));
+    g_ptr_array_add(headers, (gpointer)"X-ND-Revalidate: 1");
+    g_ptr_array_add(headers, NULL);
+    if (g_log_fetches)
+        fprintf(stderr, "[net cache] stale-while-revalidate %s\n", url);
+    ns_net_request_async(url, top_url, "GET", NULL, 0, NULL,
+                         (const char *const *)headers->pdata, NULL,
+                         ns_revalidate_done, NULL);
+    g_ptr_array_free(headers, TRUE);
+}
+
+static void
 ns_hop_out_clear(ns_hop_out *out)
 {
     if (!out) return;
@@ -5069,10 +6423,10 @@ ns_hop_out_clear(ns_hop_out *out)
     out->error_message = NULL;
 }
 
-gboolean
-ns_hop_transport_curl(const ns_hop_req *req, ns_write_ctx *wctx,
-                      ns_header_ctx *hctx, ns_hop_out *out,
-                      GCancellable *cancellable)
+static gboolean
+ns_hop_transport(const ns_hop_req *req, ns_write_ctx *wctx,
+                 ns_header_ctx *hctx, ns_hop_out *out,
+                 GCancellable *cancellable)
 {
     CURL *curl = curl_easy_init();
     if (!curl) {
@@ -5100,6 +6454,7 @@ ns_hop_transport_curl(const ns_hop_req *req, ns_write_ctx *wctx,
     curl_easy_setopt(curl, CURLOPT_USERAGENT, req->user_agent);
     curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING,
                      req->accept_encoding ? req->accept_encoding : "");
+    curl_easy_setopt(curl, CURLOPT_HTTP_CONTENT_DECODING, 0L);
     switch (req->referer_policy) {
     case NS_REFERER_NO_REFERRER:
         curl_easy_setopt(curl, CURLOPT_AUTOREFERER, 0L);
@@ -5125,22 +6480,41 @@ ns_hop_transport_curl(const ns_hop_req *req, ns_write_ctx *wctx,
     if (has_body) {
         curl_easy_setopt(curl, CURLOPT_POSTFIELDS, req->body);
         curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)req->body_len);
+    } else if (method_is_post) {
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, "");
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, 0L);
     }
-    if (!method_is_post && !method_is_get && req->method &&
-        !strpbrk(req->method, "\r\n"))
+    if (req->method && g_ascii_strcasecmp(req->method, "HEAD") == 0)
+        curl_easy_setopt(curl, CURLOPT_NOBODY, 1L);
+    else if (!method_is_post && !method_is_get && req->method &&
+             !strpbrk(req->method, "\r\n"))
         curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, req->method);
 
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, req->headers);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf);
     ns_net_apply_curl_tls(curl);
+    ns_net_address_guard address_guard;
+    ns_net_address_guard_init(&address_guard, req->document_url, req->url);
+    ns_net_apply_curl_address_guard(curl, &address_guard);
 
-    if (req->cookie_jar_path) {
-        curl_easy_setopt(curl, CURLOPT_COOKIEFILE, req->cookie_jar_path);
-        curl_easy_setopt(curl, CURLOPT_COOKIEJAR,  req->cookie_jar_path);
-        if (req->cookie_js_path)
-            curl_easy_setopt(curl, CURLOPT_COOKIEFILE, req->cookie_js_path);
+    if (req->cookie_partition) {
+        g_autofree char *cookie = ns_cookie_store_header(req->cookie_partition,
+                                                         req->url,
+                                                         req->samesite_cross,
+                                                         TRUE);
+        if (cookie && *cookie && !req->omit_cookie)
+            curl_easy_setopt(curl, CURLOPT_COOKIE, cookie);
+        hctx->cookie_curl = curl;
+        hctx->cookie_partition = req->cookie_partition;
     }
+#ifdef NS_CURL_HAVE_PRIORITY
+    if (req->priority_urgency >= 0)
+        curl_easy_setopt(curl, CURLOPT_PRIORITY_URGENCY,
+                         (long)req->priority_urgency);
+    if (req->priority_incremental)
+        curl_easy_setopt(curl, CURLOPT_PRIORITY_INCREMENTAL, 1L);
+#endif
 
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, ns_write_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, wctx);
@@ -5148,16 +6522,18 @@ ns_hop_transport_curl(const ns_hop_req *req, ns_write_ctx *wctx,
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, ns_header_cb);
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, hctx);
 
-    curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https,ftp");
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, g_request_protocols);
     curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR,
                      req->initial_https ? "https" :
                      (req->request_ftp ? "ftp" : "http,https"));
 
-    const char *hsts_curl = ns_net_hsts_curl_path();
-    if (hsts_curl) {
-        curl_easy_setopt(curl, CURLOPT_HSTS_CTRL, (long)CURLHSTS_ENABLE);
-        curl_easy_setopt(curl, CURLOPT_HSTS, hsts_curl);
-    }
+    ns_hsts_transfer hsts;
+    ns_hsts_transfer_begin(&hsts);
+    curl_easy_setopt(curl, CURLOPT_HSTS_CTRL, (long)CURLHSTS_ENABLE);
+    curl_easy_setopt(curl, CURLOPT_HSTSREADFUNCTION, ns_hsts_read_cb);
+    curl_easy_setopt(curl, CURLOPT_HSTSREADDATA, &hsts);
+    curl_easy_setopt(curl, CURLOPT_HSTSWRITEFUNCTION, ns_hsts_write_cb);
+    curl_easy_setopt(curl, CURLOPT_HSTSWRITEDATA, &hsts);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, req->http_version_pref);
     const char *altsvc = ns_net_altsvc_path();
     if (altsvc)
@@ -5179,6 +6555,10 @@ ns_hop_transport_curl(const ns_hop_req *req, ns_write_ctx *wctx,
             rc = CURLE_OK;
     }
 
+    if (rc == CURLE_RECV_ERROR && hctx->http1 && !hctx->body_framed &&
+        hctx->status >= 200 && g_strstr_len(errbuf, -1, "unexpected eof"))
+        rc = CURLE_OK;
+
     if ((rc == CURLE_PEER_FAILED_VERIFICATION ||
          rc == CURLE_SSL_CACERT_BADFILE) &&
         g_str_has_prefix(req->url, "https://")) {
@@ -5186,7 +6566,7 @@ ns_hop_transport_curl(const ns_hop_req *req, ns_write_ctx *wctx,
         gboolean opt_in = cfg && cfg->tls_allow_insecure_override;
         char *fb_host = ns_url_host_from(req->url);
         gboolean hsts_pinned = ns_net_hsts_should_upgrade(fb_host);
-        if (opt_in && !hsts_pinned) {
+        if (opt_in && !hsts_pinned && req->top_level_navigation) {
             char *warn = g_strdup_printf(
                 "Insecure: TLS certificate not trusted (%s)",
                 errbuf[0] ? errbuf : curl_easy_strerror(rc));
@@ -5197,9 +6577,10 @@ ns_hop_transport_curl(const ns_hop_req *req, ns_write_ctx *wctx,
             errbuf[0] = '\0';
             curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
             curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
-            curl_easy_setopt(curl, CURLOPT_COOKIEFILE, "");
-            curl_easy_setopt(curl, CURLOPT_COOKIEJAR,  NULL);
-            curl_easy_setopt(curl, CURLOPT_COOKIELIST, "ALL");
+            curl_easy_setopt(curl, CURLOPT_COOKIE, NULL);
+            curl_easy_setopt(curl, CURLOPT_ALTSVC_CTRL, 0L);
+            curl_easy_setopt(curl, CURLOPT_HSTS_CTRL, 0L);
+            hctx->cookie_partition = NULL;
             rc = ns_net_multi_perform(curl, cancellable);
             if (rc == CURLE_OK)
                 out->tls_warning = warn;
@@ -5209,10 +6590,15 @@ ns_hop_transport_curl(const ns_hop_req *req, ns_write_ctx *wctx,
         g_free(fb_host);
     }
 
+    hctx->cookie_curl = NULL;
+    hctx->cookie_partition = NULL;
+    if (hctx->set_cookie_seen) ns_cookie_store_flush_soon();
+
     if (rc == CURLE_ABORTED_BY_CALLBACK && cancellable &&
         g_cancellable_is_cancelled(cancellable)) {
         out->cancelled = TRUE;
         curl_easy_cleanup(curl);
+        ns_hsts_transfer_end(&hsts, FALSE);
         return FALSE;
     }
 
@@ -5242,6 +6628,8 @@ ns_hop_transport_curl(const ns_hop_req *req, ns_write_ctx *wctx,
         char *ip = NULL;
         curl_easy_getinfo(curl, CURLINFO_PRIMARY_IP, &ip);
         if (ip && *ip) out->remote_ip = g_strdup(ip);
+        if (rc == CURLE_OK && out->remote_ip && !(req->proxy && *req->proxy))
+            ns_net_record_address_space(req->url, out->remote_ip);
     }
     {
         long hv = 0, nc = 0;
@@ -5253,34 +6641,27 @@ ns_hop_transport_curl(const ns_hop_req *req, ns_write_ctx *wctx,
     out->tls_verify_failed = (rc == CURLE_PEER_FAILED_VERIFICATION ||
                               rc == CURLE_SSL_CACERT_BADFILE ||
                               rc == CURLE_SSL_ISSUER_ERROR);
-    out->connect_failed = (rc == CURLE_COULDNT_CONNECT ||
+    out->connect_failed = !address_guard.blocked &&
+                          (rc == CURLE_COULDNT_CONNECT ||
                            rc == CURLE_OPERATION_TIMEDOUT ||
                            rc == CURLE_COULDNT_RESOLVE_HOST);
     if (rc == CURLE_FILESIZE_EXCEEDED)
         wctx->exceeded = TRUE;
     out->ok = (rc == CURLE_OK);
-    if (rc != CURLE_OK && !wctx->exceeded)
+    if (address_guard.blocked)
+        out->error_message =
+            g_strdup(ns_net_address_guard_message(&address_guard));
+    else if (rc != CURLE_OK && wctx->decode_failed)
+        out->error_message = g_strdup("content decoding failed");
+    else if (rc != CURLE_OK && !wctx->exceeded)
         out->error_message =
             g_strdup(errbuf[0] ? errbuf : curl_easy_strerror(rc));
 
     curl_easy_cleanup(curl);
+    ns_hsts_transfer_end(&hsts, req->hsts_store && rc == CURLE_OK &&
+                                !out->tls_warning);
     return TRUE;
 }
-
-#ifndef NS_HTTP_BACKEND_NGHTTP2
-gboolean
-ns_hop_transport(const ns_hop_req *req, ns_write_ctx *wctx,
-                 ns_header_ctx *hctx, ns_hop_out *out,
-                 GCancellable *cancellable)
-{
-    return ns_hop_transport_curl(req, wctx, hctx, out, cancellable);
-}
-
-void
-ns_net_backend_shutdown(void)
-{
-}
-#endif
 
 static const char *const ns_script_accept_headers[] = {
     "Accept: text/javascript, application/javascript, application/ecmascript, application/x-javascript, */*;q=0.8",
@@ -5294,8 +6675,20 @@ static const char *const ns_style_accept_headers[] = {
     NULL
 };
 
+#ifdef NS_HAVE_JXL
+#define NS_ACCEPT_JXL "image/jxl,"
+#else
+#define NS_ACCEPT_JXL ""
+#endif
+#ifdef NS_HAVE_AVIF
+#define NS_ACCEPT_AVIF "image/avif,"
+#else
+#define NS_ACCEPT_AVIF ""
+#endif
+
 static const char *const ns_image_accept_headers[] = {
-    "Accept: image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+    "Accept: " NS_ACCEPT_JXL NS_ACCEPT_AVIF
+    "image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
     "X-ND-Fetch-Dest: image",
     NULL
 };
@@ -5318,6 +6711,42 @@ ns_net_accept_headers_for(ns_fetch_destination dest)
     }
 }
 
+const char *
+ns_net_fetch_priority_hint(const char *fetchpriority)
+{
+    if (!fetchpriority) return NULL;
+    if (g_ascii_strcasecmp(fetchpriority, "high") == 0) return "high";
+    if (g_ascii_strcasecmp(fetchpriority, "low") == 0) return "low";
+    return NULL;
+}
+
+char **
+ns_net_headers_with_fetch_priority(const char *const *headers, const char *hint)
+{
+    if (!hint) return NULL;
+    GPtrArray *out = g_ptr_array_new();
+    for (int i = 0; headers && headers[i]; i++)
+        g_ptr_array_add(out, g_strdup(headers[i]));
+    g_ptr_array_add(out, g_strdup_printf("X-ND-Fetch-Priority: %s", hint));
+    g_ptr_array_add(out, NULL);
+    return (char **)g_ptr_array_free(out, FALSE);
+}
+
+static void
+ns_net_priority_apply_hint(GPtrArray *extra_headers, int *urgency)
+{
+    static const char prefix[] = "X-ND-Fetch-Priority:";
+    for (guint i = 0; extra_headers && i < extra_headers->len; i++) {
+        const char *h = g_ptr_array_index(extra_headers, i);
+        if (!h || g_ascii_strncasecmp(h, prefix, sizeof prefix - 1) != 0)
+            continue;
+        h += sizeof prefix - 1;
+        while (*h == ' ' || *h == '\t') h++;
+        if (g_ascii_strcasecmp(h, "high") == 0) *urgency = MAX(*urgency - 2, 1);
+        else if (g_ascii_strcasecmp(h, "low") == 0) *urgency = MIN(*urgency + 2, 6);
+    }
+}
+
 static const char *
 ns_net_fetch_destination(GPtrArray *extra_headers)
 {
@@ -5328,12 +6757,46 @@ ns_net_fetch_destination(GPtrArray *extra_headers)
             continue;
         h += sizeof prefix - 1;
         while (*h == ' ' || *h == '\t') h++;
-        if (g_ascii_strcasecmp(h, "script") == 0) return "script";
-        if (g_ascii_strcasecmp(h, "style") == 0) return "style";
-        if (g_ascii_strcasecmp(h, "image") == 0) return "image";
-        if (g_ascii_strcasecmp(h, "font") == 0) return "font";
+        static const char *const known[] = {
+            "script", "style", "image", "font", "iframe", "frame", "object",
+            "embed", "worker", "sharedworker", "serviceworker",
+        };
+        for (gsize k = 0; k < G_N_ELEMENTS(known); k++)
+            if (g_ascii_strcasecmp(h, known[k]) == 0) return known[k];
     }
     return "empty";
+}
+
+static void
+ns_net_priority_for(const char *dest, gboolean is_navigation,
+                    int *urgency, gboolean *incremental)
+{
+    *incremental = FALSE;
+    if (is_navigation)                  *urgency = 0;
+    else if (strcmp(dest, "style") == 0) *urgency = 1;
+    else if (strcmp(dest, "font") == 0)  *urgency = 1;
+    else if (strcmp(dest, "script") == 0) *urgency = 2;
+    else if (strcmp(dest, "iframe") == 0 || strcmp(dest, "frame") == 0)
+        *urgency = 2;
+    else if (strcmp(dest, "image") == 0) {
+        *urgency = 4;
+        *incremental = TRUE;
+    } else
+        *urgency = 3;
+}
+
+static gboolean
+ns_net_dest_is_nested_navigation(const char *dest)
+{
+    return strcmp(dest, "iframe") == 0 || strcmp(dest, "frame") == 0 ||
+           strcmp(dest, "object") == 0 || strcmp(dest, "embed") == 0;
+}
+
+static gboolean
+ns_net_dest_is_worker(const char *dest)
+{
+    return strcmp(dest, "worker") == 0 || strcmp(dest, "sharedworker") == 0 ||
+           strcmp(dest, "serviceworker") == 0;
 }
 
 static char *
@@ -5383,9 +6846,19 @@ ns_net_request_key(const char *url, const char *top_url, const char *method,
     g_string_append(key, url);
     g_string_append_c(key, '\x1f');
     g_string_append(key, partition);
+    for (int i = 0; extra_headers && extra_headers[i]; i++)
+        if (g_ascii_strncasecmp(extra_headers[i], "X-ND-Top-Level:", 15) == 0) {
+            g_autofree char *top_level = g_strstrip(g_strdup(extra_headers[i] + 15));
+            g_autofree char *top_site = ns_url_site_from(top_level);
+            g_string_append_printf(key, "\x1ftl=%s",
+                                   top_site && *top_site ? top_site : top_level);
+        }
     GPtrArray *sorted = g_ptr_array_new();
     for (int i = 0; extra_headers && extra_headers[i]; i++)
-        g_ptr_array_add(sorted, (gpointer)extra_headers[i]);
+        if (g_ascii_strncasecmp(extra_headers[i], "X-ND-CORS:", 10) != 0 &&
+            g_ascii_strncasecmp(extra_headers[i], "X-ND-Fetch-Priority:", 20) != 0 &&
+            g_ascii_strncasecmp(extra_headers[i], "X-ND-Top-Level:", 15) != 0)
+            g_ptr_array_add(sorted, (gpointer)extra_headers[i]);
     g_ptr_array_sort(sorted, ns_header_line_cmp);
     for (guint i = 0; i < sorted->len; i++) {
         g_string_append_c(key, '\x1f');
@@ -5395,18 +6868,385 @@ ns_net_request_key(const char *url, const char *top_url, const char *method,
     return g_string_free(key, FALSE);
 }
 
+static gboolean ns_fetch_wants_cors(GPtrArray *extra_headers);
+
+typedef struct {
+    gconstpointer owner;
+    char         *doc_url;
+    ns_csp       *csp;
+} ns_net_csp_entry;
+
+static GMutex      g_csp_lock;
+static GHashTable *g_csp_by_origin;
+
+static void
+ns_net_csp_entry_free(gpointer p)
+{
+    ns_net_csp_entry *e = p;
+    if (!e) return;
+    g_free(e->doc_url);
+    if (e->csp) ns_csp_free(e->csp);
+    g_free(e);
+}
+
+void
+ns_net_csp_register(gconstpointer owner, const char *doc_url,
+                    const char *const *headers)
+{
+    g_autofree char *origin = doc_url ? ns_url_origin_from(doc_url) : NULL;
+    if (!origin || !*origin || strcmp(origin, "null") == 0) return;
+    ns_csp *merged = NULL;
+    for (const char *const *h = headers; h && *h; h++) {
+        ns_csp *parsed = ns_csp_parse(*h);
+        if (!parsed) continue;
+        if (merged) {
+            ns_csp_merge(merged, parsed);
+            ns_csp_free(parsed);
+        } else {
+            merged = parsed;
+        }
+    }
+    if (!merged) return;
+    ns_net_csp_entry *e = g_new0(ns_net_csp_entry, 1);
+    e->owner = owner;
+    e->doc_url = g_strdup(doc_url);
+    e->csp = merged;
+    g_mutex_lock(&g_csp_lock);
+    if (!g_csp_by_origin)
+        g_csp_by_origin = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                g_free, ns_net_csp_entry_free);
+    g_hash_table_replace(g_csp_by_origin, g_steal_pointer(&origin), e);
+    g_mutex_unlock(&g_csp_lock);
+}
+
+void
+ns_net_csp_unregister(gconstpointer owner)
+{
+    g_mutex_lock(&g_csp_lock);
+    if (g_csp_by_origin) {
+        GHashTableIter it;
+        gpointer k, v;
+        g_hash_table_iter_init(&it, g_csp_by_origin);
+        while (g_hash_table_iter_next(&it, &k, &v))
+            if (((ns_net_csp_entry *)v)->owner == owner)
+                g_hash_table_iter_remove(&it);
+    }
+    g_mutex_unlock(&g_csp_lock);
+}
+
+gboolean
+ns_net_csp_allows(const char *doc_url, ns_csp_kind kind, const char *url,
+                  const char *nonce, gboolean parser_inserted)
+{
+    if (!doc_url || !url) return TRUE;
+    g_autofree char *origin = ns_url_origin_from(doc_url);
+    if (!origin || !*origin) return TRUE;
+    gboolean ok = TRUE;
+    g_mutex_lock(&g_csp_lock);
+    ns_net_csp_entry *e = g_csp_by_origin
+        ? g_hash_table_lookup(g_csp_by_origin, origin) : NULL;
+    if (e)
+        ok = ns_csp_allows_with_nonce(e->csp, kind, url, e->doc_url, nonce,
+                                      parser_inserted);
+    g_mutex_unlock(&g_csp_lock);
+    return ok;
+}
+
+gboolean
+ns_net_csp_registered(void)
+{
+    g_mutex_lock(&g_csp_lock);
+    gboolean any = g_csp_by_origin && g_hash_table_size(g_csp_by_origin) > 0;
+    g_mutex_unlock(&g_csp_lock);
+    return any;
+}
+
+gboolean
+ns_net_csp_inline_style_allows(const char *doc_url, const char *body,
+                               gsize body_len, const char *nonce,
+                               gboolean is_attribute)
+{
+    if (!doc_url) return TRUE;
+    g_autofree char *origin = ns_url_origin_from(doc_url);
+    if (!origin || !*origin) return TRUE;
+    gboolean ok = TRUE;
+    g_mutex_lock(&g_csp_lock);
+    ns_net_csp_entry *e = g_csp_by_origin
+        ? g_hash_table_lookup(g_csp_by_origin, origin) : NULL;
+    if (e)
+        ok = ns_csp_inline_style_allowed(e->csp, body, body_len, nonce,
+                                         is_attribute);
+    g_mutex_unlock(&g_csp_lock);
+    return ok;
+}
+
+typedef struct {
+    gconstpointer      owner;
+    ns_conn_allowlist *list;
+} ns_net_conn_entry;
+
+static GMutex      g_conn_allowlist_lock;
+static GHashTable *g_conn_allowlist_by_origin;
+
+static void
+ns_net_conn_entry_free(gpointer p)
+{
+    ns_net_conn_entry *e = p;
+    if (!e) return;
+    ns_conn_allowlist_free(e->list);
+    g_free(e);
+}
+
+void
+ns_net_connection_allowlist_unregister(gconstpointer owner)
+{
+    g_mutex_lock(&g_conn_allowlist_lock);
+    if (g_conn_allowlist_by_origin) {
+        GHashTableIter it;
+        gpointer k, v;
+        g_hash_table_iter_init(&it, g_conn_allowlist_by_origin);
+        while (g_hash_table_iter_next(&it, &k, &v))
+            if (((ns_net_conn_entry *)v)->owner == owner)
+                g_hash_table_iter_remove(&it);
+    }
+    g_mutex_unlock(&g_conn_allowlist_lock);
+}
+
+void
+ns_net_connection_allowlist_register(gconstpointer owner, const char *doc_url,
+                                     const char *header, gboolean replace)
+{
+    g_autofree char *origin = doc_url ? ns_url_origin_from(doc_url) : NULL;
+    if (!origin || !*origin || strcmp(origin, "null") == 0) return;
+    ns_conn_allowlist *list = ns_conn_allowlist_parse(header, origin);
+    if (!list) return;
+    g_mutex_lock(&g_conn_allowlist_lock);
+    if (!g_conn_allowlist_by_origin)
+        g_conn_allowlist_by_origin =
+            g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                  ns_net_conn_entry_free);
+    if (replace || !g_hash_table_contains(g_conn_allowlist_by_origin, origin)) {
+        ns_net_conn_entry *e = g_new0(ns_net_conn_entry, 1);
+        e->owner = owner;
+        e->list = g_steal_pointer(&list);
+        g_hash_table_replace(g_conn_allowlist_by_origin,
+                             g_steal_pointer(&origin), e);
+    }
+    g_mutex_unlock(&g_conn_allowlist_lock);
+    ns_conn_allowlist_free(list);
+}
+
+gboolean
+ns_net_connection_allowlist_allows(const char *doc_url, const char *url)
+{
+    if (!doc_url || !*doc_url || !url) return TRUE;
+    if (g_ascii_strncasecmp(url, "http://", 7) != 0 &&
+        g_ascii_strncasecmp(url, "https://", 8) != 0 &&
+        g_ascii_strncasecmp(url, "ws://", 5) != 0 &&
+        g_ascii_strncasecmp(url, "wss://", 6) != 0)
+        return TRUE;
+    g_autofree char *origin = ns_url_origin_from(doc_url);
+    if (!origin || !*origin) return TRUE;
+    gboolean ok = TRUE;
+    g_mutex_lock(&g_conn_allowlist_lock);
+    ns_net_conn_entry *e = g_conn_allowlist_by_origin
+        ? g_hash_table_lookup(g_conn_allowlist_by_origin, origin) : NULL;
+    if (e) ok = ns_conn_allowlist_allows(e->list, url);
+    g_mutex_unlock(&g_conn_allowlist_lock);
+    return ok;
+}
+
+static gboolean
+ns_net_csp_upgrades_insecure(const char *doc_url)
+{
+    if (!doc_url) return FALSE;
+    g_autofree char *origin = ns_url_origin_from(doc_url);
+    if (!origin || !*origin) return FALSE;
+    gboolean upgrade = FALSE;
+    g_mutex_lock(&g_csp_lock);
+    ns_net_csp_entry *e = g_csp_by_origin
+        ? g_hash_table_lookup(g_csp_by_origin, origin) : NULL;
+    if (e) upgrade = ns_csp_upgrades_insecure_requests(e->csp);
+    g_mutex_unlock(&g_csp_lock);
+    return upgrade;
+}
+
+static gboolean
+ns_net_should_upgrade_insecure(const char *url, const char *top_url,
+                               gboolean is_navigation)
+{
+    if (!top_url || !*top_url || g_ascii_strncasecmp(url, "http://", 7) != 0)
+        return FALSE;
+    if (!is_navigation)
+        return g_ascii_strncasecmp(top_url, "https://", 8) == 0 ||
+               ns_net_csp_upgrades_insecure(top_url);
+    if (!ns_net_csp_upgrades_insecure(top_url)) return FALSE;
+    g_autofree char *doc_host = ns_url_host_from(top_url);
+    g_autofree char *req_host = ns_url_host_from(url);
+    return doc_host && req_host && g_ascii_strcasecmp(doc_host, req_host) == 0;
+}
+
+static ns_csp_kind
+ns_net_hop_csp_kind(GPtrArray *extra_headers)
+{
+    const char *dest = ns_net_fetch_destination(extra_headers);
+    if (strcmp(dest, "image") == 0) return NS_CSP_IMG;
+    if (strcmp(dest, "font") == 0) return NS_CSP_FONT;
+    if (strcmp(dest, "worker") == 0 || strcmp(dest, "sharedworker") == 0 ||
+        strcmp(dest, "serviceworker") == 0)
+        return NS_CSP_WORKER;
+    if (strcmp(dest, "iframe") == 0 || strcmp(dest, "frame") == 0)
+        return NS_CSP_FRAME;
+    if (strcmp(dest, "object") == 0 || strcmp(dest, "embed") == 0)
+        return NS_CSP_OBJECT;
+    if (strcmp(dest, "audio") == 0 || strcmp(dest, "video") == 0 ||
+        strcmp(dest, "track") == 0)
+        return NS_CSP_MEDIA;
+    if (strcmp(dest, "script") == 0 || strcmp(dest, "style") == 0)
+        return NS_CSP_KIND_COUNT;
+    if (ns_fetch_wants_cors(extra_headers)) return NS_CSP_CONNECT;
+    return NS_CSP_KIND_COUNT;
+}
+
+static gboolean
+ns_net_dictionary_request_eligible(const char *url, const char *top_url,
+                                   gboolean is_navigation,
+                                   GPtrArray *extra_headers)
+{
+    const ns_config *cfg = ns_config_get();
+    if (cfg && (cfg->private_mode || !cfg->cache_enabled)) return FALSE;
+    if (!ns_net_url_is_trustworthy(url)) return FALSE;
+    if (is_navigation || !top_url || !*top_url) return TRUE;
+    return ns_url_same_origin(top_url, url) ||
+           ns_fetch_wants_cors(extra_headers);
+}
+
+static gboolean
+ns_net_dictionary_readable(const char *top_url, const char *url,
+                           const char *header_block,
+                           GPtrArray *extra_headers)
+{
+    if (!top_url || !*top_url || ns_url_same_origin(top_url, url))
+        return TRUE;
+    if (!ns_fetch_wants_cors(extra_headers)) return FALSE;
+    g_autofree char *acao =
+        ns_net_raw_header_values(header_block, "Access-Control-Allow-Origin");
+    if (!acao) return FALSE;
+    g_strstrip(acao);
+    if (strcmp(acao, "*") == 0) return TRUE;
+    if (ns_fetch_origin_is_opaque(extra_headers))
+        return strcmp(acao, "null") == 0;
+    g_autofree char *origin = ns_url_origin_from(top_url);
+    return origin && strcmp(acao, origin) == 0;
+}
+
+static void
+ns_net_dictionary_offer(const char *partition, const char *url,
+                        const char *header_block,
+                        const guint8 *body, gsize len)
+{
+    g_autofree char *offer =
+        ns_net_raw_header_values(header_block, "Use-As-Dictionary");
+    if (!offer || !*offer) return;
+    g_autofree char *cache_control =
+        ns_net_raw_header_values(header_block, "Cache-Control");
+    ns_dictionary_store(partition, url, offer, cache_control, body, len);
+}
+
+static struct curl_slist *
+ns_net_apply_header_ops(struct curl_slist *headers, const GPtrArray *ops,
+                        gboolean *omit_cookie)
+{
+    GPtrArray *lines = g_ptr_array_new_with_free_func(g_free);
+    for (struct curl_slist *l = headers; l; l = l->next)
+        g_ptr_array_add(lines, g_strdup(l->data));
+    curl_slist_free_all(headers);
+    for (guint i = 0; i < ops->len; i++) {
+        const ns_dnr_header_op *op = g_ptr_array_index(ops, i);
+        gsize nl = strlen(op->name);
+        if (g_ascii_strncasecmp(op->name, "x-nd-", 5) == 0) continue;
+        if (g_ascii_strcasecmp(op->name, "cookie") == 0 &&
+            op->kind != NS_DNR_HEADER_APPEND)
+            *omit_cookie = TRUE;
+        gint found = -1;
+        for (guint k = 0; k < lines->len; ) {
+            const char *h = g_ptr_array_index(lines, k);
+            gboolean same = g_ascii_strncasecmp(h, op->name, nl) == 0 &&
+                            (h[nl] == ':' || h[nl] == ';');
+            if (same && op->kind != NS_DNR_HEADER_APPEND) {
+                g_ptr_array_remove_index(lines, k);
+                continue;
+            }
+            if (same && found < 0) found = (gint)k;
+            k++;
+        }
+        if (op->kind == NS_DNR_HEADER_REMOVE) {
+            g_ptr_array_add(lines, g_strdup_printf("%s:", op->name));
+        } else if (op->kind == NS_DNR_HEADER_SET) {
+            g_ptr_array_add(lines, *op->value
+                ? g_strdup_printf("%s: %s", op->name, op->value)
+                : g_strdup_printf("%s;", op->name));
+        } else if (found >= 0) {
+            char *old = g_ptr_array_index(lines, found);
+            gsize ol = strlen(old);
+            char *joined = old[ol - 1] == ';'
+                ? g_strdup_printf("%s: %s", op->name, op->value)
+                : g_strdup_printf("%s, %s", old, op->value);
+            g_free(old);
+            lines->pdata[found] = joined;
+        } else {
+            g_ptr_array_add(lines, g_strdup_printf("%s: %s", op->name, op->value));
+        }
+    }
+    struct curl_slist *out = NULL;
+    for (guint i = 0; i < lines->len; i++)
+        out = curl_slist_append(out, g_ptr_array_index(lines, i));
+    g_ptr_array_free(lines, TRUE);
+    return out;
+}
+
 static ns_response *
 ns_fetch_sync_hop(const char *url, const char *top_url, const char *method,
                   const void *body, gsize body_len, const char *content_type,
-                  GPtrArray *extra_headers,
+                  GPtrArray *extra_headers, const ns_ext_verdict *ext,
                   GCancellable *cancellable, GError **error,
                   gboolean follow_redirects, char **location_out)
 {
     if (location_out) *location_out = NULL;
     gboolean is_navigation = ns_fetch_is_navigation(top_url, extra_headers);
     gboolean user_activated = ns_fetch_has_user_activation(extra_headers);
+    gboolean reload = (is_navigation && ns_fetch_is_reload(extra_headers)) ||
+                      ns_fetch_is_revalidation(extra_headers);
+    const char *initiator = is_navigation
+        ? ns_fetch_initiator(extra_headers) : NULL;
+    gboolean opaque_origin = !is_navigation &&
+                             ns_fetch_origin_is_opaque(extra_headers);
+    gboolean chain_cross_site = opaque_origin ||
+        (is_navigation && ns_fetch_chain_cross_site(extra_headers));
+    const char *request_site_url = initiator ? initiator : top_url;
+    const char *privileged_site_url =
+        request_site_url && *request_site_url ? request_site_url
+        : is_navigation ? url : NULL;
     ns_response *resp = g_new0(ns_response, 1);
     resp->body = g_byte_array_new();
+    if (!ns_net_policy_allows(url)) {
+        resp->final_url = g_strdup(url);
+        resp->error = g_strdup(ns_net_policy_message());
+        return resp;
+    }
+    ns_csp_kind policy_kind = is_navigation ? NS_CSP_KIND_COUNT
+                                            : ns_net_hop_csp_kind(extra_headers);
+    if (policy_kind != NS_CSP_KIND_COUNT &&
+        !ns_net_csp_allows(top_url, policy_kind, url, NULL, FALSE)) {
+        resp->final_url = g_strdup(url);
+        resp->error = g_strdup("blocked by Content-Security-Policy");
+        return resp;
+    }
+    if (!is_navigation && !ns_net_connection_allowlist_allows(top_url, url)) {
+        resp->final_url = g_strdup(url);
+        resp->error = g_strdup("blocked by Connection-Allowlist");
+        return resp;
+    }
 
     if (!is_navigation) {
         char *dead_host = ns_url_origin_from_any(url);
@@ -5421,25 +7261,33 @@ ns_fetch_sync_hop(const char *url, const char *top_url, const char *method,
         }
     }
 
-    if (synthesize_about_response(url, top_url, method, body, body_len, resp))
+    if (synthesize_about_response(url, privileged_site_url, is_navigation,
+                                  method, body, body_len, resp))
         return resp;
-    if (synthesize_view_source_response(url, top_url, cancellable, resp))
+    if (synthesize_view_source_response(url, privileged_site_url, cancellable,
+                                        resp))
         return resp;
     if (synthesize_data_response(url, resp))
         return resp;
-    if (synthesize_file_response(url, top_url, resp))
+    if (synthesize_file_response(url, request_site_url, is_navigation, resp))
         return resp;
 
-    char *hsts_upgraded = ns_net_hsts_upgrade(url);
-    if (hsts_upgraded) url = hsts_upgraded;
-
+    char *hsts_upgraded = NULL;
     char *idn_ascii = ns_url_to_ascii(url);
     if (idn_ascii && strcmp(idn_ascii, url) != 0) {
-        g_free(hsts_upgraded);
         hsts_upgraded = idn_ascii;
         url = hsts_upgraded;
     } else {
         g_free(idn_ascii);
+    }
+
+    char *https_url = ns_net_hsts_upgrade(url);
+    if (!https_url && ns_net_should_upgrade_insecure(url, top_url, is_navigation))
+        https_url = g_strconcat("https://", url + 7, NULL);
+    if (https_url) {
+        g_free(hsts_upgraded);
+        hsts_upgraded = https_url;
+        url = hsts_upgraded;
     }
 
     gboolean request_http = ns_url_is_http_or_https(url);
@@ -5458,12 +7306,20 @@ ns_fetch_sync_hop(const char *url, const char *top_url, const char *method,
             : ns_user_agent_for_mode(cfg ? cfg->compat_mode : NULL);
     const char *effective_ua = configured_ua;
     const char *accept_language = ns_net_effective_accept_language();
-    const char *effective_top_url = top_url ? top_url : url;
+    const char *effective_top_url = is_navigation || !top_url ? url : top_url;
+    const char *top_level_url = is_navigation ? NULL
+                                              : ns_fetch_top_level(extra_headers);
+    const char *partition_url = top_level_url ? top_level_url
+                                              : effective_top_url;
     char *top_origin = ns_url_origin_from(effective_top_url);
-    char *top_site   = ns_url_site_from(effective_top_url);
+    char *top_site   = ns_url_site_from(partition_url);
+    g_autofree char *partition_origin = top_level_url
+        ? ns_url_origin_from(top_level_url) : NULL;
     const char *partition_key = (top_site && *top_site) ? top_site
+                              : partition_origin ? partition_origin
                               : (top_origin ? top_origin : "");
-    char *cache_partition = ns_net_partition_key(url, top_url);
+    char *cache_partition = ns_net_partition_key(url, is_navigation ? NULL
+                                                                    : partition_url);
     const char *request_accept = "*/*";
     for (guint i = 0; extra_headers && i < extra_headers->len; i++) {
         const char *h = g_ptr_array_index(extra_headers, i);
@@ -5474,12 +7330,27 @@ ns_fetch_sync_hop(const char *url, const char *top_url, const char *method,
     }
     g_autofree char *vary_accept =
         g_strdup_printf("Accept: %s", request_accept);
+    const char *request_language = accept_language;
+    for (guint i = 0; extra_headers && i < extra_headers->len; i++) {
+        const char *h = g_ptr_array_index(extra_headers, i);
+        if (g_ascii_strncasecmp(h, "Accept-Language:", 16) != 0) continue;
+        for (h += 16; *h == ' ' || *h == '\t'; h++) {}
+        request_language = h;
+        break;
+    }
     g_autofree char *vary_language =
-        g_strdup_printf("Accept-Language: %s", accept_language);
+        g_strdup_printf("Accept-Language: %s", request_language);
     g_autofree char *vary_agent =
         g_strdup_printf("User-Agent: %s", effective_ua);
-    const char *request_origin =
-        ns_net_request_origin(url, top_url, top_origin, method);
+    gboolean frame_navigation = !is_navigation &&
+        ns_net_dest_is_nested_navigation(ns_net_fetch_destination(extra_headers));
+    const char *request_origin = opaque_origin ? "null"
+        : initiator
+        ? (is_simple_get(method) ? ""
+                                 : ns_net_request_origin(url, initiator,
+                                                         initiator, method))
+        : frame_navigation && is_simple_get(method) ? ""
+        : ns_net_request_origin(url, top_url, top_origin, method);
     g_autofree char *vary_origin =
         g_strdup_printf("Origin: %s", request_origin);
     const char *const cache_request_headers[] = {
@@ -5489,17 +7360,39 @@ ns_fetch_sync_hop(const char *url, const char *top_url, const char *method,
     gboolean cookies_allowed = request_http &&
         (cookie_policy != NS_COOKIE_NEVER);
     if (cookies_allowed && cookie_policy == NS_COOKIE_FIRST_PARTY &&
-        top_url && !ns_url_is_same_site(url, effective_top_url))
+        top_url && !ns_url_is_same_site(url, partition_url))
         cookies_allowed = FALSE;
-    if (!*partition_key)
+    if (!*partition_key || ns_fetch_omits_credentials(extra_headers))
         cookies_allowed = FALSE;
-    char *cookie_partition_path = cookies_allowed
-        ? ns_net_cookie_path_for_partition(partition_key) : NULL;
+    int samesite_cross = 0;
+    const char *same_site_ref = initiator ? initiator : top_url;
+    gboolean cross_site_request = chain_cross_site ||
+        (same_site_ref && *same_site_ref &&
+         !ns_url_is_same_site(url, same_site_ref)) ||
+        (top_level_url && !ns_url_is_same_site(url, top_level_url));
+    if (cookies_allowed && cross_site_request)
+        samesite_cross = is_navigation && is_simple_get(method) ? 1 : 2;
+    const char *cookie_partition = cookies_allowed ? partition_key : NULL;
+    int priority_urgency = -1;
+    gboolean priority_incremental = FALSE;
+    ns_net_priority_for(ns_net_fetch_destination(extra_headers),
+                        is_navigation, &priority_urgency,
+                        &priority_incremental);
+    if (!is_navigation)
+        ns_net_priority_apply_hint(extra_headers, &priority_urgency);
+    if (getenv("NS_NET_LOG"))
+        fprintf(stderr, "NS_NET cookies=%s nav=%d samesite_cross=%d u=%d i=%d %s\n",
+                cookie_partition ? cookie_partition : "(none)", is_navigation,
+                samesite_cross, priority_urgency,
+                priority_incremental, url);
 
+    gboolean streams_to_disk = g_hop_stream && g_hop_stream->discard_body;
     ns_cache_entry *cached = NULL;
-    if (request_http && is_simple_get(method)) {
+    if (request_http && is_simple_get(method) && !streams_to_disk) {
         cached = ns_cache_get(url, cache_partition, cache_request_headers);
-        if (cached && ns_cache_is_fresh(cached)) {
+        gboolean serve_stale = cached && !reload &&
+                               ns_cache_may_serve_stale(cached);
+        if (cached && !reload && (ns_cache_is_fresh(cached) || serve_stale)) {
             gboolean cache_has_cors =
                 cached->cors_allow_origin ||
                 ns_url_same_origin(effective_top_url, cached->final_url);
@@ -5507,11 +7400,44 @@ ns_fetch_sync_hop(const char *url, const char *top_url, const char *method,
                 ns_cache_entry_free(cached);
                 cached = NULL;
             } else {
+                const char *cache_dest = ns_net_fetch_destination(extra_headers);
+                gboolean cache_no_cors = !is_navigation &&
+                    !ns_fetch_wants_cors(extra_headers) &&
+                    strcmp(cache_dest, "font") != 0 &&
+                    !ns_net_dest_is_worker(cache_dest);
+                if (cache_no_cors &&
+                    ns_net_corp_blocks(cached->final_url ? cached->final_url : url,
+                                       top_url, cached->policy_headers)) {
+                    ns_cache_entry_free(cached);
+                    g_free(cache_partition);
+                    g_free(top_origin);
+                    g_free(top_site);
+                    g_free(hsts_upgraded);
+                    if (resp->body) g_byte_array_set_size(resp->body, 0);
+                    resp->error = g_strdup("blocked by Cross-Origin-Resource-Policy");
+                    return resp;
+                }
+                if (serve_stale)
+                    ns_revalidate_in_background(url, top_url, extra_headers);
+                if (cached->body &&
+                    ns_net_dictionary_request_eligible(url, top_url,
+                                                       is_navigation,
+                                                       extra_headers) &&
+                    ns_net_dictionary_readable(top_url,
+                                               cached->final_url
+                                                   ? cached->final_url : url,
+                                               cached->policy_headers,
+                                               extra_headers))
+                    ns_net_dictionary_offer(cache_partition,
+                                            cached->final_url
+                                                ? cached->final_url : url,
+                                            cached->policy_headers,
+                                            cached->body->data,
+                                            cached->body->len);
                 ns_response_free(resp);
                 ns_response *from_cache = response_from_cache_entry(cached);
                 ns_cache_entry_free(cached);
                 g_free(cache_partition);
-                g_free(cookie_partition_path);
                 g_free(top_origin);
                 g_free(top_site);
                 g_free(hsts_upgraded);
@@ -5520,7 +7446,7 @@ ns_fetch_sync_hop(const char *url, const char *top_url, const char *method,
         }
     }
 
-    char *referer = ns_net_referer_for(url, top_url,
+    char *referer = ns_net_referer_for_request(url, top_url,
         cfg ? cfg->referer_policy : NS_REFERER_STRICT_ORIGIN_WHEN_CROSS);
     char *origin_slot = ns_url_origin_from(url);
     gboolean origin_held = FALSE;
@@ -5532,7 +7458,6 @@ ns_fetch_sync_hop(const char *url, const char *top_url, const char *method,
             g_free(origin_slot);
             g_free(referer);
             g_free(cache_partition);
-            g_free(cookie_partition_path);
             g_free(top_origin);
             g_free(top_site);
             g_free(hsts_upgraded);
@@ -5562,26 +7487,32 @@ ns_fetch_sync_hop(const char *url, const char *top_url, const char *method,
     }
     if (fetch_timeout < 1) fetch_timeout = 1;
     if (fetch_timeout > (long)NS_MAX_TIMEOUT_S) fetch_timeout = (long)NS_MAX_TIMEOUT_S;
+    if (g_hop_stream) fetch_timeout = (long)NS_STREAM_TIMEOUT_S;
 
     gboolean caller_set_accept = FALSE;
+    gboolean caller_set_language = FALSE;
     if (extra_headers) {
         for (guint i = 0; i < extra_headers->len; i++) {
             const char *h = g_ptr_array_index(extra_headers, i);
-            if (h && g_ascii_strncasecmp(h, "Accept:", 7) == 0) {
+            if (h && g_ascii_strncasecmp(h, "Accept:", 7) == 0)
                 caller_set_accept = TRUE;
-                break;
-            }
+            if (h && g_ascii_strncasecmp(h, "Accept-Language:", 16) == 0)
+                caller_set_language = TRUE;
         }
     }
 
     struct curl_slist *headers = NULL;
-    {
+    if (!caller_set_language) {
         char *h = g_strdup_printf("Accept-Language: %s", accept_language);
         headers = curl_slist_append(headers, h);
         g_free(h);
     }
+    const char *fetch_dest = is_navigation
+        ? "document" : ns_net_fetch_destination(extra_headers);
+    gboolean navigates = is_navigation ||
+                         ns_net_dest_is_nested_navigation(fetch_dest);
     if (!caller_set_accept) {
-        headers = curl_slist_append(headers, is_navigation
+        headers = curl_slist_append(headers, navigates
             ? "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
             : "Accept: */*");
     }
@@ -5591,6 +7522,8 @@ ns_fetch_sync_hop(const char *url, const char *top_url, const char *method,
     if (*request_origin)
         headers = curl_slist_append(headers, vary_origin);
 
+    if (reload)
+        headers = curl_slist_append(headers, "Cache-Control: max-age=0");
     if (cached && cached->etag) {
         char *h = g_strdup_printf("If-None-Match: %s", cached->etag);
         headers = curl_slist_append(headers, h);
@@ -5602,13 +7535,16 @@ ns_fetch_sync_hop(const char *url, const char *top_url, const char *method,
         g_free(h);
     }
 
+    gboolean no_cors_request = FALSE;
     if (request_http) {
         const char *fetch_site;
-        if (!top_url || !*top_url) {
+        if (!request_site_url || !*request_site_url) {
             fetch_site = "none";
-        } else if (ns_url_same_origin(top_url, url)) {
+        } else if (chain_cross_site) {
+            fetch_site = "cross-site";
+        } else if (ns_url_same_origin(request_site_url, url)) {
             fetch_site = "same-origin";
-        } else if (ns_url_is_same_site(top_url, url)) {
+        } else if (ns_url_is_same_site(request_site_url, url)) {
             fetch_site = "same-site";
         } else {
             fetch_site = "cross-site";
@@ -5618,28 +7554,31 @@ ns_fetch_sync_hop(const char *url, const char *top_url, const char *method,
         g_free(site_h);
 
         const char *fetch_mode;
-        if (is_navigation) {
+        if (navigates) {
             fetch_mode = "navigate";
-        } else if (method && *method &&
-                   g_ascii_strcasecmp(method, "GET") != 0 &&
-                   g_ascii_strcasecmp(method, "HEAD") != 0) {
+        } else if (ns_net_dest_is_worker(fetch_dest)) {
+            fetch_mode = "same-origin";
+        } else if (ns_fetch_wants_cors(extra_headers) ||
+                   strcmp(fetch_dest, "font") == 0 ||
+                   (method && *method &&
+                    g_ascii_strcasecmp(method, "GET") != 0 &&
+                    g_ascii_strcasecmp(method, "HEAD") != 0)) {
             fetch_mode = "cors";
         } else {
             fetch_mode = "no-cors";
         }
+        no_cors_request = strcmp(fetch_mode, "no-cors") == 0;
         char *mode_h = g_strdup_printf("Sec-Fetch-Mode: %s", fetch_mode);
         headers = curl_slist_append(headers, mode_h);
         g_free(mode_h);
 
-        const char *fetch_dest = is_navigation
-            ? "document" : ns_net_fetch_destination(extra_headers);
         char *dest_h = g_strdup_printf("Sec-Fetch-Dest: %s", fetch_dest);
         headers = curl_slist_append(headers, dest_h);
         g_free(dest_h);
 
         if (is_navigation && user_activated)
             headers = curl_slist_append(headers, "Sec-Fetch-User: ?1");
-        if (is_navigation) {
+        if (navigates) {
             headers = curl_slist_append(headers,
                                         "Upgrade-Insecure-Requests: 1");
         }
@@ -5668,25 +7607,24 @@ ns_fetch_sync_hop(const char *url, const char *top_url, const char *method,
     gboolean method_is_get  = !method || !*method ||
                               g_ascii_strcasecmp(method, "GET") == 0;
     gboolean has_body = body && body_len > 0;
-
-    if (has_body && (method_is_post || (!method_is_get && method))) {
-        gboolean extra_has_ct = FALSE;
-        if (extra_headers) {
-            for (guint i = 0; i < extra_headers->len; i++) {
-                const char *h = g_ptr_array_index(extra_headers, i);
-                if (h && g_ascii_strncasecmp(h, "Content-Type:", 13) == 0) {
-                    extra_has_ct = TRUE;
-                    break;
-                }
+    gboolean extra_has_ct = FALSE;
+    if (extra_headers) {
+        for (guint i = 0; i < extra_headers->len; i++) {
+            const char *h = g_ptr_array_index(extra_headers, i);
+            if (h && g_ascii_strncasecmp(h, "Content-Type:", 13) == 0) {
+                extra_has_ct = TRUE;
+                break;
             }
         }
-        if (!extra_has_ct) {
-            char *ct_hdr = g_strdup_printf("Content-Type: %s",
-                content_type && *content_type ? content_type
-                                              : "application/x-www-form-urlencoded");
-            headers = curl_slist_append(headers, ct_hdr);
-            g_free(ct_hdr);
-        }
+    }
+    if (!extra_has_ct && (method_is_post || (has_body && !method_is_get && method))) {
+        char *ct_hdr = content_type && *content_type
+            ? g_strdup_printf("Content-Type: %s", content_type)
+            : g_strdup(is_navigation && has_body
+                       ? "Content-Type: application/x-www-form-urlencoded"
+                       : "Content-Type:");
+        headers = curl_slist_append(headers, ct_hdr);
+        g_free(ct_hdr);
     }
 
     if (extra_headers) {
@@ -5695,14 +7633,56 @@ ns_fetch_sync_hop(const char *url, const char *top_url, const char *method,
             if (!h || !*h) continue;
             if (g_ascii_strncasecmp(h, "X-ND-", 5) == 0) continue;
             if (strpbrk(h, "\r\n")) continue;
+            const char *colon = strchr(h, ':');
+            const char *v = colon ? colon + 1 : NULL;
+            while (v && (*v == ' ' || *v == '\t')) v++;
+            if (colon && colon > h && v && !*v) {
+                char *empty = g_strdup_printf("%.*s;", (int)(colon - h), h);
+                headers = curl_slist_append(headers, empty);
+                g_free(empty);
+                continue;
+            }
             headers = curl_slist_append(headers, h);
         }
     }
 
+    gboolean dictionary_eligible = request_http && is_simple_get(method) &&
+        ns_net_dictionary_request_eligible(url, top_url, is_navigation,
+                                           extra_headers);
+    ns_dictionary *dictionary = dictionary_eligible
+        ? ns_dictionary_match(cache_partition, url,
+                              ns_net_fetch_destination(extra_headers))
+        : NULL;
+    g_autofree char *dictionary_accept = NULL;
+    if (dictionary) {
+        g_autofree char *available = g_strdup_printf(
+            "Available-Dictionary: %s",
+            ns_dictionary_available_value(dictionary));
+        headers = curl_slist_append(headers, available);
+        const char *dictionary_id = ns_dictionary_id(dictionary);
+        if (dictionary_id && *dictionary_id && !strpbrk(dictionary_id, "\r\n\"\\")) {
+            g_autofree char *id_header =
+                g_strdup_printf("Dictionary-ID: \"%s\"", dictionary_id);
+            headers = curl_slist_append(headers, id_header);
+        }
+        dictionary_accept = g_strconcat(
+            g_accept_encoding ? g_accept_encoding : "",
+            ns_content_decode_dictionary_codings(), NULL);
+    }
+
+    gboolean omit_cookie = FALSE;
+    if (ext && ext->request_headers && ext->request_headers->len)
+        headers = ns_net_apply_header_ops(headers, ext->request_headers,
+                                          &omit_cookie);
+
     ns_write_ctx write_ctx;
     ns_body_sink_init(&write_ctx, resp->body);
+    write_ctx.dictionary = dictionary;
 
     ns_header_ctx header_ctx = {0};
+    write_ctx.stream = g_hop_stream;
+    write_ctx.stream_url = url;
+    write_ctx.stream_headers = &header_ctx;
     header_ctx.content_type_out = &resp->content_type;
     header_ctx.content_disposition_out = &resp->content_disposition;
     header_ctx.csp_out          = &resp->csp_header;
@@ -5711,11 +7691,13 @@ ns_fetch_sync_hop(const char *url, const char *top_url, const char *method,
     header_ctx.cors_allow_origin_out = &resp->cors_allow_origin;
     header_ctx.refresh_out = &resp->refresh;
     header_ctx.content_language_out = &resp->content_language;
+    header_ctx.url = url;
+    header_ctx.early_hints = is_navigation && request_http && is_simple_get(method);
+    header_ctx.ext_response_headers = ext && ext->response_headers &&
+                                      ext->response_headers->len
+                                      ? ext->response_headers : NULL;
 
     gboolean initial_https = g_str_has_prefix(url, "https://");
-    char *cookie_js_path = cookie_partition_path
-        ? ns_net_cookie_js_path_for_partition(partition_key) : NULL;
-
     ns_hop_req req = {
         .url = url,
         .method = method,
@@ -5726,19 +7708,26 @@ ns_fetch_sync_hop(const char *url, const char *top_url, const char *method,
         .referer = referer,
         .referer_policy = cfg ? (int)cfg->referer_policy
                               : (int)NS_REFERER_STRICT_ORIGIN_WHEN_CROSS,
-        .accept_encoding = g_accept_encoding ? g_accept_encoding : "",
+        .accept_encoding = dictionary_accept ? dictionary_accept
+            : g_accept_encoding ? g_accept_encoding : "",
         .timeout_s = fetch_timeout,
         .connect_timeout_s = is_navigation ? 15L : 6L,
         .proxy = ns_net_pick_configured_proxy(url),
         .no_proxy = ns_net_configured_no_proxy(),
-        .cookie_jar_path = cookie_partition_path,
-        .cookie_js_path = cookie_js_path,
+        .cookie_partition = cookie_partition,
+        .samesite_cross = samesite_cross,
+        .top_level_navigation = is_navigation,
+        .document_url = is_navigation ? NULL : top_url,
+        .hsts_store = is_navigation || !top_url || !*top_url ||
+                      ns_url_is_same_site(top_url, url),
+        .priority_urgency = priority_urgency,
+        .priority_incremental = priority_incremental,
         .follow_redirects = follow_redirects,
         .max_redirs = max_redirs,
-        .is_navigation = is_navigation,
         .request_ftp = request_ftp,
         .initial_https = initial_https,
         .http_version_pref = ns_net_http_version(),
+        .omit_cookie = omit_cookie,
     };
 
     ns_hop_out out = {0};
@@ -5746,7 +7735,6 @@ ns_fetch_sync_hop(const char *url, const char *top_url, const char *method,
     double fetch_start_real_ms = (double)g_get_real_time() / 1000.0;
     gboolean produced = ns_hop_transport(&req, &write_ctx, &header_ctx, &out,
                                          cancellable);
-    g_free(cookie_js_path);
 
     if (!produced) {
         if (out.cancelled)
@@ -5757,21 +7745,24 @@ ns_fetch_sync_hop(const char *url, const char *top_url, const char *method,
                                 out.error_message ? out.error_message
                                                   : "transport init failed");
         ns_hop_out_clear(&out);
+        ns_dictionary_unref(dictionary);
         if (headers) curl_slist_free_all(headers);
         g_free(header_ctx.etag);
         g_free(header_ctx.last_modified);
         g_free(header_ctx.cache_control);
         g_free(header_ctx.vary);
         g_free(header_ctx.expires);
+        g_free(header_ctx.date);
+        g_free(header_ctx.age);
         g_free(header_ctx.location);
         if (header_ctx.raw) g_string_free(header_ctx.raw, TRUE);
+        if (header_ctx.early_links) g_ptr_array_free(header_ctx.early_links, TRUE);
         ns_cache_entry_free(cached);
         ns_response_free(resp);
         if (origin_held) ns_net_release_origin_slot(origin_slot);
         g_free(origin_slot);
         g_free(referer);
         g_free(cache_partition);
-        g_free(cookie_partition_path);
         g_free(top_origin);
         g_free(top_site);
         g_free(hsts_upgraded);
@@ -5838,12 +7829,20 @@ ns_fetch_sync_hop(const char *url, const char *top_url, const char *method,
     }
     ns_hop_out_clear(&out);
 
+    gboolean revalidated_from_cache = FALSE;
     if (transport_ok && request_http && is_simple_get(method) &&
         !header_ctx.set_cookie_seen &&
         !resp->tls_warning) {
+        const char *raw_block = header_ctx.raw ? header_ctx.raw->str : NULL;
+        g_autofree char *all_vary = ns_net_raw_header_values(raw_block, "Vary");
+        g_autofree char *all_cache_control =
+            ns_net_raw_header_values(raw_block, "Cache-Control");
         if (resp->status == 304 && cached && cached->body) {
+            revalidated_from_cache = TRUE;
             ns_cache_promote_304(url, cache_partition, cache_request_headers,
-                                 header_ctx.cache_control, header_ctx.expires);
+                                 header_ctx.cache_control, header_ctx.expires,
+                                 header_ctx.date, header_ctx.age,
+                                 header_ctx.last_modified);
             g_byte_array_set_size(resp->body, 0);
             g_byte_array_append(resp->body, cached->body->data, cached->body->len);
             resp->status = cached->status;
@@ -5851,21 +7850,42 @@ ns_fetch_sync_hop(const char *url, const char *top_url, const char *method,
             resp->content_type = g_strdup(cached->content_type);
             g_free(resp->cors_allow_origin);
             resp->cors_allow_origin = g_strdup(cached->cors_allow_origin);
+            response_restore_policy_headers(resp, cached->policy_headers);
         } else if (resp->status > 0 && resp->status < 300 &&
-                   resp->body && resp->body->len > 0) {
+                   resp->body && resp->body->len > 0 &&
+                   !(no_cors_request &&
+                     ns_net_corp_blocks(url, top_url,
+                                        raw_block ? raw_block : resp->raw_headers))) {
+            g_autofree char *policy_headers =
+                response_cached_header_block(raw_block);
+            if (!policy_headers) policy_headers = response_policy_headers(resp);
             ns_cache_put(url, cache_partition,
                          resp->final_url, resp->status,
                          resp->content_type,
                          resp->cors_allow_origin,
+                         policy_headers,
                          header_ctx.etag, header_ctx.last_modified,
-                         header_ctx.cache_control, header_ctx.expires,
-                         header_ctx.vary, cache_request_headers,
+                         all_cache_control ? all_cache_control
+                                           : header_ctx.cache_control,
+                         header_ctx.expires,
+                         header_ctx.date, header_ctx.age,
+                         all_vary ? all_vary : header_ctx.vary,
+                         cache_request_headers,
                          resp->body->data, resp->body->len);
         }
     }
+    if (transport_ok && dictionary_eligible && resp->status == 200 &&
+        !resp->error && !resp->tls_warning && resp->body && header_ctx.raw &&
+        ns_net_dictionary_readable(top_url,
+                                   resp->final_url ? resp->final_url : url,
+                                   header_ctx.raw->str, extra_headers))
+        ns_net_dictionary_offer(cache_partition,
+                                resp->final_url ? resp->final_url : url,
+                                header_ctx.raw->str, resp->body->data,
+                                resp->body->len);
+    ns_dictionary_unref(dictionary);
     g_free(referer);
     g_free(cache_partition);
-    g_free(cookie_partition_path);
     g_free(top_origin);
     g_free(top_site);
 
@@ -5874,15 +7894,29 @@ ns_fetch_sync_hop(const char *url, const char *top_url, const char *method,
     g_free(header_ctx.cache_control);
     g_free(header_ctx.vary);
     g_free(header_ctx.expires);
+    g_free(header_ctx.date);
+    g_free(header_ctx.age);
+    if (header_ctx.early_links) g_ptr_array_free(header_ctx.early_links, TRUE);
     if (location_out)
         *location_out = header_ctx.location;
     else
         g_free(header_ctx.location);
-    if (header_ctx.raw) {
+    if (revalidated_from_cache && cached && cached->policy_headers) {
+        g_free(resp->raw_headers);
+        resp->raw_headers = g_strdup(cached->policy_headers);
+        if (header_ctx.raw) g_string_free(header_ctx.raw, TRUE);
+    } else if (header_ctx.raw) {
         g_free(resp->raw_headers);
         resp->raw_headers = g_string_free(header_ctx.raw, FALSE);
     }
+    g_free(header_ctx.content_encoding);
+    ns_write_ctx_clear(&write_ctx);
     ns_cache_entry_free(cached);
+    if (!resp->error && no_cors_request &&
+        ns_net_corp_blocks(url, top_url, resp->raw_headers)) {
+        if (resp->body) g_byte_array_set_size(resp->body, 0);
+        resp->error = g_strdup("blocked by Cross-Origin-Resource-Policy");
+    }
 
     {
         gint64 fetch_end_us = g_get_monotonic_time();
@@ -5901,6 +7935,12 @@ ns_fetch_sync_hop(const char *url, const char *top_url, const char *method,
     g_free(origin_slot);
     g_free(hsts_upgraded);
     return resp;
+}
+
+static gboolean
+ns_net_safebrowsing_blocks(const char *url)
+{
+    return ns_safebrowsing_check_url(url) != NS_SB_SAFE;
 }
 
 static gboolean
@@ -5942,20 +7982,358 @@ ns_headers_strip_sensitive(GPtrArray *headers)
     }
 }
 
-static ns_response *
-ns_fetch_sync(const char *url, const char *top_url, const char *method,
-              const void *body, gsize body_len, const char *content_type,
-              GPtrArray *extra_headers,
-              GCancellable *cancellable, GError **error)
+#define NS_CORS_PREFLIGHT_CACHE_MAX 256
+
+static GMutex      g_cors_preflight_lock;
+static GHashTable *g_cors_preflight_cache;
+
+static gboolean
+ns_cors_method_is_simple(const char *method)
 {
-    if (!ns_fetch_is_navigation(top_url, extra_headers) &&
-        ns_ext_should_block(url, top_url)) {
-        ns_response *blocked = g_new0(ns_response, 1);
-        blocked->body = g_byte_array_new();
-        blocked->final_url = g_strdup(url);
-        blocked->status = 0;
-        blocked->error = g_strdup("blocked by extension");
-        return blocked;
+    return !method || !*method ||
+           g_ascii_strcasecmp(method, "GET") == 0 ||
+           g_ascii_strcasecmp(method, "HEAD") == 0 ||
+           g_ascii_strcasecmp(method, "POST") == 0;
+}
+
+static gboolean
+ns_cors_content_type_is_simple(const char *ct)
+{
+    if (!ct) return TRUE;
+    while (*ct == ' ' || *ct == '\t') ct++;
+    gsize n = strcspn(ct, "; \t");
+    static const char *const simple[] = {
+        "application/x-www-form-urlencoded", "multipart/form-data",
+        "text/plain", NULL,
+    };
+    for (int i = 0; simple[i]; i++)
+        if (strlen(simple[i]) == n && g_ascii_strncasecmp(ct, simple[i], n) == 0)
+            return TRUE;
+    return FALSE;
+}
+
+static gboolean
+ns_cors_header_is_simple(const char *name, const char *value)
+{
+    if (g_ascii_strcasecmp(name, "accept") == 0 ||
+        g_ascii_strcasecmp(name, "accept-language") == 0 ||
+        g_ascii_strcasecmp(name, "content-language") == 0)
+        return TRUE;
+    if (g_ascii_strcasecmp(name, "content-type") == 0)
+        return ns_cors_content_type_is_simple(value);
+    return FALSE;
+}
+
+static char *
+ns_cors_unsafe_header_names(GPtrArray *extra_headers, const char *content_type)
+{
+    GPtrArray *names = g_ptr_array_new_with_free_func(g_free);
+    for (guint i = 0; extra_headers && i < extra_headers->len; i++) {
+        const char *h = g_ptr_array_index(extra_headers, i);
+        const char *colon = h ? strchr(h, ':') : NULL;
+        if (!colon || colon == h) continue;
+        if (g_ascii_strncasecmp(h, "X-ND-", 5) == 0) continue;
+        char *name = g_ascii_strdown(h, colon - h);
+        g_strstrip(name);
+        const char *value = colon + 1;
+        if (ns_cors_header_is_simple(name, value)) {
+            g_free(name);
+            continue;
+        }
+        gboolean dup = FALSE;
+        for (guint j = 0; j < names->len && !dup; j++)
+            dup = strcmp(g_ptr_array_index(names, j), name) == 0;
+        if (dup) g_free(name);
+        else g_ptr_array_add(names, name);
+    }
+    if (!ns_cors_content_type_is_simple(content_type)) {
+        gboolean dup = FALSE;
+        for (guint j = 0; j < names->len && !dup; j++)
+            dup = strcmp(g_ptr_array_index(names, j), "content-type") == 0;
+        if (!dup) g_ptr_array_add(names, g_strdup("content-type"));
+    }
+    if (names->len == 0) {
+        g_ptr_array_free(names, TRUE);
+        return NULL;
+    }
+    g_ptr_array_sort(names, ns_header_line_cmp);
+    g_ptr_array_add(names, NULL);
+    char *out = g_strjoinv(",", (char **)names->pdata);
+    g_ptr_array_free(names, TRUE);
+    return out;
+}
+
+static gboolean
+ns_cors_list_allows(const char *list, const char *item, gboolean star_ok)
+{
+    if (!list) return FALSE;
+    gchar **parts = g_strsplit(list, ",", -1);
+    gboolean found = FALSE;
+    for (int i = 0; parts[i] && !found; i++) {
+        g_strstrip(parts[i]);
+        found = g_ascii_strcasecmp(parts[i], item) == 0 ||
+                (star_ok && strcmp(parts[i], "*") == 0);
+    }
+    g_strfreev(parts);
+    return found;
+}
+
+static gboolean
+ns_cors_preflight_cached(const char *key)
+{
+    g_mutex_lock(&g_cors_preflight_lock);
+    gpointer v = g_cors_preflight_cache
+        ? g_hash_table_lookup(g_cors_preflight_cache, key) : NULL;
+    gboolean hit = v && *(gint64 *)v > g_get_monotonic_time();
+    g_mutex_unlock(&g_cors_preflight_lock);
+    return hit;
+}
+
+static void
+ns_cors_preflight_remember(const char *key, const char *max_age)
+{
+    gint64 secs = max_age ? g_ascii_strtoll(max_age, NULL, 10) : 5;
+    if (secs <= 0) return;
+    if (secs > 7200) secs = 7200;
+    gint64 *until = g_new(gint64, 1);
+    *until = g_get_monotonic_time() + secs * G_USEC_PER_SEC;
+    g_mutex_lock(&g_cors_preflight_lock);
+    if (!g_cors_preflight_cache)
+        g_cors_preflight_cache = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                       g_free, g_free);
+    if (g_hash_table_size(g_cors_preflight_cache) >= NS_CORS_PREFLIGHT_CACHE_MAX)
+        g_hash_table_remove_all(g_cors_preflight_cache);
+    g_hash_table_insert(g_cors_preflight_cache, g_strdup(key), until);
+    g_mutex_unlock(&g_cors_preflight_lock);
+}
+
+static gboolean
+ns_cors_redirect_allowed(const ns_response *resp, const char *base_url,
+                         const char *top_url, GPtrArray *headers)
+{
+    gboolean opaque = ns_fetch_origin_is_opaque(headers);
+    if (!opaque && top_url && *top_url && ns_url_same_origin(top_url, base_url))
+        return TRUE;
+    if (!resp || !resp->cors_allow_origin) return FALSE;
+    g_autofree char *acao = g_strstrip(g_strdup(resp->cors_allow_origin));
+    if (!*acao) return FALSE;
+    gboolean credentialed = !ns_fetch_omits_credentials(headers);
+    if (strcmp(acao, "*") == 0)
+        return !credentialed;
+    g_autofree char *origin = opaque ? g_strdup("null")
+                                     : (top_url ? ns_url_origin_from(top_url) : NULL);
+    if (!origin || g_strcmp0(acao, origin) != 0)
+        return FALSE;
+    if (!credentialed) return TRUE;
+    g_autofree char *acac =
+        ns_net_raw_header_values(resp->raw_headers, "Access-Control-Allow-Credentials");
+    return acac && strcmp(g_strstrip(acac), "true") == 0;
+}
+
+static gboolean
+ns_fetch_wants_cors(GPtrArray *extra_headers)
+{
+    for (guint i = 0; extra_headers && i < extra_headers->len; i++) {
+        const char *h = g_ptr_array_index(extra_headers, i);
+        if (h && g_ascii_strncasecmp(h, "X-ND-CORS:", 10) == 0) return TRUE;
+    }
+    return FALSE;
+}
+
+static char *
+ns_fetch_cors_preflight(const char *url, const char *top_url,
+                        const char *method, const char *content_type,
+                        GPtrArray *extra_headers, GCancellable *cancellable)
+{
+    gboolean opaque_origin = ns_fetch_origin_is_opaque(extra_headers);
+    if (!top_url || !*top_url || !ns_url_is_http_or_https(url) ||
+        (!opaque_origin && ns_url_same_origin(top_url, url)))
+        return NULL;
+    g_autofree char *unsafe_headers =
+        ns_cors_unsafe_header_names(extra_headers, content_type);
+    gboolean simple_method = ns_cors_method_is_simple(method);
+    if (simple_method && !unsafe_headers) return NULL;
+
+    gboolean credentialed = !ns_fetch_omits_credentials(extra_headers);
+    g_autofree char *origin = opaque_origin ? g_strdup("null")
+                                            : ns_url_origin_from(top_url);
+    g_autofree char *key = g_strdup_printf("%s %s %s %s %s",
+                                           credentialed ? "cred" : "anon",
+                                           origin ? origin : "",
+                                           url, method,
+                                           unsafe_headers ? unsafe_headers : "");
+    if (ns_cors_preflight_cached(key)) return NULL;
+
+    g_autofree char *method_h =
+        g_strdup_printf("Access-Control-Request-Method: %s", method);
+    g_autofree char *headers_h = unsafe_headers
+        ? g_strdup_printf("Access-Control-Request-Headers: %s", unsafe_headers)
+        : NULL;
+    GPtrArray *pre = g_ptr_array_new();
+    g_ptr_array_add(pre, method_h);
+    if (headers_h) g_ptr_array_add(pre, headers_h);
+    g_ptr_array_add(pre, (gpointer)"X-ND-Credentials: omit");
+    if (opaque_origin) g_ptr_array_add(pre, (gpointer)"X-ND-Opaque-Origin: 1");
+    struct ns_net_stream *stream = g_hop_stream;
+    g_hop_stream = NULL;
+    ns_response *r = ns_fetch_sync_hop(url, top_url, "OPTIONS", NULL, 0, NULL,
+                                       pre, NULL, cancellable, NULL, FALSE,
+                                       NULL);
+    g_hop_stream = stream;
+    g_ptr_array_free(pre, TRUE);
+    if (!r) return g_strdup("CORS preflight failed");
+
+    char *failure = NULL;
+    g_autofree char *acao =
+        ns_net_raw_header_values(r->raw_headers, "Access-Control-Allow-Origin");
+    g_autofree char *acac =
+        ns_net_raw_header_values(r->raw_headers, "Access-Control-Allow-Credentials");
+    g_autofree char *acam =
+        ns_net_raw_header_values(r->raw_headers, "Access-Control-Allow-Methods");
+    g_autofree char *acah =
+        ns_net_raw_header_values(r->raw_headers, "Access-Control-Allow-Headers");
+    g_autofree char *max_age =
+        ns_net_raw_header_values(r->raw_headers, "Access-Control-Max-Age");
+    if (acao) g_strstrip(acao);
+    if (acac) g_strstrip(acac);
+    gboolean origin_ok = acao &&
+        ((!credentialed && strcmp(acao, "*") == 0) ||
+         g_strcmp0(acao, origin) == 0);
+    if (r->error || r->status < 200 || r->status > 299) {
+        failure = g_strdup("CORS preflight failed");
+    } else if (!origin_ok) {
+        failure = g_strdup("CORS preflight: origin not allowed");
+    } else if (credentialed && (!acac || strcmp(acac, "true") != 0)) {
+        failure = g_strdup("CORS preflight: credentials not allowed");
+    } else if (!simple_method &&
+               !ns_cors_list_allows(acam, method, !credentialed)) {
+        failure = g_strdup_printf("CORS preflight: method %s not allowed",
+                                  method);
+    } else if (unsafe_headers) {
+        gchar **names = g_strsplit(unsafe_headers, ",", -1);
+        for (int i = 0; names[i] && !failure; i++) {
+            gboolean star_ok = !credentialed &&
+                               strcmp(names[i], "authorization") != 0;
+            if (!ns_cors_list_allows(acah, names[i], star_ok))
+                failure = g_strdup_printf("CORS preflight: header %s not allowed",
+                                          names[i]);
+        }
+        g_strfreev(names);
+    }
+    if (!failure) ns_cors_preflight_remember(key, max_age);
+    ns_response_free(r);
+    return failure;
+}
+
+typedef struct {
+    const char *type;
+    const char *initiator;
+} ns_fetch_rules;
+
+static const char *
+ns_fetch_rule_type(GPtrArray *extra_headers, gboolean navigation)
+{
+    if (navigation) return "main_frame";
+    const char *marked =
+        ns_fetch_marker_value(extra_headers, "X-ND-Resource-Type:");
+    if (marked) return marked;
+    static const struct { const char *dest; const char *type; } map[] = {
+        { "script", "script" },        { "worker", "script" },
+        { "sharedworker", "script" },  { "serviceworker", "script" },
+        { "style", "stylesheet" },     { "image", "image" },
+        { "font", "font" },            { "iframe", "sub_frame" },
+        { "frame", "sub_frame" },      { "object", "object" },
+        { "embed", "object" },
+    };
+    const char *dest = ns_net_fetch_destination(extra_headers);
+    for (gsize i = 0; i < G_N_ELEMENTS(map); i++)
+        if (strcmp(dest, map[i].dest) == 0) return map[i].type;
+    if (ns_fetch_wants_cors(extra_headers)) return "xmlhttprequest";
+    return NULL;
+}
+
+static ns_response *
+ns_fetch_ext_blocked(const char *url)
+{
+    ns_response *blocked = g_new0(ns_response, 1);
+    blocked->body = g_byte_array_new();
+    blocked->final_url = g_strdup(url);
+    blocked->status = 0;
+    blocked->error = g_strdup("blocked by extension");
+    return blocked;
+}
+
+static ns_response *
+ns_fetch_ext_resource(const char *url, const ns_ext_verdict *ext)
+{
+    ns_response *r = g_new0(ns_response, 1);
+    gsize len = 0;
+    const guint8 *data = g_bytes_get_data(ext->resource, &len);
+    r->body = g_byte_array_sized_new((guint)len);
+    if (len) g_byte_array_append(r->body, data, (guint)len);
+    r->status = 200;
+    r->final_url = g_strdup(url);
+    r->content_type = g_strdup(ext->resource_type);
+    r->cors_allow_origin = g_strdup("*");
+    r->raw_headers = g_strdup_printf(
+        "Content-Type: %s\r\nAccess-Control-Allow-Origin: *\r\n",
+        ext->resource_type);
+    return r;
+}
+
+static ns_response *
+ns_fetch_ext_check(const char *url, const ns_fetch_rules *rules,
+                   const char *method, ns_ext_verdict *ext, char **redirected)
+{
+    *redirected = NULL;
+    char *current = NULL;
+    for (int round = 0; ; round++) {
+        const char *target = current ? current : url;
+        ns_ext_verdict_clear(ext);
+        ns_ext_evaluate(target, rules->initiator, method, rules->type, ext);
+        ns_response *stop = NULL;
+        if (ext->outcome == NS_EXT_BLOCK) {
+            stop = ns_fetch_ext_blocked(target);
+        } else if (ext->outcome == NS_EXT_RESOURCE) {
+            stop = ns_fetch_ext_resource(target, ext);
+        } else if (ext->outcome == NS_EXT_REDIRECT) {
+            if (round >= 4 || !ns_url_is_http_or_https(ext->redirect_url)) {
+                stop = ns_fetch_ext_blocked(target);
+            } else {
+                g_free(current);
+                current = g_steal_pointer(&ext->redirect_url);
+                continue;
+            }
+        }
+        if (stop) {
+            g_free(current);
+            ns_ext_verdict_clear(ext);
+            return stop;
+        }
+        *redirected = current;
+        return NULL;
+    }
+}
+
+static ns_response *
+ns_fetch_sync_checked(const char *url, const char *top_url, const char *method,
+                      const void *body, gsize body_len, const char *content_type,
+                      GPtrArray *extra_headers, const ns_fetch_rules *rules,
+                      ns_ext_verdict *ext,
+                      GCancellable *cancellable, GError **error)
+{
+
+    if (ns_fetch_wants_cors(extra_headers)) {
+        char *failure = ns_fetch_cors_preflight(
+            url, top_url, method && *method ? method : "GET", content_type,
+            extra_headers, cancellable);
+        if (failure) {
+            ns_response *blocked = g_new0(ns_response, 1);
+            blocked->body = g_byte_array_new();
+            blocked->final_url = g_strdup(url);
+            blocked->error = failure;
+            return blocked;
+        }
     }
 
     const ns_config *cfg = ns_config_get();
@@ -5970,6 +8348,15 @@ ns_fetch_sync(const char *url, const char *top_url, const char *method,
     gsize cur_len = body_len;
     const char *cur_ct = content_type;
     gboolean started_https = g_str_has_prefix(url, "https://");
+    gboolean navigation = ns_fetch_is_navigation(top_url, extra_headers);
+    const char *header_initiator = navigation
+        ? ns_fetch_initiator(extra_headers) : NULL;
+    g_autofree char *chain_initiator = header_initiator
+        ? g_strdup(header_initiator)
+        : navigation && top_url ? ns_url_origin_from(top_url) : NULL;
+    g_autofree char *chain_initiator_header = NULL;
+    gboolean chain_cross_site = FALSE;
+    gboolean cors_tainted = FALSE;
     int hops = 0;
     ns_response *resp = NULL;
 
@@ -5984,7 +8371,7 @@ ns_fetch_sync(const char *url, const char *top_url, const char *method,
         char *location = NULL;
         resp = ns_fetch_sync_hop(cur_url, cur_top, cur_method,
                                  cur_body, cur_len, cur_ct,
-                                 hop_headers, cancellable, error,
+                                 hop_headers, ext, cancellable, error,
                                  FALSE, &location);
         if (!resp) {
             g_free(location);
@@ -6015,25 +8402,116 @@ ns_fetch_sync(const char *url, const char *top_url, const char *method,
             g_free(next);
             break;
         }
+        if (ns_fetch_is_navigation(cur_top, extra_headers) &&
+            ns_net_safebrowsing_blocks(next)) {
+            g_free(resp->error);
+            resp->error = g_strdup("redirect to a blocked site stopped");
+            g_free(resp->final_url);
+            resp->final_url = next;
+            break;
+        }
+        char *ext_next = NULL;
+        ns_fetch_rules hop_rules;
+        const ns_fetch_rules *ext_rules = rules;
+        if (rules && (!rules->initiator || !*rules->initiator)) {
+            hop_rules = *rules;
+            hop_rules.initiator = base;
+            ext_rules = &hop_rules;
+        }
+        ns_response *ext_stop = ns_fetch_ext_check(next, ext_rules, cur_method,
+                                                   ext, &ext_next);
+        if (ext_stop) {
+            ns_response_free(resp);
+            resp = ext_stop;
+            g_free(next);
+            break;
+        }
+        if (ext_next) {
+            g_free(next);
+            next = ext_next;
+        }
+        if (ns_fetch_wants_cors(extra_headers) &&
+            !ns_cors_redirect_allowed(resp, base, cur_top, hop_headers)) {
+            g_free(resp->error);
+            resp->error = g_strdup("CORS redirect blocked");
+            g_free(next);
+            break;
+        }
         if (hop_headers) {
             char *from_origin = ns_url_origin_from(base);
             char *to_origin = ns_url_origin_from(next);
-            if (g_strcmp0(from_origin, to_origin) != 0)
+            if (g_strcmp0(from_origin, to_origin) != 0) {
                 ns_headers_strip_sensitive(hop_headers);
+                g_autofree char *request_origin =
+                    cur_top ? ns_url_origin_from(cur_top) : NULL;
+                gboolean redirected_by_request_origin =
+                    request_origin && from_origin &&
+                    g_strcmp0(request_origin, from_origin) == 0;
+                if (ns_fetch_wants_cors(extra_headers) &&
+                    !ns_fetch_origin_is_opaque(hop_headers) &&
+                    !redirected_by_request_origin) {
+                    g_ptr_array_add(hop_headers, (gpointer)"X-ND-Opaque-Origin: 1");
+                    cors_tainted = TRUE;
+                    g_hop_stream = NULL;
+                }
+            }
             g_free(from_origin);
             g_free(to_origin);
         }
-        if (resp->status == 303 ||
-            ((resp->status == 301 || resp->status == 302) &&
-             g_ascii_strcasecmp(cur_method, "GET") != 0)) {
+        gboolean was_post = g_ascii_strcasecmp(cur_method, "POST") == 0;
+        gboolean get_or_head = g_ascii_strcasecmp(cur_method, "GET") == 0 ||
+                               g_ascii_strcasecmp(cur_method, "HEAD") == 0;
+        if (((resp->status == 301 || resp->status == 302) && was_post) ||
+            (resp->status == 303 && !get_or_head)) {
             g_free(cur_method);
             cur_method = g_strdup("GET");
             cur_body = NULL;
             cur_len = 0;
             cur_ct = NULL;
+            static const char *const body_headers[] = {
+                "Content-Encoding:", "Content-Language:", "Content-Location:",
+                "Content-Type:",
+            };
+            for (guint i = 0; hop_headers && i < hop_headers->len; ) {
+                const char *h = g_ptr_array_index(hop_headers, i);
+                gboolean drop = FALSE;
+                for (gsize k = 0; h && k < G_N_ELEMENTS(body_headers); k++)
+                    if (g_ascii_strncasecmp(h, body_headers[k],
+                                            strlen(body_headers[k])) == 0)
+                        drop = TRUE;
+                if (drop) g_ptr_array_remove_index(hop_headers, i);
+                else i++;
+            }
         }
-        g_free(cur_top);
-        cur_top = NULL;
+        if (navigation && chain_initiator && *chain_initiator && hop_headers) {
+            if (!ns_url_is_same_site(cur_url, chain_initiator) ||
+                !ns_url_is_same_site(next, chain_initiator))
+                chain_cross_site = TRUE;
+            if (!chain_initiator_header && !ns_fetch_initiator(hop_headers)) {
+                chain_initiator_header =
+                    g_strdup_printf("X-ND-Initiator: %s", chain_initiator);
+                g_ptr_array_add(hop_headers, chain_initiator_header);
+            }
+            if (chain_cross_site && !ns_fetch_chain_cross_site(hop_headers))
+                g_ptr_array_add(hop_headers,
+                                (gpointer)"X-ND-Redirect-Cross-Site: 1");
+        }
+        if (navigation && g_ascii_strcasecmp(cur_method, "GET") == 0) {
+            g_free(cur_top);
+            cur_top = NULL;
+        }
+        char *preflight_failure = ns_fetch_wants_cors(extra_headers)
+            ? ns_fetch_cors_preflight(next, cur_top, cur_method, cur_ct,
+                                      hop_headers, cancellable)
+            : NULL;
+        if (preflight_failure) {
+            ns_response_free(resp);
+            resp = g_new0(ns_response, 1);
+            resp->body = g_byte_array_new();
+            resp->final_url = next;
+            resp->error = preflight_failure;
+            break;
+        }
         g_free(cur_url);
         cur_url = next;
         hops++;
@@ -6045,11 +8523,40 @@ ns_fetch_sync(const char *url, const char *top_url, const char *method,
             break;
         }
     }
-    if (resp) resp->redirect_count = hops;
+    if (resp) {
+        resp->redirect_count = hops;
+        resp->cors_tainted = cors_tainted;
+    }
     if (hop_headers) g_ptr_array_free(hop_headers, TRUE);
     g_free(cur_url);
     g_free(cur_top);
     g_free(cur_method);
+    return resp;
+}
+
+static ns_response *
+ns_fetch_sync(const char *url, const char *top_url, const char *method,
+              const void *body, gsize body_len, const char *content_type,
+              GPtrArray *extra_headers,
+              GCancellable *cancellable, GError **error)
+{
+    gboolean navigation = ns_fetch_is_navigation(top_url, extra_headers);
+    ns_fetch_rules rules = {
+        .type = ns_fetch_rule_type(extra_headers, navigation),
+        .initiator = ns_fetch_initiator(extra_headers),
+    };
+    if (!navigation && !rules.initiator) rules.initiator = top_url;
+    const char *rule_method = method && *method ? method : "GET";
+    ns_ext_verdict ext = {0};
+    g_autofree char *ext_url = NULL;
+    ns_response *resp = ns_fetch_ext_check(url, &rules, rule_method, &ext,
+                                           &ext_url);
+    if (!resp)
+        resp = ns_fetch_sync_checked(ext_url ? ext_url : url, top_url, method,
+                                     body, body_len, content_type,
+                                     extra_headers, &rules, &ext,
+                                     cancellable, error);
+    ns_ext_verdict_clear(&ext);
     return resp;
 }
 
@@ -6062,6 +8569,7 @@ typedef struct ns_fetch_ctx {
     gsize body_len;
     GPtrArray *extra_headers;
     char *coalesce_key;
+    struct ns_net_stream *stream;
 } ns_fetch_ctx;
 
 static void
@@ -6075,10 +8583,14 @@ ns_fetch_ctx_free(gpointer data)
     g_free(ctx->body);
     if (ctx->extra_headers) g_ptr_array_free(ctx->extra_headers, TRUE);
     g_free(ctx->coalesce_key);
+    if (ctx->stream) {
+        g_atomic_int_set(&ctx->stream->closed, 1);
+        ns_net_stream_unref(ctx->stream);
+    }
     g_free(ctx);
 }
 
-#define NS_PRELOAD_MAX_ENTRIES 64
+#define NS_PRELOAD_MAX_ENTRIES 512
 #define NS_PRELOAD_MAX_BYTES   (16u * 1024u * 1024u)
 #define NS_FETCH_JOIN_MAX_WAIT_S (NS_MAX_TIMEOUT_S + 5)
 
@@ -6131,6 +8643,31 @@ ns_net_preload_expect(const char *key)
     g_mutex_unlock(&g_fetch_mutex);
 }
 
+static gboolean
+preload_key_not_kept(gpointer key, gpointer value, gpointer user_data)
+{
+    (void)value;
+    GHashTable *keep = user_data;
+    return !g_hash_table_contains(keep, key);
+}
+
+void
+ns_net_preload_clear_except(const char *const *keep_keys)
+{
+    GHashTable *keep = g_hash_table_new(g_str_hash, g_str_equal);
+    for (guint i = 0; keep_keys && keep_keys[i]; i++)
+        g_hash_table_add(keep, (gpointer)keep_keys[i]);
+    g_mutex_lock(&g_fetch_mutex);
+    if (g_preload_expected)
+        g_hash_table_foreach_remove(g_preload_expected, preload_key_not_kept,
+                                    keep);
+    if (g_preload_store)
+        g_hash_table_foreach_remove(g_preload_store, preload_key_not_kept,
+                                    keep);
+    g_mutex_unlock(&g_fetch_mutex);
+    g_hash_table_destroy(keep);
+}
+
 void
 ns_net_preload_clear(void)
 {
@@ -6175,6 +8712,21 @@ ns_preload_store_locked(const char *key, const ns_response *resp)
     g_hash_table_insert(g_preload_store, g_strdup(key), ns_response_copy(resp));
 }
 
+void
+ns_net_preload_keep(const char *key, const ns_response *resp)
+{
+    if (!key || !resp) return;
+    g_mutex_lock(&g_fetch_mutex);
+    if (!g_preload_store || !g_hash_table_contains(g_preload_store, key)) {
+        if (!g_preload_expected)
+            g_preload_expected = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                       g_free, NULL);
+        g_hash_table_add(g_preload_expected, g_strdup(key));
+        ns_preload_store_locked(key, resp);
+    }
+    g_mutex_unlock(&g_fetch_mutex);
+}
+
 typedef enum {
     NS_FETCH_LEAD,
     NS_FETCH_JOINED,
@@ -6201,6 +8753,25 @@ ns_fetch_claim_locked(const char *key, ns_response **preloaded,
     g_hash_table_insert(g_fetch_coalesce, g_strdup(key),
                         g_new0(ns_coalesce_group, 1));
     return NS_FETCH_LEAD;
+}
+
+gboolean
+ns_net_request_shared(const char        *url,
+                      const char        *top_url,
+                      const char        *method,
+                      const char *const *extra_headers)
+{
+    if (!url) return FALSE;
+    g_autofree char *key = ns_net_request_key(url, top_url, method,
+                                              extra_headers);
+    if (!key) return FALSE;
+    g_mutex_lock(&g_fetch_mutex);
+    gboolean shared =
+        (g_preload_store && g_hash_table_contains(g_preload_store, key)) ||
+        (g_preload_expected && g_hash_table_contains(g_preload_expected, key)) ||
+        (g_fetch_coalesce && g_hash_table_contains(g_fetch_coalesce, key));
+    g_mutex_unlock(&g_fetch_mutex);
+    return shared;
 }
 
 static ns_response *
@@ -6404,10 +8975,12 @@ ns_fetch_thread(GTask        *task,
     (void)source_object;
     ns_fetch_ctx *ctx = task_data;
     GError *err = NULL;
+    g_hop_stream = ctx->stream;
     ns_response *resp = ns_fetch_sync(ctx->url, ctx->top_url, ctx->method,
                                       ctx->body, ctx->body_len, ctx->content_type,
                                       ctx->extra_headers,
                                       cancellable, &err);
+    g_hop_stream = NULL;
     if (ctx->coalesce_key)
         ns_fetch_coalesce_deliver(ctx->coalesce_key, resp, err);
     if (!resp) {
@@ -6445,12 +9018,21 @@ ns_preconnect_thread(GTask *task, gpointer source_object, gpointer task_data,
 {
     (void)source_object;
     (void)cancellable;
-    const char *url = task_data;
+    char **target = task_data;
+    const char *url = target[0];
+    const char *document_url = target[1];
     g_mutex_lock(&g_fetch_throttle_mutex);
     g_preconnect_active++;
     g_mutex_unlock(&g_fetch_throttle_mutex);
-    CURL *curl = g_atomic_int_get(&g_net_aborting) ? NULL : curl_easy_init();
+    gboolean refused = g_atomic_int_get(&g_net_aborting) ||
+                       !ns_net_policy_allows(url) ||
+                       !ns_net_connection_allowlist_allows(document_url, url) ||
+                       ns_ext_blocks(url, document_url, "any");
+    CURL *curl = refused ? NULL : curl_easy_init();
     if (curl) {
+        ns_net_address_guard address_guard;
+        ns_net_address_guard_init(&address_guard, document_url, url);
+        ns_net_apply_curl_address_guard(curl, &address_guard);
         curl_easy_setopt(curl, CURLOPT_URL, url);
         curl_easy_setopt(curl, CURLOPT_CONNECT_ONLY, 1L);
         if (g_share) curl_easy_setopt(curl, CURLOPT_SHARE, g_share);
@@ -6461,7 +9043,7 @@ ns_preconnect_thread(GTask *task, gpointer source_object, gpointer task_data,
         curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, ns_xferinfo_cb);
         ns_net_apply_curl_proxy(curl, url);
         ns_net_apply_curl_tls(curl);
-        curl_easy_perform(curl);
+        ns_net_multi_perform(curl, NULL);
         curl_easy_cleanup(curl);
     }
     g_mutex_lock(&g_fetch_throttle_mutex);
@@ -6472,11 +9054,14 @@ ns_preconnect_thread(GTask *task, gpointer source_object, gpointer task_data,
 }
 
 void
-ns_net_preconnect_async(const char *url)
+ns_net_preconnect_async(const char *url, const char *document_url)
 {
     if (!url || !ns_url_is_http_or_https(url)) return;
     GTask *task = g_task_new(NULL, NULL, NULL, NULL);
-    g_task_set_task_data(task, g_strdup(url), g_free);
+    char **target = g_new0(char *, 3);
+    target[0] = g_strdup(url);
+    target[1] = g_strdup(document_url ? document_url : "");
+    g_task_set_task_data(task, target, (GDestroyNotify)g_strfreev);
     g_task_run_in_thread(task, ns_preconnect_thread);
     g_object_unref(task);
 }
@@ -6491,13 +9076,28 @@ ns_net_set_blob_resolver(ns_net_blob_resolver resolver, gpointer user_data)
     g_blob_resolver_ud = user_data;
 }
 
+gboolean
+ns_net_blob_url_visible_to(const char *blob_url, const char *doc_url)
+{
+    if (!doc_url || !*doc_url) return TRUE;
+    if (!blob_url || !g_str_has_prefix(blob_url, "blob:")) return FALSE;
+    g_autofree char *blob_origin = ns_url_origin_from(blob_url + 5);
+    g_autofree char *doc_origin = g_str_has_prefix(doc_url, "blob:")
+        ? ns_url_origin_from(doc_url + 5) : ns_url_origin_from(doc_url);
+    if (!blob_origin || !*blob_origin) blob_origin = g_strdup("null");
+    if (!doc_origin || !*doc_origin) doc_origin = g_strdup("null");
+    return g_ascii_strcasecmp(blob_origin, doc_origin) == 0;
+}
+
 static gboolean
-ns_net_complete_blob(const char *url, GCancellable *cancellable,
+ns_net_complete_blob(const char *url, const char *top_url,
+                     GCancellable *cancellable,
                      GAsyncReadyCallback callback, gpointer user_data)
 {
     if (!g_blob_resolver || !g_str_has_prefix(url, "blob:")) return FALSE;
     char *type = NULL;
-    GBytes *bytes = g_blob_resolver(url, &type, g_blob_resolver_ud);
+    GBytes *bytes = ns_net_blob_url_visible_to(url, top_url)
+        ? g_blob_resolver(url, &type, g_blob_resolver_ud) : NULL;
     GTask *task = g_task_new(NULL, cancellable, callback, user_data);
     g_task_set_source_tag(task, ns_net_fetch_async);
     ns_response *resp = g_new0(ns_response, 1);
@@ -6532,6 +9132,20 @@ ns_net_fetch_async(const char        *url,
 }
 
 void
+ns_net_fetch_media_async(const char        *url,
+                         const char        *top_url,
+                         GCancellable      *cancellable,
+                         GAsyncReadyCallback callback,
+                         gpointer            user_data)
+{
+    static const char *const media_headers[] = {
+        "X-ND-Resource-Type: media", NULL
+    };
+    ns_net_request_async(url, top_url, "GET", NULL, 0, NULL, media_headers,
+                         cancellable, callback, user_data);
+}
+
+void
 ns_net_request_async(const char         *url,
                      const char         *top_url,
                      const char         *method,
@@ -6543,11 +9157,33 @@ ns_net_request_async(const char         *url,
                      GAsyncReadyCallback callback,
                      gpointer            user_data)
 {
+    ns_net_request_async_streaming(url, top_url, method, body, body_len,
+                                   content_type, extra_headers, cancellable,
+                                   NULL, NULL, callback, user_data);
+}
+
+static void
+ns_net_request_async_streaming_full(const char         *url,
+                                    const char         *top_url,
+                                    const char         *method,
+                                    const void         *body,
+                                    gsize               body_len,
+                                    const char         *content_type,
+                                    const char *const  *extra_headers,
+                                    GCancellable       *cancellable,
+                                    ns_net_chunk_fn     on_chunk,
+                                    gpointer            chunk_data,
+                                    gboolean            discard_body,
+                                    gboolean            may_join,
+                                    GAsyncReadyCallback callback,
+                                    gpointer            user_data)
+{
     g_return_if_fail(url != NULL);
 
-    if (ns_net_complete_blob(url, cancellable, callback, user_data)) return;
+    if (ns_net_complete_blob(url, top_url, cancellable, callback, user_data))
+        return;
 
-    char *key = (!cancellable && !body)
+    char *key = (!cancellable && !body && (!on_chunk || may_join))
         ? ns_net_request_key(url, top_url, method, extra_headers) : NULL;
     if (key) {
         gboolean joined = FALSE;
@@ -6584,10 +9220,73 @@ ns_net_request_async(const char         *url,
             g_ptr_array_add(ctx->extra_headers, g_strdup(extra_headers[i]));
     }
 
+    if (on_chunk) {
+        ctx->stream = g_new0(struct ns_net_stream, 1);
+        g_atomic_ref_count_init(&ctx->stream->refs);
+        ctx->stream->fn = on_chunk;
+        ctx->stream->user_data = chunk_data;
+        ctx->stream->main_ctx = g_main_context_ref_thread_default();
+        ctx->stream->discard_body = discard_body;
+    }
+
     GTask *task = g_task_new(NULL, cancellable, callback, user_data);
     g_task_set_source_tag(task, ns_net_request_async);
     g_task_set_task_data(task, ctx, ns_fetch_ctx_free);
     ns_fetch_throttle_submit(task);
+}
+
+void
+ns_net_request_async_streaming(const char         *url,
+                               const char         *top_url,
+                               const char         *method,
+                               const void         *body,
+                               gsize               body_len,
+                               const char         *content_type,
+                               const char *const  *extra_headers,
+                               GCancellable       *cancellable,
+                               ns_net_chunk_fn     on_chunk,
+                               gpointer            chunk_data,
+                               GAsyncReadyCallback callback,
+                               gpointer            user_data)
+{
+    ns_net_request_async_streaming_full(url, top_url, method, body, body_len,
+                                        content_type, extra_headers,
+                                        cancellable, on_chunk, chunk_data,
+                                        FALSE, FALSE, callback, user_data);
+}
+
+void
+ns_net_request_async_document(const char         *url,
+                              const char         *top_url,
+                              const char         *method,
+                              const void         *body,
+                              gsize               body_len,
+                              const char         *content_type,
+                              const char *const  *extra_headers,
+                              ns_net_chunk_fn     on_chunk,
+                              gpointer            chunk_data,
+                              GAsyncReadyCallback callback,
+                              gpointer            user_data)
+{
+    ns_net_request_async_streaming_full(url, top_url, method, body, body_len,
+                                        content_type, extra_headers, NULL,
+                                        on_chunk, chunk_data, FALSE, TRUE,
+                                        callback, user_data);
+}
+
+void
+ns_net_download_async(const char         *url,
+                      const char         *top_url,
+                      GCancellable       *cancellable,
+                      ns_net_chunk_fn     on_chunk,
+                      gpointer            chunk_data,
+                      GAsyncReadyCallback callback,
+                      gpointer            user_data)
+{
+    ns_net_request_async_streaming_full(url, top_url, "GET", NULL, 0, NULL,
+                                        NULL, cancellable, on_chunk,
+                                        chunk_data, TRUE, FALSE, callback,
+                                        user_data);
 }
 
 ns_response *
@@ -6631,17 +9330,15 @@ ns_net_request_blocking(const char        *url,
 }
 
 ns_response *
-ns_net_fetch_blocking(const char *url, GCancellable *cancellable, GError **error)
-{
-    return ns_net_request_blocking(url, NULL, "GET", NULL, 0, NULL, NULL,
-                                   cancellable, error);
-}
-
-ns_response *
 ns_net_fetch_finish(GAsyncResult *result, GError **error)
 {
     g_return_val_if_fail(g_task_is_valid(result, NULL), NULL);
-    return g_task_propagate_pointer(G_TASK(result), error);
+    GTask *task = G_TASK(result);
+    if (g_task_get_source_tag(task) == ns_net_request_async) {
+        const ns_fetch_ctx *ctx = g_task_get_task_data(task);
+        if (ctx && ctx->stream) g_atomic_int_set(&ctx->stream->closed, 1);
+    }
+    return g_task_propagate_pointer(task, error);
 }
 
 char *
@@ -6690,7 +9387,7 @@ ns_form_set_submission_charset(const char *charset)
         g_free(first);
 }
 
-void
+static void
 ns_form_urlencoded_append(GString *out, const char *s)
 {
     if (!out || !s) return;

@@ -50,6 +50,22 @@ run_dylibbundler() {
 CURL_PC="$(brew --prefix curl 2>/dev/null)/lib/pkgconfig"
 [ -d "$CURL_PC" ] && export PKG_CONFIG_PATH="$CURL_PC:${PKG_CONFIG_PATH:-}"
 
+release_build_or_die() {
+    local cfg
+    cfg=$(meson configure "$1" 2>/dev/null |
+          awk '$1=="buildtype"||$1=="debug"||$1=="b_sanitize"{v=$2; if (v=="[]" || v=="[none]") v="none"; printf " %s=%s", $1, v}')
+    case "$cfg " in
+        *" buildtype=release "*|*" buildtype=minsize "*) ;;
+        *) echo "$(basename "$0"): $1 is not a release build ($cfg ); refusing to package it" >&2
+           exit 1 ;;
+    esac
+    case "$cfg " in
+        *" debug=true "*|*" b_sanitize="[!n]*)
+           echo "$(basename "$0"): $1 carries debug info or sanitizers ($cfg ); refusing to package it" >&2
+           exit 1 ;;
+    esac
+}
+
 if [ ! -d "$BUILDDIR" ]; then
     meson setup "$BUILDDIR" \
         --prefix=/usr/local \
@@ -59,6 +75,7 @@ if [ ! -d "$BUILDDIR" ]; then
         --strip
 fi
 meson compile -C "$BUILDDIR"
+release_build_or_die "$BUILDDIR"
 
 rm -rf "$STAGE"
 mkdir -p "$STAGE/Contents/MacOS"
@@ -74,8 +91,8 @@ install -m755 "$BUILDDIR/src/gtk/nordstjernen" \
 # The GUI spawns one sandboxed renderer process per tab; ship it alongside.
 install -m755 "$BUILDDIR/src/nordstjernen-renderer" \
     "$STAGE/Contents/MacOS/nordstjernen-renderer"
-# The audio playback helper (MP2/MP3 + optional Opus/Vorbis decode, SDL2
-# output). Built only when SDL2 was present at configure time; ship it beside
+# The audio playback helper (MP2/MP3 + optional Opus/Vorbis decode, SDL3
+# output). Built only when SDL3 was present at configure time; ship it beside
 # the main binary so the shell can spawn it for <video>/<audio> sound.
 AUDIO_BIN="$BUILDDIR/src/nordstjernen-audio"
 if [ -f "$AUDIO_BIN" ]; then
@@ -83,20 +100,9 @@ if [ -f "$AUDIO_BIN" ]; then
 else
     echo "pack-macos.sh: warning: $AUDIO_BIN missing; <video>/<audio> sound will not play" >&2
 fi
-# The isolated MSE video-decode helper (libav demux/decode → BGRA frames in a
-# shared-memory ring the shell composites over the page). Built only when libav
-# (FFmpeg) was present at configure time; ship it beside the main binary so the
-# shell spawns it instead of decoding MSE video in-process. Without it here,
-# ns_proc_video_helper_available() returns false and NS_VIDEO_HELPER is never
-# set, so a released .app silently loses the out-of-process video path.
-VIDEO_BIN="$BUILDDIR/src/nordstjernen-video"
-if [ -f "$VIDEO_BIN" ]; then
-    install -m755 "$VIDEO_BIN" "$STAGE/Contents/MacOS/nordstjernen-video"
-else
-    echo "pack-macos.sh: warning: $VIDEO_BIN missing; MSE video decodes in-process" >&2
-fi
 
 cp "$ROOT/License.md" "$STAGE/Contents/Resources/share/nordstjernen/"
+cp "$ROOT/COPYING" "$STAGE/Contents/Resources/share/nordstjernen/"
 cp "$ROOT/THIRD-PARTY-LICENSES.md" "$STAGE/Contents/Resources/share/nordstjernen/"
 cp "$ROOT/README.md" "$STAGE/Contents/Resources/share/nordstjernen/"
 
@@ -127,9 +133,9 @@ cat > "$STAGE/Contents/Info.plist" <<PLIST_EOF
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key>
-    <string>Nordstjernen</string>
+    <string>Sol Explorer</string>
     <key>CFBundleDisplayName</key>
-    <string>Nordstjernen</string>
+    <string>Nordstjernen Web Browser</string>
     <key>CFBundleIdentifier</key>
     <string>org.nordstjernen.Nordstjernen</string>
     <key>CFBundleVersion</key>
@@ -168,7 +174,7 @@ cat > "$STAGE/Contents/Info.plist" <<PLIST_EOF
 </plist>
 PLIST_EOF
 
-# Bundle the main binary, the renderer, and the audio/video helpers together:
+# Bundle the main binary, the renderer, and the audio helper together:
 # each links the same image-codec / SDL / libav dylibs via the shared engine, so
 # they all need their references rewritten to the bundled Frameworks, or they
 # fail to start with "Library not loaded: …/lib….dylib".
@@ -176,15 +182,11 @@ audio_bundle_args=()
 if [ -f "$STAGE/Contents/MacOS/nordstjernen-audio" ]; then
     audio_bundle_args=(-x "$STAGE/Contents/MacOS/nordstjernen-audio")
 fi
-video_bundle_args=()
-if [ -f "$STAGE/Contents/MacOS/nordstjernen-video" ]; then
-    video_bundle_args=(-x "$STAGE/Contents/MacOS/nordstjernen-video")
-fi
 if ! run_dylibbundler 300 dylibbundler -of -cd -b \
     -x "$STAGE/Contents/MacOS/Nordstjernen" \
     -x "$STAGE/Contents/MacOS/nordstjernen-renderer" \
     "${audio_bundle_args[@]+"${audio_bundle_args[@]}"}" \
-    "${video_bundle_args[@]+"${video_bundle_args[@]}"}" \
+\
     -d "$STAGE/Contents/Frameworks/" \
     -p "@executable_path/../Frameworks/"; then
     echo "pack-macos.sh: dylibbundler failed; listing binary dylibs and continuing" >&2
@@ -204,7 +206,7 @@ dedup_frameworks_rpath() {
     while install_name_tool -delete_rpath "$rp" "$bin" 2>/dev/null; do :; done
     install_name_tool -add_rpath "$rp" "$bin"
 }
-for exe in Nordstjernen nordstjernen-renderer nordstjernen-audio nordstjernen-video; do
+for exe in Nordstjernen nordstjernen-renderer nordstjernen-audio; do
     dedup_frameworks_rpath "$STAGE/Contents/MacOS/$exe"
 done
 
@@ -218,28 +220,16 @@ FW="$STAGE/Contents/Frameworks"
 mkdir -p "$RES/share/nordstjernen/i18n"
 cp "$ROOT"/data/i18n/*.lang "$RES/share/nordstjernen/i18n/" 2>/dev/null || true
 cp "$ROOT/data/safebrowsing.list" "$RES/share/nordstjernen/" 2>/dev/null || true
+if [ -d "$BUILDDIR/src/pdfjs" ]; then
+    mkdir -p "$RES/share/nordstjernen/pdfjs"
+    cp -R "$BUILDDIR"/src/pdfjs/. "$RES/share/nordstjernen/pdfjs/"
+fi
 
-# Homebrew's "sdl2" is the sdl2-compat shim: the audio helper links
-# libSDL2-2.0.0.dylib, but that shim dlopen's the real SDL3 at runtime
-# (it probes @loader_path/libSDL3.dylib first). dylibbundler cannot follow a
-# dlopen, so it bundles the shim but not SDL3 — and playback then dies with a
-# "Failed loading SDL3 library" popup. Ship SDL3 next to the shim.
-if [ -f "$FW/libSDL2-2.0.0.dylib" ]; then
-    sdl3_prefix=$(brew --prefix sdl3 2>/dev/null || true)
-    sdl3_lib=""
-    for cand in "$sdl3_prefix/lib/libSDL3.0.dylib" "$sdl3_prefix/lib/libSDL3.dylib"; do
-        [ -f "$cand" ] && { sdl3_lib="$cand"; break; }
-    done
-    [ -z "$sdl3_lib" ] && sdl3_lib=$(find "$(brew --prefix 2>/dev/null)" \
-        -name 'libSDL3.0.dylib' -print -quit 2>/dev/null || true)
-    if [ -n "$sdl3_lib" ] && [ -f "$sdl3_lib" ]; then
-        cp "$sdl3_lib" "$FW/libSDL3.dylib"
-        run_dylibbundler 120 dylibbundler -of -cd -b -x "$FW/libSDL3.dylib" \
-            -d "$FW/" -p "@executable_path/../Frameworks/" >/dev/null 2>&1 || true
-        dedup_frameworks_rpath "$FW/libSDL3.dylib"
-    else
-        echo "pack-macos.sh: warning: sdl2-compat bundled but real SDL3 not found; audio will fail" >&2
-    fi
+# The renderer opens SDL3 by name for microphone capture (src/mic.c), so the
+# copy dylibbundler made for the audio helper must keep its library name.
+if [ -f "$STAGE/Contents/MacOS/nordstjernen-audio" ] && [ ! -f "$FW/libSDL3.0.dylib" ]; then
+    echo "pack-macos.sh: the audio helper is bundled but Frameworks has no libSDL3.0.dylib" >&2
+    exit 1
 fi
 
 mkdir -p "$RES/share/icons"
@@ -322,6 +312,38 @@ if [ ! -f "$CA_DST" ]; then
     exit 1
 fi
 
+mkdir -p "$RES/etc/fonts/conf.d"
+cp -L "$BREW_PREFIX"/etc/fonts/conf.d/*.conf "$RES/etc/fonts/conf.d/" 2>/dev/null || true
+cat > "$RES/etc/fonts/fonts.conf" <<'FONTS_EOF'
+<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+<fontconfig>
+  <dir>/System/Library/Fonts</dir>
+  <dir>/Library/Fonts</dir>
+  <dir>~/Library/Fonts</dir>
+  <dir>/System/Library/AssetsV2/com_apple_MobileAsset_Font7</dir>
+  <dir>/System/Library/AssetsV2/com_apple_MobileAsset_Font8</dir>
+  <cachedir prefix="xdg">nordstjernen/fontconfig</cachedir>
+  <include ignore_missing="yes">conf.d</include>
+</fontconfig>
+FONTS_EOF
+
+# The bundled Homebrew dylibs are built for the runner's macOS, so the bundle
+# runs only where every Mach-O inside it does. Declare the highest minimum OS
+# version among them, so an older Mac shows "requires a newer version of
+# macOS" instead of crashing in dyld on launch.
+MIN_MACOS=$(find "$STAGE/Contents" -type f \( -path '*/Contents/MacOS/*' \
+                -o -name '*.dylib' -o -name '*.so' \) -print0 |
+            { xargs -0 otool -l 2>/dev/null || true; } |
+            awk '$1 == "cmd" { bv = ($2 == "LC_BUILD_VERSION"); vm = ($2 == "LC_VERSION_MIN_MACOSX") }
+                 bv && $1 == "minos" { print $2 } vm && $1 == "version" { print $2 }' |
+            sort -t. -k1,1n -k2,2n -k3,3n | tail -1)
+if [ -n "$MIN_MACOS" ]; then
+    /usr/libexec/PlistBuddy -c "Set :LSMinimumSystemVersion $MIN_MACOS" \
+        "$STAGE/Contents/Info.plist"
+    echo "pack-macos.sh: LSMinimumSystemVersion $MIN_MACOS"
+fi
+
 # Sign the bundle inside-out — nested code first, the .app last — so the seal
 # stays valid. Without an Apple Developer ID the project signs ad-hoc ("-"),
 # which seals the bundle so it launches once the user clears the download
@@ -341,7 +363,7 @@ if command -v codesign >/dev/null 2>&1; then
     while IFS= read -r -d '' lib; do
         codesign "${sign_opts[@]}" "$lib" || sign_ok=0
     done < <(find "$STAGE/Contents" -type f \( -name '*.dylib' -o -name '*.so' \) -print0)
-    for helper in nordstjernen-renderer nordstjernen-audio nordstjernen-video; do
+    for helper in nordstjernen-renderer nordstjernen-audio; do
         [ -f "$STAGE/Contents/MacOS/$helper" ] || continue
         codesign "${sign_opts[@]}" "$STAGE/Contents/MacOS/$helper" || sign_ok=0
     done
@@ -365,6 +387,7 @@ else
 fi
 
 rm -f "$DMG"
+"$ROOT/scripts/check-no-profile-data.sh" "$STAGE"
 if ! hdiutil create -volname "Nordstjernen ${VERSION}" \
     -srcfolder "$STAGE" \
     -ov -format UDZO -imagekey zlib-level=1 \
@@ -372,6 +395,16 @@ if ! hdiutil create -volname "Nordstjernen ${VERSION}" \
     echo "pack-macos.sh: hdiutil create failed" >&2
     ls -la "$STAGE" || true
     exit 1
+fi
+
+# Gatekeeper assesses a downloaded .dmg by its own signature before it looks
+# inside, so a Developer ID build signs the disk image too.
+if [ "$IDENTITY" != "-" ]; then
+    if ! codesign --force --sign "$IDENTITY" --timestamp "$DMG"; then
+        echo "pack-macos.sh: ERROR: signing $DMG with '$IDENTITY' failed" >&2
+        exit 1
+    fi
+    codesign --verify --strict "$DMG"
 fi
 
 # Notarise and staple the .dmg when a stored notarytool credential profile is

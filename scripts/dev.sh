@@ -46,10 +46,14 @@ data/fixtures/flex-order.html
 data/fixtures/grid-order.html
 data/fixtures/table.html
 data/fixtures/js-dom.html
+data/fixtures/wasm-js-api.html
+data/fixtures/canvas-huge-coords.html
 layout data/fixtures/geo-flex.html
 layout data/fixtures/geo-grid.html
 layout data/fixtures/geo-position.html
 layout data/fixtures/geo-box.html
+layout data/fixtures/geo-areas-fit.html
+layout data/fixtures/geo-flex-pseudo.html
 EOF
 }
 
@@ -135,7 +139,7 @@ cmd_baselines() {
 cmd_build() {
     cd "$ROOT"
     if [ ! -f builddir/build.ninja ]; then
-        meson setup builddir
+        meson setup builddir -Dlto=false
     fi
     meson compile -C builddir
 }

@@ -1,6 +1,6 @@
 /* Nordstjernen — SQLite-backed IndexedDB storage.
  * Copyright 2026 Andreas Røsdal
- * SPDX-License-Identifier: LicenseRef-NSL-1.0
+ * SPDX-License-Identifier: LicenseRef-NSL-1.0 OR GPL-3.0-or-later
  */
 
 #include "idb.h"
@@ -9,15 +9,18 @@
 #include <glib/gstdio.h>
 #include <sqlite3.h>
 #include <stdarg.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "config.h"
+#include "db.h"
 #include "js.h"
 
 typedef struct ns_idb_db {
     sqlite3 *db;
     char    *path;
     guint64  last_used;
+    gint     refs;
 } ns_idb_db;
 
 static JSValue ns_idb_throw(JSContext *ctx, const char *name, const char *message);
@@ -27,11 +30,12 @@ static JSValue ns_idb_throw(JSContext *ctx, const char *name, const char *messag
 
 static GHashTable *g_idb_handles;
 static guint64     g_idb_clock;
+static GMutex      g_idb_lock;
 
 static void
-ns_idb_db_free(ns_idb_db *h)
+ns_idb_db_unref(ns_idb_db *h)
 {
-    if (!h) return;
+    if (!h || !g_atomic_int_dec_and_test(&h->refs)) return;
     if (h->db) sqlite3_close(h->db);
     g_free(h->path);
     g_free(h);
@@ -40,14 +44,16 @@ ns_idb_db_free(ns_idb_db *h)
 static void
 ns_idb_db_close(ns_idb_db *h)
 {
-    (void)h;
+    ns_idb_db_unref(h);
 }
 
 static void
 ns_idb_cache_evict(const char *key)
 {
+    g_mutex_lock(&g_idb_lock);
     if (g_idb_handles && key)
         g_hash_table_remove(g_idb_handles, key);
+    g_mutex_unlock(&g_idb_lock);
 }
 
 static void
@@ -109,26 +115,44 @@ ns_idb_hash_string(const char *input)
     return g_compute_checksum_for_string(G_CHECKSUM_SHA256, input, -1);
 }
 
+static const char *
+ns_idb_partition(JSContext *ctx)
+{
+    ns_js *js = JS_GetContextOpaque(ctx);
+    const char *partition = ns_js_realm_storage_partition(js, ctx);
+    if (!partition || !*partition || strcmp(partition, "null") == 0 ||
+        g_str_has_prefix(partition, "opaque://"))
+        return NULL;
+    return partition;
+}
+
 static char *
 ns_idb_partition_dir(JSContext *ctx)
 {
     const ns_config *cfg = ns_config_get();
     if (cfg && cfg->private_mode) return NULL;
-    ns_js *js = JS_GetContextOpaque(ctx);
-    const char *partition = ns_js_storage_partition(js);
-    if (!partition || !*partition) return NULL;
+    const char *partition = ns_idb_partition(ctx);
+    if (!partition) return NULL;
     g_autofree char *hash = ns_idb_hash_string(partition);
     char *dir = g_build_filename(g_get_user_data_dir(), NS_APP_DIR_NAME,
                                  "indexeddb", hash, NULL);
     g_mkdir_with_parents(dir, 0700);
     g_chmod(dir, 0700);
+#ifndef G_OS_WIN32
+    char *resolved = realpath(dir, NULL);
+    if (resolved) {
+        g_free(dir);
+        dir = g_strdup(resolved);
+        free(resolved);
+    }
+#endif
     return dir;
 }
 
 static char *
 ns_idb_path_for_name(JSContext *ctx, const char *name)
 {
-    if (!name || !*name) return NULL;
+    if (!name || !*name || !ns_idb_partition(ctx)) return NULL;
     const ns_config *cfg = ns_config_get();
     if (cfg && cfg->private_mode) return g_strdup(":memory:");
     g_autofree char *dir = ns_idb_partition_dir(ctx);
@@ -141,33 +165,33 @@ ns_idb_path_for_name(JSContext *ctx, const char *name)
 static gboolean
 ns_idb_exec(sqlite3 *db, const char *sql)
 {
-    char *err = NULL;
-    int rc = sqlite3_exec(db, sql, NULL, NULL, &err);
-    if (rc != SQLITE_OK)
-        g_warning("idb: sqlite exec failed: %s", err ? err : sqlite3_errstr(rc));
-    if (err) sqlite3_free(err);
-    return rc == SQLITE_OK;
+    return ns_db_exec(db, sql, "idb");
 }
 
-#define NS_IDB_MAX_PAGES 65536
 #define NS_IDB_MAX_ORIGIN_PAGES (256 * 1024)
+#define NS_IDB_PAGE_BYTES 4096
 
-static void
-ns_idb_configure(sqlite3 *db)
+static gint64
+ns_idb_max_origin_pages(void)
 {
-#ifdef SQLITE_DBCONFIG_DEFENSIVE
-    sqlite3_db_config(db, SQLITE_DBCONFIG_DEFENSIVE, 1, NULL);
-#endif
-    sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 0, NULL);
-#ifdef SQLITE_DBCONFIG_TRUSTED_SCHEMA
-    sqlite3_db_config(db, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, NULL);
-#endif
-#ifdef SQLITE_DBCONFIG_DQS_DDL
-    sqlite3_db_config(db, SQLITE_DBCONFIG_DQS_DDL, 0, NULL);
-#endif
-#ifdef SQLITE_DBCONFIG_DQS_DML
-    sqlite3_db_config(db, SQLITE_DBCONFIG_DQS_DML, 0, NULL);
-#endif
+    static gint64 cached = -1;
+    if (cached < 0) {
+        cached = NS_IDB_MAX_ORIGIN_PAGES;
+        const char *env = g_getenv("NS_IDB_MAX_ORIGIN_PAGES");
+        if (env && *env) {
+            gint64 v = g_ascii_strtoll(env, NULL, 10);
+            if (v > 0) cached = v;
+        }
+    }
+    return cached;
+}
+
+static gboolean
+ns_idb_limit_pages(sqlite3 *db)
+{
+    g_autofree char *sql = g_strdup_printf("PRAGMA max_page_count=%" G_GINT64_FORMAT,
+                                           ns_idb_max_origin_pages());
+    return ns_idb_exec(db, sql);
 }
 
 static gboolean
@@ -177,7 +201,7 @@ ns_idb_schema(sqlite3 *db)
            ns_idb_exec(db, "PRAGMA journal_mode=WAL") &&
            ns_idb_exec(db, "PRAGMA synchronous=NORMAL") &&
            ns_idb_exec(db, "PRAGMA cache_size=-512") &&
-           ns_idb_exec(db, "PRAGMA max_page_count=" G_STRINGIFY(NS_IDB_MAX_PAGES)) &&
+           ns_idb_limit_pages(db) &&
            ns_idb_exec(db, "CREATE TABLE IF NOT EXISTS meta("
                            "key TEXT PRIMARY KEY,value TEXT NOT NULL)") &&
            ns_idb_exec(db, "CREATE TABLE IF NOT EXISTS stores("
@@ -219,17 +243,18 @@ ns_idb_schema(sqlite3 *db)
 
 #ifdef SQLITE_OPEN_NOFOLLOW
 #define NS_IDB_OPEN_FLAGS \
-    (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOFOLLOW)
+    (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX | \
+     SQLITE_OPEN_NOFOLLOW)
 #else
-#define NS_IDB_OPEN_FLAGS (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
+#define NS_IDB_OPEN_FLAGS \
+    (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX)
 #endif
 
 static char *
 ns_idb_cache_key(JSContext *ctx, const char *name)
 {
-    ns_js *js = JS_GetContextOpaque(ctx);
-    const char *partition = ns_js_storage_partition(js);
-    if (!partition || !*partition || !name || !*name) return NULL;
+    const char *partition = ns_idb_partition(ctx);
+    if (!partition || !name || !*name) return NULL;
     return g_strdup_printf("%s\x1f%s", partition, name);
 }
 
@@ -238,25 +263,21 @@ ns_idb_open_db(JSContext *ctx, const char *name)
 {
     g_autofree char *key = ns_idb_cache_key(ctx, name);
     if (!key) return NULL;
+    g_mutex_lock(&g_idb_lock);
     if (g_idb_handles) {
         ns_idb_db *cached = g_hash_table_lookup(g_idb_handles, key);
         if (cached) {
             cached->last_used = ++g_idb_clock;
+            g_atomic_int_inc(&cached->refs);
+            g_mutex_unlock(&g_idb_lock);
             return cached;
         }
     }
+    g_mutex_unlock(&g_idb_lock);
     g_autofree char *path = ns_idb_path_for_name(ctx, name);
     if (!path) return NULL;
-    sqlite3 *db = NULL;
-    int rc = sqlite3_open_v2(path, &db, NS_IDB_OPEN_FLAGS, NULL);
-    if (rc != SQLITE_OK) {
-        g_warning("idb: could not open %s: %s", path,
-                  db ? sqlite3_errmsg(db) : sqlite3_errstr(rc));
-        if (db) sqlite3_close(db);
-        return NULL;
-    }
-    ns_idb_configure(db);
-    sqlite3_busy_timeout(db, 2500);
+    sqlite3 *db = ns_db_open(path, NS_IDB_OPEN_FLAGS, "idb");
+    if (!db) return NULL;
     if (!ns_idb_schema(db)) {
         sqlite3_close(db);
         return NULL;
@@ -264,12 +285,15 @@ ns_idb_open_db(JSContext *ctx, const char *name)
     ns_idb_db *h = g_new0(ns_idb_db, 1);
     h->db = db;
     h->path = g_strdup(path);
+    h->refs = 2;
+    g_mutex_lock(&g_idb_lock);
     h->last_used = ++g_idb_clock;
     if (!g_idb_handles)
         g_idb_handles = g_hash_table_new_full(g_str_hash, g_str_equal,
-                                              g_free, (GDestroyNotify)ns_idb_db_free);
+                                              g_free, (GDestroyNotify)ns_idb_db_unref);
     g_hash_table_insert(g_idb_handles, g_steal_pointer(&key), h);
     ns_idb_cache_trim();
+    g_mutex_unlock(&g_idb_lock);
     return h;
 }
 
@@ -318,12 +342,35 @@ static JSValue
 ns_idb_read_value(JSContext *ctx, const void *blob, int len)
 {
     if (!blob || len <= 0) return JS_UNDEFINED;
-    JSValue v = JS_ReadObject(ctx, blob, (size_t)len, JS_READ_OBJ_REFERENCE);
-    if (JS_IsException(v)) {
-        JS_FreeValue(ctx, JS_GetException(ctx));
-        return JS_UNDEFINED;
+    return JS_ReadObject(ctx, blob, (size_t)len, JS_READ_OBJ_REFERENCE);
+}
+
+static JSValue
+ns_idb_row(JSContext *ctx, const char *key, const char *primary_key, JSValue value)
+{
+    if (JS_IsException(value)) return value;
+    JSValue rec = JS_NewObject(ctx);
+    if (JS_IsException(rec) ||
+        JS_SetPropertyStr(ctx, rec, "key", JS_NewString(ctx, key ? key : "")) < 0 ||
+        (primary_key &&
+         JS_SetPropertyStr(ctx, rec, "primaryKey", JS_NewString(ctx, primary_key)) < 0) ||
+        JS_SetPropertyStr(ctx, rec, "value", JS_DupValue(ctx, value)) < 0) {
+        JS_FreeValue(ctx, rec);
+        rec = JS_EXCEPTION;
     }
-    return v;
+    JS_FreeValue(ctx, value);
+    return rec;
+}
+
+static int
+ns_idb_append_row(JSContext *ctx, JSValue *arr, uint32_t index, JSValue rec)
+{
+    if (JS_IsException(rec) || JS_SetPropertyUint32(ctx, *arr, index, rec) < 0) {
+        JS_FreeValue(ctx, *arr);
+        *arr = JS_EXCEPTION;
+        return -1;
+    }
+    return 0;
 }
 
 static gboolean
@@ -413,6 +460,10 @@ ns_idb_backend_open(JSContext *ctx, JSValueConst this_val,
     if (argc < 1) return ns_idb_throw(ctx, "TypeError", "Database name is required");
     const char *name = ns_idb_arg_string(ctx, argv[0]);
     if (!name) return JS_EXCEPTION;
+    if (!ns_idb_partition(ctx)) {
+        JS_FreeCString(ctx, name);
+        return ns_idb_throw(ctx, "SecurityError", "Storage is unavailable");
+    }
     ns_idb_db *h = ns_idb_open_db(ctx, name);
     if (!h) {
         JS_FreeCString(ctx, name);
@@ -440,7 +491,7 @@ ns_idb_backend_set_version(JSContext *ctx, JSValueConst this_val,
     JS_FreeCString(ctx, name);
     if (!h) return ns_idb_throw(ctx, "UnknownError", "Could not open IndexedDB database");
     char buf[64];
-    g_snprintf(buf, sizeof(buf), "%" G_GINT64_FORMAT, version);
+    g_snprintf(buf, sizeof(buf), "%" G_GINT64_FORMAT, (gint64)version);
     gboolean ok = ns_idb_set_meta(h->db, "version", buf);
     ns_idb_db_close(h);
     return JS_NewBool(ctx, ok);
@@ -714,21 +765,6 @@ ns_idb_db_pages(sqlite3 *db)
     return pages;
 }
 
-static gint64
-ns_idb_max_origin_pages(void)
-{
-    static gint64 cached = -1;
-    if (cached < 0) {
-        cached = NS_IDB_MAX_ORIGIN_PAGES;
-        const char *env = g_getenv("NS_IDB_MAX_ORIGIN_PAGES");
-        if (env && *env) {
-            gint64 v = g_ascii_strtoll(env, NULL, 10);
-            if (v > 0) cached = v;
-        }
-    }
-    return cached;
-}
-
 typedef struct ns_idb_sibling_pages {
     gint64 pages;
     gint64 stamp_us;
@@ -766,6 +802,7 @@ ns_idb_origin_pages(JSContext *ctx, sqlite3 *current, const char *current_path)
     g_autofree char *dir = ns_idb_partition_dir(ctx);
     if (!dir) return total;
     gint64 now = g_get_monotonic_time();
+    g_mutex_lock(&g_idb_lock);
     if (!g_idb_sibling_pages)
         g_idb_sibling_pages = g_hash_table_new_full(g_str_hash, g_str_equal,
                                                     g_free, g_free);
@@ -779,7 +816,21 @@ ns_idb_origin_pages(JSContext *ctx, sqlite3 *current, const char *current_path)
         cached->pages = siblings;
         cached->stamp_us = now;
     }
-    return total + cached->pages;
+    total += cached->pages;
+    g_mutex_unlock(&g_idb_lock);
+    return total;
+}
+
+gint64
+ns_idb_origin_usage_bytes(JSContext *ctx)
+{
+    return ns_idb_origin_pages(ctx, NULL, NULL) * NS_IDB_PAGE_BYTES;
+}
+
+gint64
+ns_idb_origin_quota_bytes(void)
+{
+    return ns_idb_max_origin_pages() * NS_IDB_PAGE_BYTES;
 }
 
 static JSValue
@@ -944,21 +995,22 @@ ns_idb_backend_records(JSContext *ctx, JSValueConst this_val,
         JS_FreeCString(ctx, store);
         return ns_idb_throw(ctx, "UnknownError", "Could not open IndexedDB database");
     }
+    gboolean keys_only = argc > 2 && JS_ToBool(ctx, argv[2]);
     JSValue arr = JS_NewArray(ctx);
     sqlite3_stmt *st = NULL;
-    if (sqlite3_prepare_v2(h->db,
-        "SELECT key,value FROM records WHERE store=?",
+    if (!JS_IsException(arr) && sqlite3_prepare_v2(h->db,
+        keys_only ? "SELECT key FROM records WHERE store=?"
+                  : "SELECT key,value FROM records WHERE store=?",
         -1, &st, NULL) == SQLITE_OK) {
         sqlite3_bind_text(st, 1, store, -1, SQLITE_TRANSIENT);
         uint32_t i = 0;
         while (sqlite3_step(st) == SQLITE_ROW) {
             const char *key = (const char *)sqlite3_column_text(st, 0);
-            JSValue rec = JS_NewObject(ctx);
-            JS_SetPropertyStr(ctx, rec, "key", JS_NewString(ctx, key ? key : ""));
-            JS_SetPropertyStr(ctx, rec, "value",
-                ns_idb_read_value(ctx, sqlite3_column_blob(st, 1),
-                                  sqlite3_column_bytes(st, 1)));
-            JS_SetPropertyUint32(ctx, arr, i++, rec);
+            JSValue value = keys_only ? JS_UNDEFINED
+                : ns_idb_read_value(ctx, sqlite3_column_blob(st, 1),
+                                    sqlite3_column_bytes(st, 1));
+            JSValue rec = ns_idb_row(ctx, key, NULL, value);
+            if (ns_idb_append_row(ctx, &arr, i++, rec) < 0) break;
         }
     }
     if (st) sqlite3_finalize(st);
@@ -986,13 +1038,19 @@ ns_idb_backend_index_records(JSContext *ctx, JSValueConst this_val,
         ns_idb_free_cstrings(ctx, 2, store, index);
         return ns_idb_throw(ctx, "UnknownError", "Could not open IndexedDB database");
     }
+    gboolean keys_only = argc > 3 && JS_ToBool(ctx, argv[3]);
     JSValue arr = JS_NewArray(ctx);
     sqlite3_stmt *st = NULL;
-    if (sqlite3_prepare_v2(h->db,
-        "SELECT ir.index_key,ir.primary_key,r.value "
-        "FROM index_records ir JOIN records r "
-        "ON r.store=ir.store AND r.key=ir.primary_key "
-        "WHERE ir.store=? AND ir.name=?",
+    if (!JS_IsException(arr) && sqlite3_prepare_v2(h->db,
+        keys_only
+            ? "SELECT ir.index_key,ir.primary_key "
+              "FROM index_records ir JOIN records r "
+              "ON r.store=ir.store AND r.key=ir.primary_key "
+              "WHERE ir.store=? AND ir.name=?"
+            : "SELECT ir.index_key,ir.primary_key,r.value "
+              "FROM index_records ir JOIN records r "
+              "ON r.store=ir.store AND r.key=ir.primary_key "
+              "WHERE ir.store=? AND ir.name=?",
         -1, &st, NULL) == SQLITE_OK) {
         sqlite3_bind_text(st, 1, store, -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(st, 2, index, -1, SQLITE_TRANSIENT);
@@ -1000,15 +1058,11 @@ ns_idb_backend_index_records(JSContext *ctx, JSValueConst this_val,
         while (sqlite3_step(st) == SQLITE_ROW) {
             const char *ik = (const char *)sqlite3_column_text(st, 0);
             const char *pk = (const char *)sqlite3_column_text(st, 1);
-            JSValue rec = JS_NewObject(ctx);
-            JS_SetPropertyStr(ctx, rec, "key",
-                JS_NewString(ctx, ik ? ik : ""));
-            JS_SetPropertyStr(ctx, rec, "primaryKey",
-                JS_NewString(ctx, pk ? pk : ""));
-            JS_SetPropertyStr(ctx, rec, "value",
-                ns_idb_read_value(ctx, sqlite3_column_blob(st, 2),
-                                  sqlite3_column_bytes(st, 2)));
-            JS_SetPropertyUint32(ctx, arr, i++, rec);
+            JSValue value = keys_only ? JS_UNDEFINED
+                : ns_idb_read_value(ctx, sqlite3_column_blob(st, 2),
+                                    sqlite3_column_bytes(st, 2));
+            JSValue rec = ns_idb_row(ctx, ik, pk, value);
+            if (ns_idb_append_row(ctx, &arr, i++, rec) < 0) break;
         }
     }
     if (st) sqlite3_finalize(st);
@@ -1148,7 +1202,7 @@ ns_idb_backend_databases(JSContext *ctx, JSValueConst this_val,
             if (db) sqlite3_close(db);
             continue;
         }
-        ns_idb_configure(db);
+        ns_db_harden(db);
         g_autofree char *name = ns_idb_get_meta(db, "name");
         int64_t version = ns_idb_get_version(db);
         sqlite3_close(db);
@@ -1183,8 +1237,8 @@ ns_idb_install(JSContext *ctx, JSValueConst global)
     ns_idb_bind(ctx, backend, "nextKey", ns_idb_backend_next_key, 2);
     ns_idb_bind(ctx, backend, "put", ns_idb_backend_put, 7);
     ns_idb_bind(ctx, backend, "get", ns_idb_backend_get, 3);
-    ns_idb_bind(ctx, backend, "records", ns_idb_backend_records, 2);
-    ns_idb_bind(ctx, backend, "indexRecords", ns_idb_backend_index_records, 3);
+    ns_idb_bind(ctx, backend, "records", ns_idb_backend_records, 3);
+    ns_idb_bind(ctx, backend, "indexRecords", ns_idb_backend_index_records, 4);
     ns_idb_bind(ctx, backend, "deleteRecord", ns_idb_backend_delete_record, 3);
     ns_idb_bind(ctx, backend, "clear", ns_idb_backend_clear, 2);
     ns_idb_bind(ctx, backend, "deleteDatabase", ns_idb_backend_delete_database, 1);

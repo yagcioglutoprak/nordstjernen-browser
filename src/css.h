@@ -1,6 +1,6 @@
 /* Nordstjernen — CSS engine API.
  * Copyright 2026 Andreas Røsdal
- * SPDX-License-Identifier: LicenseRef-NSL-1.0
+ * SPDX-License-Identifier: LicenseRef-NSL-1.0 OR GPL-3.0-or-later
  */
 
 #ifndef NS_CSS_H
@@ -10,6 +10,7 @@
 
 #include "css_prop_syntax.h"
 #include "dom.h"
+#include "font.h"
 #include "mat4.h"
 
 G_BEGIN_DECLS
@@ -254,13 +255,131 @@ typedef enum ns_css_prop {
     NS_CSS_ANIMATION_COMPOSITION,
     NS_CSS_COUNTER_SET,
     NS_CSS_OVERFLOW_CLIP_MARGIN,
+    NS_CSS_WEBKIT_BOX_ORIENT,
+    NS_CSS_MASK_CLIP,
+    NS_CSS_MASK_COMPOSITE,
+    NS_CSS_MASK_SIZE,
+    NS_CSS_MASK_POSITION_X,
+    NS_CSS_MASK_POSITION_Y,
+    NS_CSS_MASK_REPEAT,
+    NS_CSS_ISOLATION,
+    NS_CSS_WILL_CHANGE,
+    NS_CSS_CONTAIN,
+    NS_CSS_BACKDROP_FILTER,
+    NS_CSS_SCROLL_TIMELINE_NAME,
+    NS_CSS_SCROLL_TIMELINE_AXIS,
+    NS_CSS_VIEW_TIMELINE_NAME,
+    NS_CSS_TIMELINE_SCOPE,
+    NS_CSS_ANCHOR_NAME,
+    NS_CSS_ANCHOR_SCOPE,
+    NS_CSS_POSITION_ANCHOR,
+    NS_CSS_POSITION_AREA,
+    NS_CSS_POSITION_TRY_FALLBACKS,
+    NS_CSS_POSITION_TRY_ORDER,
+    NS_CSS_POSITION_VISIBILITY,
+    NS_CSS_SHAPE_OUTSIDE,
+    NS_CSS_SHAPE_MARGIN,
+    NS_CSS_SHAPE_IMAGE_THRESHOLD,
+    NS_CSS_FONT_SIZE_ADJUST,
+    NS_CSS_TEXT_JUSTIFY,
+    NS_CSS_TEXT_ALIGN_LAST,
+    NS_CSS_CONTAIN_INTRINSIC_WIDTH,
+    NS_CSS_CONTAIN_INTRINSIC_HEIGHT,
+    NS_CSS_MASK_BORDER_SOURCE,
+    NS_CSS_MASK_BORDER_SLICE,
+    NS_CSS_MASK_BORDER_WIDTH,
+    NS_CSS_MASK_BORDER_OUTSET,
+    NS_CSS_MASK_BORDER_REPEAT,
+    NS_CSS_MASK_BORDER_MODE,
+    NS_CSS_WEBKIT_TEXT_FILL_COLOR,
+    NS_CSS_TEXT_UNDERLINE_OFFSET,
+    NS_CSS_TEXT_DECORATION_THICKNESS,
+    NS_CSS_TEXT_UNDERLINE_POSITION,
+    NS_CSS_TEXT_DECORATION_SKIP_INK,
+    NS_CSS_TEXT_DECORATION_SKIP_SPACES,
+    NS_CSS_TEXT_DECORATION_INSET,
+    NS_CSS_TEXT_EMPHASIS_STYLE,
+    NS_CSS_TEXT_EMPHASIS_COLOR,
+    NS_CSS_TEXT_EMPHASIS_POSITION,
+    NS_CSS_SCROLL_BEHAVIOR,
+    NS_CSS_TOUCH_ACTION,
+    NS_CSS_COLOR_SCHEME,
+    NS_CSS_OVERSCROLL_BEHAVIOR_X,
+    NS_CSS_OVERSCROLL_BEHAVIOR_Y,
+    NS_CSS_FONT_VARIANT_NUMERIC,
+    NS_CSS_FONT_VARIANT_EAST_ASIAN,
+    NS_CSS_FONT_VARIANT_ALTERNATES,
+    NS_CSS_FONT_VARIANT_POSITION,
+    NS_CSS_FONT_VARIANT_EMOJI,
+    NS_CSS_FONT_SYNTHESIS_WEIGHT,
+    NS_CSS_FONT_SYNTHESIS_STYLE,
+    NS_CSS_FONT_SYNTHESIS_SMALL_CAPS,
+    NS_CSS_FONT_SYNTHESIS_POSITION,
+    NS_CSS_FONT_OPTICAL_SIZING,
+    NS_CSS_FONT_PALETTE,
+    NS_CSS_FONT_LANGUAGE_OVERRIDE,
+    NS_CSS_TEXT_RENDERING,
+    NS_CSS_TEXT_SIZE_ADJUST,
+    NS_CSS_ZOOM,
+    NS_CSS_RESIZE,
+    NS_CSS_EMPTY_CELLS,
+    NS_CSS_LINE_BREAK,
+    NS_CSS_HYPHENATE_CHARACTER,
+    NS_CSS_HYPHENATE_LIMIT_CHARS,
+    NS_CSS_TEXT_COMBINE_UPRIGHT,
+    NS_CSS_RUBY_POSITION,
+    NS_CSS_RUBY_ALIGN,
+    NS_CSS_WHITE_SPACE_COLLAPSE,
+    NS_CSS_TEXT_WRAP_MODE,
+    NS_CSS_TEXT_WRAP_STYLE,
+    NS_CSS_PRINT_COLOR_ADJUST,
+    NS_CSS_FORCED_COLOR_ADJUST,
+    NS_CSS_IMAGE_ORIENTATION,
+    NS_CSS_SCROLLBAR_GUTTER,
+    NS_CSS_OVERFLOW_ANCHOR,
+    NS_CSS_BACKGROUND_BLEND_MODE,
+    NS_CSS_MASK_MODE,
+    NS_CSS_MASK_ORIGIN,
+    NS_CSS_MASK_TYPE,
+    NS_CSS_BOX_DECORATION_BREAK,
+    NS_CSS_COLOR_INTERPOLATION,
+    NS_CSS_COLOR_INTERPOLATION_FILTERS,
+    NS_CSS_COLOR_RENDERING,
+    NS_CSS_FLOOD_COLOR,
+    NS_CSS_FLOOD_OPACITY,
+    NS_CSS_LIGHTING_COLOR,
+    NS_CSS_MARKER_START,
+    NS_CSS_MARKER_MID,
+    NS_CSS_MARKER_END,
+    NS_CSS_BASELINE_SHIFT,
+    NS_CSS_ALIGNMENT_BASELINE,
+    NS_CSS_BASELINE_SOURCE,
+    NS_CSS_INITIAL_LETTER,
+    NS_CSS_MARGIN_TRIM,
+    NS_CSS_FIELD_SIZING,
+    NS_CSS_INTERPOLATE_SIZE,
+    NS_CSS_VIEW_TRANSITION_NAME,
+    NS_CSS_VIEW_TRANSITION_CLASS,
+    NS_CSS_WEBKIT_FONT_SMOOTHING,
+    NS_CSS_WEBKIT_TAP_HIGHLIGHT_COLOR,
+    NS_CSS_WEBKIT_TEXT_STROKE_WIDTH,
+    NS_CSS_WEBKIT_TEXT_STROKE_COLOR,
+    NS_CSS_OFFSET_PATH,
+    NS_CSS_OFFSET_DISTANCE,
+    NS_CSS_OFFSET_ROTATE,
+    NS_CSS_OFFSET_ANCHOR,
+    NS_CSS_OFFSET_POSITION,
     NS_CSS_PROP_COUNT,
 } ns_css_prop;
 
 int         ns_css_prop_id(const char *name);
 const char *ns_css_prop_name(int prop);
 gboolean    ns_css_prop_inherits(int prop);
-gboolean    ns_css_declaration_valid(int prop, const char *text);
+gboolean    ns_css_prop_initial_currentcolor(int prop);
+
+#define NS_CSS_KEYWORD_SHORTHAND_PARTS_MAX 8
+int         ns_css_keyword_shorthand_parts(const char *name, int *props);
+char       *ns_css_keyword_shorthand_compose(const char *name, char *const *values);
 gboolean    ns_css_named_property_supported(const char *name);
 gboolean    ns_css_named_declaration_valid(const char *name, const char *text);
 
@@ -329,19 +448,46 @@ typedef enum ns_css_anim_fill {
     NS_CSS_ANIM_FILL_BOTH,
 } ns_css_anim_fill;
 
+typedef enum ns_css_timeline_kind {
+    NS_CSS_TIMELINE_AUTO,
+    NS_CSS_TIMELINE_NONE,
+    NS_CSS_TIMELINE_NAMED,
+    NS_CSS_TIMELINE_SCROLL,
+    NS_CSS_TIMELINE_VIEW,
+} ns_css_timeline_kind;
+
+typedef enum ns_css_scroller {
+    NS_CSS_SCROLLER_NEAREST,
+    NS_CSS_SCROLLER_ROOT,
+    NS_CSS_SCROLLER_SELF,
+} ns_css_scroller;
+
+typedef enum ns_css_scroll_axis {
+    NS_CSS_SCROLL_AXIS_BLOCK,
+    NS_CSS_SCROLL_AXIS_INLINE,
+    NS_CSS_SCROLL_AXIS_X,
+    NS_CSS_SCROLL_AXIS_Y,
+} ns_css_scroll_axis;
+
+typedef struct ns_css_timeline {
+    ns_css_timeline_kind kind;
+    ns_css_scroller      scroller;
+    ns_css_scroll_axis   axis;
+} ns_css_timeline;
+
 typedef struct ns_css_anim_entry {
     ns_css_anim_target target;
     char         *name;
     double        duration_ms;
     double        delay_ms;
     ns_css_timing timing;
-    int           iter_count;
     double        iterations;
     ns_css_anim_direction direction;
     ns_css_anim_fill      fill;
     gboolean      paused;
     gboolean      duration_auto;
     gboolean      allow_discrete;
+    ns_css_timeline timeline;
 } ns_css_anim_entry;
 
 #define NS_CSS_ANIM_ENTRIES_MAX 8
@@ -352,6 +498,7 @@ typedef struct ns_css_anim_list {
 } ns_css_anim_list;
 
 struct ns_style;
+gboolean ns_css_style_may_animate(const struct ns_style *s);
 void  ns_css_anim_effective(const struct ns_style *s, gboolean is_animation,
                             ns_css_anim_list *out);
 void  ns_css_anim_list_clear(ns_css_anim_list *list);
@@ -359,8 +506,11 @@ void  ns_css_anim_lists(const struct ns_style *s, gboolean is_animation,
                         ns_css_anim_list *out, gboolean *out_mismatch);
 char *ns_css_anim_shorthand_serialize(const ns_css_anim_list *list,
                                       gboolean is_animation);
-char *ns_css_animation_shorthand_canonical(const char *text, gboolean is_animation);
-char *ns_css_ident_serialize(const char *name);
+int   ns_css_timeline_name_index(const struct ns_style *s, ns_css_prop prop,
+                                 const char *name);
+char *ns_css_timeline_name_at(const struct ns_style *s, int index);
+ns_css_scroll_axis ns_css_timeline_axis_at(const struct ns_style *s, int index);
+char *ns_css_scroll_timeline_compose(const char *names, const char *axes);
 char *ns_css_list_style_serialize(const char *type, const char *position,
                                   const char *image);
 char *ns_css_grid_shorthand_compose(char *const values[6], gboolean full);
@@ -386,9 +536,8 @@ typedef struct ns_css_transform_op {
     double a, b, c, d, e, f;
     double m3d[16];
     gboolean a_is_percent, b_is_percent;
-    gboolean e_is_percent, f_is_percent;
     double a_pct, b_pct;
-    double em[3], rem[3];
+    double em[3], rem[3], lh[3];
 } ns_css_transform_op;
 
 #define NS_CSS_TRANSFORM_OPS_MAX 8
@@ -411,11 +560,17 @@ typedef enum ns_css_track_kind {
 
 #define NS_CSS_TRACKS_MAX 24
 
+typedef struct ns_css_calc_arg {
+    double px, pct, em, rem;
+} ns_css_calc_arg;
+
 typedef struct ns_css_track {
     ns_css_track_kind kind;
+    guint16 math;
     double v;
     double em, rem, pct;
     ns_css_track_kind min_kind;
+    guint16 min_math;
     double min_v;
     double min_em, min_rem, min_pct;
     gboolean has_min;
@@ -428,11 +583,10 @@ typedef enum ns_css_auto_repeat {
     NS_CSS_AUTO_REPEAT_FILL,
 } ns_css_auto_repeat;
 
-#define NS_CSS_LINE_NAME_MAX  24
 #define NS_CSS_LINE_NAMES_MAX 32
 
 typedef struct ns_css_line_name {
-    char name[NS_CSS_LINE_NAME_MAX];
+    const char *name;
     int  line;
 } ns_css_line_name;
 
@@ -472,7 +626,7 @@ typedef struct ns_css_shadow {
     gboolean currentcolor;
 } ns_css_shadow;
 
-#define NS_CSS_SHADOWS_MAX 8
+#define NS_CSS_SHADOWS_MAX 16
 
 typedef struct ns_css_shadow_list {
     int n;
@@ -517,7 +671,6 @@ typedef struct ns_css_gradient {
     gboolean conic;
     gboolean repeating;
     gboolean circle;
-    gboolean shape_explicit;
     ns_css_gradient_size size;
     double size_x, size_y;
     double size_x_pct, size_y_pct;
@@ -576,6 +729,7 @@ typedef enum ns_css_reduced_motion {
 
 ns_css_reduced_motion ns_css_get_reduced_motion(void);
 ns_css_color_scheme ns_css_get_color_scheme(void);
+gboolean ns_css_resolving_dark_scheme(void);
 void ns_css_set_reduced_motion(ns_css_reduced_motion motion);
 void ns_css_set_color_scheme(ns_css_color_scheme scheme);
 
@@ -585,50 +739,64 @@ void     ns_css_media_viewport_pop(void);
 double   ns_css_media_viewport_current_w(void);
 double   ns_css_media_viewport_current_h(void);
 void     ns_css_set_device_size(double w, double h);
+void     ns_css_set_device_pixel_ratio(double dppx);
+double   ns_css_device_pixel_ratio(void);
 void     ns_css_set_print_media(gboolean printing);
-gboolean ns_css_print_media(void);
 
 typedef struct ns_css_value {
     ns_css_value_kind kind;
     int ref;
+    char *image_set_text;
+    char *specified;
+    char *scheme_text;
+    struct ns_css_value *next_layer;
     union {
         char *keyword;
         struct { double v; ns_css_unit unit; } length;
         struct { double w, h; ns_css_unit w_unit, h_unit; gboolean w_auto, h_auto; } size;
         struct { guint8 r, g, b, a; } color;
         struct {
-            double pct; double px; double em; double rem;
+            double pct; double px; double em; double rem; double lh;
             double vw, vh, vmin, vmax;
             double parsed_vw, parsed_vh;
             guint8 fn;
             guint8 n_args;
             guint8 arg_none;
-            struct { double px, pct; } args[4];
+            ns_css_calc_arg args[4];
         } calc;
-        ns_css_shadow_list shadow;
-        ns_css_gradient  gradient;
-        ns_css_tracks    tracks;
-        char            *url;
-        ns_css_transform transform;
-        ns_css_areas     areas;
-        ns_css_anim_list anim;
+        ns_css_shadow_list *shadow;
+        ns_css_gradient  *gradient;
+        ns_css_tracks    *tracks;
+        char             *url;
+        ns_css_transform *transform;
+        ns_css_areas     *areas;
+        ns_css_anim_list *anim;
         struct { double v[4]; ns_css_unit unit[4]; gboolean is_auto[4]; } rect;
     } u;
-    char *image_set_text;
-    char *specified;
-    struct ns_css_value *next_layer;
 } ns_css_value;
+
+ns_css_value *ns_css_value_new(ns_css_value_kind kind);
+void          ns_css_value_set_kind(ns_css_value *v, ns_css_value_kind kind);
 
 int                 ns_css_font_stretch_rank(const ns_css_value *v);
 const ns_css_value *ns_css_value_layer(const ns_css_value *head, int index);
 int                 ns_css_value_layer_count(const ns_css_value *head);
 
+#define NS_CSS_LENGTH_LIMIT 33554400.0
+
+double   ns_css_length_saturate(double px);
 double   ns_css_length_or(const ns_css_value *v, double fallback);
 gboolean ns_css_calc_is_math_fn(const ns_css_value *v);
 double   ns_css_calc_math_fn_px(const ns_css_value *v, double basis);
+double   ns_css_track_math_px(guint16 math, double basis);
 gboolean ns_css_keyword_is(const ns_css_value *v, const char *kw);
+gboolean ns_css_filter_list_valid(const char *s);
 char    *ns_css_font_family_for_pango(const char *css_family);
+char    *ns_css_font_family_first_for_pango(const char *css_family);
+char    *ns_css_font_family_first_name(const char *css_family);
 void     ns_css_set_font_available_cb(gboolean (*cb)(const char *family));
+void     ns_css_set_font_alias_cb(char *(*cb)(const char *family));
+void     ns_css_set_font_family_name_cb(char *(*cb)(const char *family));
 void     ns_css_set_font_generation_cb(guint64 (*cb)(void));
 int      ns_css_font_weight_number(const ns_css_value *v, int fallback);
 
@@ -637,6 +805,9 @@ typedef struct ns_css_font_metrics {
     double ch_px;
     double cap_px;
     double ic_px;
+    double line_px;
+    double ascent_px;
+    double descent_px;
 } ns_css_font_metrics;
 
 void ns_css_set_font_metrics_cb(
@@ -655,10 +826,13 @@ typedef enum ns_css_attr_op {
 
 typedef struct ns_css_attr_pred {
     char *name;
+    char *name_cased;
+    guint64 name_cased_bit;
     ns_css_attr_op op;
     char *value;
     gboolean case_insensitive;
     gboolean case_sensitive;
+    gboolean html_ci;
     guint64 name_bit;
 } ns_css_attr_pred;
 
@@ -706,6 +880,8 @@ typedef enum ns_css_pseudo {
     NS_CSS_PC_DIR,
     NS_CSS_PC_OPEN,
     NS_CSS_PC_POPOVER_OPEN,
+    NS_CSS_PC_INTEREST_SOURCE,
+    NS_CSS_PC_INTEREST_TARGET,
     NS_CSS_PC_MODAL,
     NS_CSS_PC_FULLSCREEN,
     NS_CSS_PC_HEADING,
@@ -718,6 +894,7 @@ typedef enum ns_css_pseudo {
     NS_CSS_PC_SEEKING,
     NS_CSS_PC_BUFFERING,
     NS_CSS_PC_STALLED,
+    NS_CSS_PC_ND_SLOTTED,
 } ns_css_pseudo;
 
 typedef struct ns_css_pseudo_pred {
@@ -729,6 +906,7 @@ typedef struct ns_css_pseudo_pred {
 
 typedef struct ns_css_simple {
     char *type;
+    char *type_cased;
     char *id;
     GPtrArray *classes;
     GArray    *class_lens;
@@ -738,7 +916,9 @@ typedef struct ns_css_simple {
     GPtrArray *matches_none;
     GPtrArray *has_groups;
     gboolean   never_match;
+    gboolean   known_unmatched;
     gboolean   ns_none;
+    char      *ns_uri;
 } ns_css_simple;
 
 typedef enum ns_css_comb {
@@ -760,19 +940,22 @@ typedef enum ns_css_pseudo_element {
     NS_CSS_PE_BACKDROP,
     NS_CSS_PE_PLACEHOLDER,
     NS_CSS_PE_FILE_SELECTOR_BUTTON,
+    NS_CSS_PE_PROGRESS_VALUE,
+    NS_CSS_PE_HIGHLIGHT,
 } ns_css_pseudo_element;
 
 typedef struct ns_css_selector {
-
     GPtrArray *compounds;
     GArray    *combinators;
 
     ns_css_pseudo_element pseudo_element;
+    char *highlight_name;
 
     int spec_a, spec_b, spec_c;
 
     guint32 ancestor_hashes[4];
     guint   n_ancestor_hashes;
+    guint   n_ancestor_attr_hashes;
 } ns_css_selector;
 
 GPtrArray *ns_css_parse_selector_list(const char *text);
@@ -796,12 +979,15 @@ void       ns_css_clear_defined_elements(void);
 char *ns_inline_style_get(const char *style_text, const char *prop_name);
 char *ns_inline_style_set(const char *style_text, const char *prop_name, const char *value);
 char *ns_inline_style_serialize(const char *style_text);
+const GPtrArray *ns_inline_style_names(const char *style_text);
 gboolean ns_inline_value_strip_important(char *value);
 
 typedef struct ns_css_decl {
     ns_css_prop prop;
     ns_css_value *value;
     gboolean important;
+    gboolean flow_relative;
+    gboolean quirk;
 } ns_css_decl;
 
 typedef struct ns_css_pending_decl {
@@ -820,12 +1006,14 @@ typedef struct ns_css_rule {
     GHashTable *vars;
     GHashTable *var_important;
     GArray     *pending;
+    char       *lazy_decls;
     char       *layer_name;
     char       *container_condition;
     ns_css_container_query *container_query;
     GPtrArray  *scopes;
     int         source_order;
     guint       pe_mask;
+    gboolean    starting;
 } ns_css_rule;
 
 typedef struct ns_css_import {
@@ -838,6 +1026,7 @@ typedef struct ns_css_font_face {
     char *family;
     char *src_url;
     char *unicode_range;
+    ns_font_descriptors descriptors;
 } ns_css_font_face;
 
 typedef struct ns_css_property_rule {
@@ -866,14 +1055,6 @@ void ns_css_clear_registered_properties(void);
 
 typedef struct ns_css_keyframe_stop {
     double pct;
-    double opacity;
-    gboolean has_opacity;
-    ns_css_transform transform;
-    gboolean has_transform;
-    guint8 color[4];
-    gboolean has_color;
-    guint8 bg_color[4];
-    gboolean has_bg_color;
     char *raw_props;
 } ns_css_keyframe_stop;
 
@@ -888,7 +1069,6 @@ struct ns_css_rule_index;
 typedef struct ns_css_page_rule {
     double   width, height;
     gboolean has_size;
-    gboolean landscape;
     double   margin[4];
     gboolean has_margin[4];
 } ns_css_page_rule;
@@ -906,11 +1086,14 @@ typedef struct ns_css_stylesheet {
     gboolean   has_container_units;
     gboolean   has_hover_rules;
     gboolean   has_active_rules;
+    gboolean   lazy_decls;
     gboolean   cached;
     guint      pseudo_mask;
     guint64    serial;
     char      *resolved_base;
+    const char *encoding;
     struct ns_css_rule_index *index;
+    struct ns_css_stylesheet *part_sheet;
 } ns_css_stylesheet;
 
 gboolean ns_css_stylesheet_has_container_rules(const ns_css_stylesheet *sh);
@@ -919,22 +1102,41 @@ gboolean ns_css_stylesheet_has_hover_rules(const ns_css_stylesheet *sh);
 gboolean ns_css_text_has_container_units(const char *text, gssize len);
 gboolean ns_css_stylesheet_has_active_rules(const ns_css_stylesheet *sh);
 
+typedef void (*ns_css_match_fn)(const ns_css_rule *rule, guint rule_index,
+                                const ns_css_selector *sel, gpointer data);
+void ns_css_stylesheet_each_match(const ns_css_stylesheet *sheet,
+                                  const ns_node *el, ns_css_match_fn fn,
+                                  gpointer data);
+GHashTable *ns_css_layer_ranks_new(const ns_css_stylesheet *const *sheets,
+                                   gsize n);
+int         ns_css_layer_rank(GHashTable *ranks, const char *layer_name);
+
 #define NS_CSS_IMPORT_MAX_DEPTH 8
 
 ns_css_stylesheet *ns_css_stylesheet_parse(const char *text, gssize len);
+ns_css_stylesheet *ns_css_stylesheet_parse_author(const char *text, gssize len);
+const ns_css_stylesheet *ns_css_ua_stylesheet(void);
+ns_css_stylesheet *ns_css_stylesheet_parse_detached(const char *text, gssize len);
 gboolean           ns_css_supports_declaration(const char *property,
                                                const char *value);
 gboolean           ns_css_supports_condition(const char *condition,
                                              gboolean allow_bare_declaration);
 ns_css_stylesheet *ns_css_stylesheet_from_style_element_cached(ns_node *style);
 char              *ns_css_style_element_text(ns_node *style);
-ns_css_stylesheet *ns_css_merged_styles_cached(const char *css, gssize len,
-                                               const char *base_url);
+void     ns_css_shadow_adopted_scope(ns_node *root);
+char              *ns_css_shadow_adopted_css(ns_node *root);
+guint              ns_css_stylesheet_cache_generation(void);
+typedef void (*ns_css_text_builder)(GString *out, gpointer data);
+ns_css_stylesheet *ns_css_merged_styles_cached_digest(guint64 digest, gsize len,
+                                                      const char *base_url,
+                                                      ns_css_text_builder build,
+                                                      gpointer data);
 ns_css_stylesheet *ns_css_stylesheet_parse_url_cached(const char *url,
                                                       const char *css,
                                                       gssize len);
 ns_css_stylesheet *ns_css_stylesheet_parse_import_cached(const char *url,
                                                          const char *layer_name,
+                                                         const char *encoding,
                                                          GBytes *bytes);
 void               ns_css_style_element_cache_begin(void);
 void               ns_css_stylesheet_cache_drop(void);
@@ -944,8 +1146,6 @@ void               ns_css_relayout_leave(void);
 void               ns_css_stylesheet_resolve_urls(ns_css_stylesheet *s,
                                                   const char *base_url);
 void               ns_css_stylesheet_free(ns_css_stylesheet *s);
-void               ns_css_stylesheet_force_layer(ns_css_stylesheet *s,
-                                                 const char *layer_name);
 
 typedef enum ns_display_box {
     NS_DISPLAY_BOX_NORMAL,
@@ -994,6 +1194,8 @@ typedef struct ns_style {
     ns_css_value *values[NS_CSS_PROP_COUNT];
     ns_display display;
     guint8 specified_inline;
+    guint8 clamps_lines;
+    gboolean scheme_dark;
     struct ns_style *before;
     struct ns_style *after;
     struct ns_style *first_letter;
@@ -1003,23 +1205,40 @@ typedef struct ns_style {
     struct ns_style *marker;
     struct ns_style *backdrop;
     struct ns_style *file_selector_button;
+    struct ns_style *progress_value;
+    struct ns_style *hidden_before;
+    struct ns_style *hidden_after;
     guint64 share_id;
     int   ref;
     guint32 currentcolor_bits;
+    guint32 inherited_bits;
+    guint8 animation_hint;
+    guint8 explicit_inherit;
+    guint8 env_dependent;
+    guint8 shared;
     struct ns_var_map *vars;
 } ns_style;
 
 gboolean ns_style_prop_from_currentcolor(const ns_style *s, int prop);
+gboolean ns_style_prop_inherited(const ns_style *s, int prop);
+void     ns_css_value_absolutize(ns_css_value *v, int prop, const ns_style *st);
+const ns_css_value *ns_style_text_fill_color(const ns_style *s);
 
 void   ns_style_free(ns_style *s);
+ns_style *ns_style_clone(const ns_style *src);
+ns_style *ns_style_unshare(GHashTable *styles, const void *node, ns_style *s);
+const char *ns_css_position_try_rule(const char *name);
 double ns_css_dimension_px(const ns_css_value *v, double font_size,
                            double basis);
 const ns_style *ns_css_style_before_change(const void *node);
+const ns_style *ns_css_style_starting(const void *node);
+gboolean ns_css_highlight_colors(const ns_node *el, const char *name,
+                                 const ns_css_value **background,
+                                 const ns_css_value **color);
+
+int    ns_style_line_clamp(const ns_style *s);
 
 ns_display ns_css_display_of(const ns_style *s);
-ns_display ns_css_display_from_keyword(const char *canonical);
-ns_display ns_css_display_blockified(ns_display d);
-char      *ns_css_display_serialize(ns_display d);
 
 typedef enum ns_border_image_tile {
     NS_BORDER_IMAGE_STRETCH,
@@ -1128,12 +1347,6 @@ ns_display_is_table_wrapper(ns_display d)
     return ns_display_inner_is(d, NS_DISPLAY_INNER_TABLE);
 }
 
-static inline gboolean
-ns_display_is_list_item(ns_display d)
-{
-    return d.box == NS_DISPLAY_BOX_NORMAL && d.list_item;
-}
-
 int ns_css_writing_mode(const ns_style *s);
 int ns_css_text_orientation(const ns_style *s);
 
@@ -1152,15 +1365,23 @@ ns_css_keyframes *ns_css_keyframes_resolve(const ns_css_keyframes *kf,
 void ns_css_keyframes_resolved_free(ns_css_keyframes *kf);
 
 void ns_css_append_unescaped(GString *out, const char **pp);
+gboolean ns_css_number_value(const char *text, double *out);
 
 GHashTable *ns_css_compute(ns_node                 *doc,
                            const ns_css_stylesheet *const *author_sheets,
+                           const ns_node *const    *sheet_docs,
                            gsize                     n_sheets);
 void ns_css_selector_cache_begin(void);
 void ns_css_selector_cache_end(void);
 
 void ns_css_mark_restyle_dirty(ns_node *parent);
+void ns_css_mark_text_dirty(ns_node *parent);
 void ns_css_mark_childlist_dirty(ns_node *parent, ns_node *added);
+void ns_css_mark_childlist_replaced(ns_node *parent, ns_node *added,
+                                    ns_node *const *removed, guint n_removed);
+void ns_css_mark_childlist_removed(ns_node *parent, ns_node *const *removed,
+                                  guint n_removed, ns_node *next_sibling,
+                                  ns_node *previous_sibling);
 void ns_css_mark_attr_dirty(ns_node *target, const char *name,
                             const char *old_value);
 gboolean ns_css_attr_may_affect_style(const ns_node *target, const char *name);
@@ -1172,6 +1393,7 @@ void ns_css_set_container_dims(double inline_px, double block_px);
 void ns_css_container_features_begin(void);
 gboolean ns_css_container_features_used(void);
 GHashTable *ns_css_container_map_new(void);
+gboolean ns_css_container_maps_equal(GHashTable *a, GHashTable *b);
 void ns_css_container_map_add(GHashTable *map, const void *node,
                               const char *type_kw, const char *name_kw,
                               double w, double h, gboolean vertical);
@@ -1183,36 +1405,38 @@ void ns_css_set_focus_visible_node(const ns_node *node);
 const ns_node *ns_css_set_hover_node(const ns_node *node);
 const ns_node *ns_css_set_active_node(const ns_node *node);
 const ns_node *ns_css_set_fullscreen_node(const ns_node *node);
+void ns_css_forget_node(const ns_node *node);
 
 void ns_css_mark_visited(const char *abs_url);
 void ns_css_set_doc_base(const char *base_url);
+const char *ns_css_doc_base(void);
+void ns_css_set_doc_url(const char *url);
+const char *ns_css_doc_url(void);
+const char *ns_element_inline_style(const ns_node *el);
+int           ns_css_font_face_weight(const char *val);
+ns_font_slant ns_css_font_face_slant(const char *val);
+char         *ns_css_font_face_src_url(const char *src);
 void ns_css_set_doc_language(const char *lang);
 
 const char *ns_style_keyword(const ns_style *s, ns_css_prop p);
 const char *ns_style_overflow_keyword(const ns_style *s, ns_css_prop axis);
 const char *ns_css_alignment_base(const char *keyword);
-char *ns_css_font_family_canonical(const char *text);
 char *ns_css_font_shorthand_canonical(const char *text);
-char *ns_css_image_value_canonical(const char *text);
 char *ns_css_background_position_join(const char *xs, const char *ys);
-char *ns_css_background_shorthand_serialize(const char *image, const char *position,
-                                            const char *size, const char *repeat,
-                                            const char *attachment,
-                                            const char *origin, const char *clip,
-                                            const char *color);
-char *ns_css_content_canonical(const char *text);
-ns_css_value *ns_css_value_interpolate(const ns_css_value *a, const ns_css_value *b, double t);
+ns_css_value *ns_css_value_interpolate_prop(int prop, const ns_css_value *a,
+                                            const ns_css_value *b, double t);
+ns_css_value *ns_css_value_composite(int prop, const ns_css_value *underlying,
+                                     const ns_css_value *v, gboolean accumulate);
+void          ns_css_value_clamp_animated(int prop, ns_css_value *v);
 gboolean ns_css_value_equal(const ns_css_value *a, const ns_css_value *b);
 ns_css_value *ns_css_value_dup(const ns_css_value *v);
 void ns_css_value_free(ns_css_value *v);
 GArray *ns_css_parse_declarations(const char *text);
 void ns_css_declarations_free(GArray *decls);
-gboolean ns_css_prop_affects_layout(int prop);
+gboolean ns_css_style_apply_inline_transform(ns_style *st, const char *old_text,
+                                             const char *new_text);
 void ns_css_incremental_exclude(const void *node, gboolean exclude);
-char *ns_css_unicode_range_canonical(const char *text);
 char *ns_css_container_condition_canonical(const char *cond);
-char *ns_css_container_name_canonical(const char *text);
-char *ns_css_container_shorthand_canonical(const char *text);
 double ns_css_gradient_angle(const ns_css_gradient *gr, double w, double h);
 void ns_css_gradient_radii(const ns_css_gradient *gr, double w, double h,
                            double cx, double cy, double *rx, double *ry);
@@ -1221,19 +1445,19 @@ int ns_css_used_column_count(const ns_style *s, double avail_w,
                              double *out_gap);
 
 char *ns_css_value_serialize(const ns_css_value *v);
-char *ns_css_value_serialize_specified(const ns_css_value *v);
 char *ns_css_individual_transform_serialize(const ns_css_value *v, int prop);
-char *ns_css_math_canonical(const char *value);
+char *ns_css_font_size_adjust_computed(const ns_style *s);
+double ns_css_contain_intrinsic_px(const ns_style *s, gboolean height);
+char *ns_css_contain_intrinsic_computed(const ns_style *s, int prop);
+char *ns_css_shape_computed_serialize(const ns_style *s, const ns_style *root, int prop);
 char *ns_css_tracks_computed_serialize(const ns_style *s, const ns_style *root,
                                        int prop);
-char *ns_css_transform_canonical(const char *value);
-char *ns_css_display_canonical(const char *value);
 char *ns_css_specified_canonical(const char *prop, const char *value);
-char *ns_css_time_specified(const char *value);
 char *ns_css_time_computed(const char *value);
 
 gboolean ns_css_parse_color(const char *s, guint8 *r, guint8 *g, guint8 *b,
                             guint8 *a);
+gboolean ns_css_named_color(const char *name, guint8 *r, guint8 *g, guint8 *b);
 
 G_END_DECLS
 

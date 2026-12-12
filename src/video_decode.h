@@ -1,6 +1,6 @@
 /* Nordstjernen — inline MPEG-1 video decoding (pl_mpeg).
  * Copyright 2026 Andreas Røsdal
- * SPDX-License-Identifier: LicenseRef-NSL-1.0
+ * SPDX-License-Identifier: LicenseRef-NSL-1.0 OR GPL-3.0-or-later
  */
 
 #ifndef NS_VIDEO_DECODE_H
@@ -27,11 +27,19 @@ gboolean ns_video_probe_chunk_range(const guint8 *init, gsize init_len,
                                     const guint8 *chunk, gsize chunk_len,
                                     double *out_start, double *out_end);
 gboolean ns_video_codec_available(const char *codec);
+gboolean ns_media_source_codec_yields_to_os(const char *codec);
 gboolean ns_video_player_extend(ns_video_player *player, const guint8 *bytes,
                                 gsize len);
 
 ns_texture *ns_video_player_frame_at(ns_video_player *player, double seconds,
                                      gboolean loop, gboolean *out_ended);
+void   ns_video_player_prefetch(ns_video_player *player, double until,
+                                guint max_frames);
+guint  ns_video_player_current_serial(const ns_video_player *player);
+double ns_video_player_current_time(const ns_video_player *player);
+guint  ns_video_player_take_dropped(ns_video_player *player);
+guint  ns_video_player_upcoming(const ns_video_player *player, guint index,
+                                ns_texture **out_tex, double *out_pts);
 
 
 G_END_DECLS

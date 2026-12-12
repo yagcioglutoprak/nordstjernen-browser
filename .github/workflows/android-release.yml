@@ -11,6 +11,10 @@ on:
 
 permissions:
   contents: read
+  attestations: read
+
+env:
+  NS_SAFE_BROWSING_API_KEY: ${{ secrets.NS_SAFE_BROWSING_API_KEY }}
 
 jobs:
   bundle:
@@ -25,19 +29,21 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Configure sysroot path
         run: echo "NORDSTJERNEN_ANDROID_SYSROOT=${RUNNER_TEMP}/nordstjernen-android-sysroot" >> "$GITHUB_ENV"
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v6
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: '17'
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v4
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
         with:
           packages: ''
 
@@ -52,11 +58,19 @@ jobs:
           echo "ANDROID_NDK_HOME=${ANDROID_SDK_ROOT}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v6
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
         with:
-          gradle-version: '9.8.0'
+          gradle-version: '9.9.4'
 
       - name: Fetch prebuilt dependency sysroots
+        # Release tag and SHA256SUMS hash come from android/sysroot.lock. The
+        # sysroot's build-provenance attestation is verified when present (gh needs
+        # GH_TOKEN); set NORDSTJERNEN_REQUIRE_ATTESTATION to '1' once the locked
+        # release is attested (the 2026-11-07 releases were published while
+        # Sigstore's Rekor was down) so an unattested sysroot fails the build.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NORDSTJERNEN_REQUIRE_ATTESTATION: '0'
         continue-on-error: true
         run: |
           pwsh -NoProfile -ExecutionPolicy Bypass -File android/scripts/fetch-prebuilt-deps.ps1 \
@@ -67,6 +81,8 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq meson ninja-build pkg-config
+          sh scripts/ensure-rust.sh
+          rustup target add aarch64-linux-android x86_64-linux-android
           android/scripts/build-deps.sh arm64-v8a "${ANDROID_API}"
           android/scripts/build-deps.sh x86_64 "${ANDROID_API}"
 
@@ -98,7 +114,7 @@ jobs:
         run: rm -f android/upload.jks android/keystore.properties
 
       - name: Upload AAB
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nordstjernen-android-release-aab
           path: android/app/build/outputs/bundle/release/*.aab

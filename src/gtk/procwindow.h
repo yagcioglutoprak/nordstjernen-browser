@@ -1,6 +1,6 @@
 /* Nordstjernen — GTK tabbed browser window over the out-of-process renderer.
  * Copyright 2026 Andreas Røsdal
- * SPDX-License-Identifier: LicenseRef-NSL-1.0
+ * SPDX-License-Identifier: LicenseRef-NSL-1.0 OR GPL-3.0-or-later
  */
 
 #ifndef NORDSTJERNEN_GTK_PROCWINDOW_H
@@ -8,18 +8,30 @@
 
 #include <gtk/gtk.h>
 
+#include "procview.h"
+
 G_BEGIN_DECLS
 
-/* Run the process-per-tab GTK browser (IPC renderer). Owns its own
- * GtkApplication; returns the application's exit status. When run under the
- * watchdog supervisor, session_path is where the window records its open tab
- * URLs (NULL when unsupervised), and recover requests reopening that session
- * after a crash. */
-int ns_procapp_run(const char *startup_url, const char *session_path,
-                   gboolean recover, gboolean private_mode);
+int ns_procapp_run(const char *startup_url, gboolean private_mode);
 
-/* Request a fixed initial window size instead of the maximized default. */
 void ns_procapp_set_window_size(int width, int height);
+void ns_procapp_set_chromeless(gboolean chromeless);
+
+typedef struct {
+    int         id;
+    int         window;
+    gboolean    active;
+    NsProcView *view;
+} NsProcTab;
+
+GArray     *ns_procapp_tabs(void);
+NsProcView *ns_procapp_tab_view(int id);
+int         ns_procapp_tab_id(NsProcView *view);
+int         ns_procapp_tab_new(const char *url);
+gboolean    ns_procapp_tab_close(int id);
+gboolean    ns_procapp_tab_select(int id, gboolean present);
+gboolean    ns_procapp_tab_load(int id, const char *url);
+void        ns_procapp_set_remote_status(const char *controller);
 
 G_END_DECLS
 

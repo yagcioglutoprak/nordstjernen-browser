@@ -1,19 +1,17 @@
 /* Nordstjernen — HTTP/JSON renderer server (IPC experiment, pixels in body). */
 
-#define _GNU_SOURCE
-
-#ifdef NS_HAVE_SDL
-#define SDL_MAIN_HANDLED
-#include <SDL.h>
-#ifdef main
-#undef main
-#endif
-#endif
+#define _GNU_SOURCE 1
 
 #include "ipc_http.h"
 #include "libnordstjernen.h"
+#include "config.h"
+#include "security.h"
 #include "net.h"
+#include "ext.h"
 #include "renderer_serve.h"
+#include "headless_main.h"
+#include "i18n.h"
+#include "proc_limits.h"
 #include "threaddump.h"
 
 #include <stdint.h>
@@ -42,13 +40,16 @@
 #endif
 
 #if defined(_WIN32) && defined(NS_HAVE_FONTCONFIG)
-/* Force pango's fontconfig backend and point fontconfig at the bundled
- * config, mirroring the GTK shell's startup. The GTK app sets these and the
- * renderer it spawns inherits them, but a renderer spawned by the Java
- * shell (or run standalone) would otherwise use the win32 pango backend and
- * render CJK / many scripts as tofu. Must run before any pango/font use. */
+static gpointer
+renderer_fontconfig_init_thread(gpointer unused)
+{
+    (void)unused;
+    FcInit();
+    return NULL;
+}
+
 static void
-renderer_win32_fontconfig(void)
+renderer_win32_fontconfig_env(void)
 {
     wchar_t wexe[4096];
     DWORD n = GetModuleFileNameW(NULL, wexe, 4096);
@@ -77,7 +78,28 @@ renderer_win32_fontconfig(void)
     }
     if (!g_getenv("PANGOCAIRO_BACKEND"))
         g_setenv("PANGOCAIRO_BACKEND", "fc", TRUE);
+#ifdef NS_USE_WEB_TEXT_LIB
+    if (!g_getenv("NS_PANGOCAIRO_BACKEND"))
+        g_setenv("NS_PANGOCAIRO_BACKEND", "fc", TRUE);
+#endif
+}
+
+static void
+renderer_win32_fontconfig(void)
+{
+    renderer_win32_fontconfig_env();
     FcInit();
+}
+
+static GThread *
+renderer_win32_fontconfig_start(void)
+{
+    renderer_win32_fontconfig_env();
+    GThread *t = g_thread_try_new("ns-fc-init", renderer_fontconfig_init_thread,
+                                  NULL, NULL);
+    if (!t)
+        FcInit();
+    return t;
 }
 #endif
 
@@ -125,17 +147,24 @@ renderer_selftest(const char *url)
 int
 main(int argc, char **argv)
 {
-#ifdef NS_HAVE_SDL
-    SDL_SetMainReady();
+    if (argc == 3 && strcmp(argv[1], "--selftest") == 0)
+        return renderer_selftest(argv[2]);
+    if (argc >= 2 && strcmp(argv[1], NS_PROC_HEADLESS_FLAG) == 0) {
+#if defined(_WIN32) && defined(NS_HAVE_FONTCONFIG)
+        renderer_win32_fontconfig();
 #endif
-    const char *selftest_url = g_getenv("NS_RENDER_SELFTEST");
-    if (selftest_url && *selftest_url)
-        return renderer_selftest(selftest_url);
+        argv[1] = argv[0];
+        return ns_headless_main(argc - 1, argv + 1);
+    }
+    if (ns_security_env_flag("NS_CONFIG_VIA_PARENT")) {
+        ns_config_defer_saves(TRUE);
+        ns_security_config_dir_read_only();
+    }
     if (argc < 3)
         return 2;
 
 #if defined(_WIN32) && defined(NS_HAVE_FONTCONFIG)
-    renderer_win32_fontconfig();
+    GThread *fontconfig_init = renderer_win32_fontconfig_start();
 #endif
     int max_w = atoi(argv[1]);
     int max_h = atoi(argv[2]);
@@ -152,8 +181,6 @@ main(int argc, char **argv)
     renderer_watch_parent_death();
 #endif
 
-    ns_thread_dump_install_signal("nordstjernen-renderer");
-
     int shm_mode = argc > 3 && strcmp(argv[3], "shm") == 0;
     int stdio_mode = argc > 3 && strcmp(argv[3], "stdio") == 0;
     size_t fb_size = (size_t)max_w * (size_t)max_h * 4u;
@@ -161,10 +188,6 @@ main(int argc, char **argv)
     int ctrl_r, ctrl_w;
 
     if (stdio_mode) {
-        /* Control channel over stdin/stdout (fd 0/1), pixels in the body.
-         * This is the transport used by JVM / Android clients, which can
-         * give a child only its standard streams, not an inherited fd 3
-         * or a named pipe. */
 #ifdef _WIN32
         _setmode(0, _O_BINARY);
         _setmode(1, _O_BINARY);
@@ -237,12 +260,23 @@ main(int argc, char **argv)
 #endif
     }
 
-    for (int i = 3; i < argc; i++)
-        if (strcmp(argv[i], "private") == 0) {
+    gboolean capture = FALSE;
+    for (int i = 3; i < argc; i++) {
+        if (strcmp(argv[i], "private") == 0)
             g_setenv("NS_PRIVATE", "1", TRUE);
-            break;
-        }
+        else if (strcmp(argv[i], "capture") == 0)
+            capture = TRUE;
+    }
+#ifdef __linux__
+    if (!capture)
+        ns_security_deny_capture_devices();
+#else
+    (void)capture;
+#endif
 
+    ns_config_init();
+    ns_i18n_init(argv[0]);
+    ns_browser_sandbox(argv[0]);
     if (ns_browser_init() != 0) {
         if (!shm_mode)
             free(fb);
@@ -258,7 +292,9 @@ main(int argc, char **argv)
     const char *scheme = g_getenv("NS_COLOR_SCHEME");
     if (scheme && *scheme)
         ns_browser_set_color_scheme(g_str_equal(scheme, "dark"));
-    ns_browser_sandbox(argv[0]);
+    ns_browser_set_reduced_motion(ns_security_env_flag("NS_REDUCED_MOTION"));
+    ns_ext_preload();
+    ns_thread_dump_install_signal("nordstjernen-renderer");
 
     size_t bufsz = fb_size + 65536;
     if (bufsz > 0x7fffffff) bufsz = 0x7fffffff;
@@ -272,6 +308,10 @@ main(int argc, char **argv)
 
     http_conn c;
     http_conn_init(&c, ctrl_r);
+#if defined(_WIN32) && defined(NS_HAVE_FONTCONFIG)
+    if (fontconfig_init)
+        g_thread_join(fontconfig_init);
+#endif
 
     for (;;) {
         http_head head;

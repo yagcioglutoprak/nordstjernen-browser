@@ -1,11 +1,131 @@
-nordstjernen (1.0.23-1) unstable; urgency=medium
+nordstjernen-browser (1.0.57~dev-1) UNRELEASED; urgency=medium
 
-  * New upstream release 1.0.23.
+  * Development snapshot of 1.0.57, matching the meson project version.
 
- -- Andreas Røsdal <andreas.rosdal@gmail.com>  Sat, 08 Aug 2026 19:55:00 +0200
+ -- Andreas Røsdal <andreas.rosdal@gmail.com>  Thu, 10 Dec 2026 21:30:00 +0100
 
-nordstjernen (1.0.22-1) unstable; urgency=medium
+nordstjernen-browser (1.0.56-1) UNRELEASED; urgency=medium
 
-  * Initial Debian packaging of Nordstjernen 1.0.22, targeted at non-free.
+  * New upstream release 1.0.56.
 
- -- Andreas Røsdal <andreas.rosdal@gmail.com>  Fri, 31 Jul 2026 19:46:34 +0200
+ -- Andreas Røsdal <andreas.rosdal@gmail.com>  Thu, 10 Dec 2026 12:00:00 +0100
+
+nordstjernen-browser (1.0.55-1) UNRELEASED; urgency=medium
+
+  * New upstream release 1.0.55.
+
+ -- Andreas Røsdal <andreas.rosdal@gmail.com>  Sun, 06 Dec 2026 13:00:00 +0100
+
+nordstjernen-browser (1.0.54-1) UNRELEASED; urgency=medium
+
+  * New upstream release 1.0.54.
+
+ -- Andreas Røsdal <andreas.rosdal@gmail.com>  Thu, 03 Dec 2026 20:30:00 +0100
+
+nordstjernen-browser (1.0.53-1) UNRELEASED; urgency=medium
+
+  * New upstream release 1.0.53.
+
+ -- Andreas Røsdal <andreas.rosdal@gmail.com>  Mon, 30 Nov 2026 22:00:00 +0100
+
+nordstjernen-browser (1.0.52-1) UNRELEASED; urgency=medium
+
+  * New upstream release 1.0.52.
+
+ -- Andreas Røsdal <andreas.rosdal@gmail.com>  Sat, 28 Nov 2026 18:00:00 +0100
+
+nordstjernen-browser (1.0.51-1) UNRELEASED; urgency=medium
+
+  * New upstream release 1.0.51.
+
+ -- Andreas Røsdal <andreas.rosdal@gmail.com>  Mon, 23 Nov 2026 23:00:00 +0100
+
+nordstjernen-browser (1.0.50-1) UNRELEASED; urgency=medium
+
+  * New upstream release 1.0.50.
+
+ -- Andreas Røsdal <andreas.rosdal@gmail.com>  Fri, 20 Nov 2026 23:00:00 +0100
+
+nordstjernen-browser (1.0.49-1) UNRELEASED; urgency=medium
+
+  * New upstream release 1.0.49.
+
+ -- Andreas Røsdal <andreas.rosdal@gmail.com>  Mon, 16 Nov 2026 12:00:00 +0100
+
+nordstjernen-browser (1.0.48-1) UNRELEASED; urgency=medium
+
+  * New upstream release 1.0.48.
+
+ -- Andreas Røsdal <andreas.rosdal@gmail.com>  Sun, 15 Nov 2026 21:00:00 +0100
+
+nordstjernen-browser (1.0.47-1) UNRELEASED; urgency=medium
+
+  * New upstream release 1.0.47.
+
+ -- Andreas Røsdal <andreas.rosdal@gmail.com>  Sat, 14 Nov 2026 12:00:00 +0100
+
+nordstjernen-browser (1.0.46-1) UNRELEASED; urgency=medium
+
+  * New upstream release 1.0.46.
+
+ -- Andreas Røsdal <andreas.rosdal@gmail.com>  Mon, 09 Nov 2026 12:00:00 +0100
+
+nordstjernen-browser (1.0.45-1) UNRELEASED; urgency=medium
+
+  * New upstream release 1.0.45.
+
+ -- Andreas Røsdal <andreas.rosdal@gmail.com>  Sun, 08 Nov 2026 18:31:38 +0100
+
+nordstjernen-browser (1.0.44-1) UNRELEASED; urgency=medium
+
+  * New upstream release 1.0.44.
+
+ -- Andreas Røsdal <andreas.rosdal@gmail.com>  Thu, 05 Nov 2026 19:44:05 +0100
+
+nordstjernen-browser (1.0.43-1) UNRELEASED; urgency=medium
+
+  * New upstream release 1.0.43.
+
+ -- Andreas Røsdal <andreas.rosdal@gmail.com>  Thu, 05 Nov 2026 09:00:00 +0100
+
+nordstjernen-browser (1.0.42-1) UNRELEASED; urgency=medium
+
+  * New upstream release 1.0.42.
+
+ -- Andreas Røsdal <andreas.rosdal@gmail.com>  Wed, 04 Nov 2026 20:00:00 +0100
+
+nordstjernen-browser (1.0.41-1) UNRELEASED; urgency=medium
+
+  * New upstream release 1.0.41.
+
+ -- Andreas Røsdal <andreas.rosdal@gmail.com>  Mon, 02 Nov 2026 20:00:00 +0100
+
+nordstjernen-browser (1.0.40-1) UNRELEASED; urgency=medium
+
+  * New upstream release 1.0.40.
+
+ -- Andreas Røsdal <andreas.rosdal@gmail.com>  Sun, 01 Nov 2026 20:00:00 +0100
+
+nordstjernen-browser (1.0.39-1) UNRELEASED; urgency=medium
+
+  * New upstream release 1.0.39.
+
+ -- Andreas Røsdal <andreas.rosdal@gmail.com>  Fri, 30 Oct 2026 20:00:00 +0100
+
+nordstjernen-browser (1.0.38-1) UNRELEASED; urgency=medium
+
+  * New upstream release 1.0.38.
+
+ -- Andreas Røsdal <andreas.rosdal@gmail.com>  Wed, 28 Oct 2026 12:00:00 +0100
+
+nordstjernen-browser (1.0.37-1) UNRELEASED; urgency=medium
+
+  * New upstream release 1.0.37.
+
+ -- Andreas Røsdal <andreas.rosdal@gmail.com>  Fri, 23 Oct 2026 22:38:30 +0200
+
+nordstjernen-browser (1.0.36+ds-1) unstable; urgency=medium
+
+  * Initial release.
+
+ -- Andreas Røsdal <andreas.rosdal@gmail.com>  Fri, 23 Oct 2026 19:53:44 +0000

@@ -1,6 +1,6 @@
 /* Northstar — Media Queries Level 4 parser, evaluator and serializer.
  * Copyright 2026 Andreas Røsdal
- * SPDX-License-Identifier: GPL-3.0-or-later
+ * SPDX-License-Identifier: LicenseRef-NSL-1.0 OR GPL-3.0-or-later
  */
 
 #include <glib.h>
@@ -13,17 +13,32 @@
 
 typedef enum { MQ_NO, MQ_YES, MQ_DUNNO } mq_tri;
 
-static struct { double w, h; } g_mq_stack[MQ_VIEWPORT_STACK];
-static int g_mq_stack_len;
+static __thread struct { double w, h; } g_mq_stack[MQ_VIEWPORT_STACK];
+static __thread int g_mq_stack_len;
 
 static double g_mq_device_w = 1920;
 static double g_mq_device_h = 1080;
+static double g_mq_dppx = 1.0;
 
 void
 ns_css_set_device_size(double w, double h)
 {
     if (w > 0) g_mq_device_w = w;
     if (h > 0) g_mq_device_h = h;
+}
+
+void
+ns_css_set_device_pixel_ratio(double dppx)
+{
+    if (!(dppx > 0 && isfinite(dppx)) || dppx == g_mq_dppx) return;
+    g_mq_dppx = dppx;
+    ns_css_stylesheet_cache_drop();
+}
+
+double
+ns_css_device_pixel_ratio(void)
+{
+    return g_mq_dppx;
 }
 
 void
@@ -92,7 +107,7 @@ mq_or(mq_tri a, mq_tri b)
 }
 
 typedef enum {
-    MQF_LENGTH, MQF_RATIO, MQF_RESOLUTION, MQF_INTEGER, MQF_DISCRETE,
+    MQF_LENGTH, MQF_RATIO, MQF_RESOLUTION, MQF_INTEGER, MQF_NUMBER, MQF_DISCRETE,
 } mq_feature_type;
 
 typedef struct {
@@ -137,6 +152,7 @@ static const mq_feature_def g_mq_features[] = {
     { "color-index",          MQF_INTEGER,    NULL, 0 },
     { "monochrome",           MQF_INTEGER,    NULL, 0 },
     { "grid",                 MQF_INTEGER,    NULL, 0 },
+    { "-webkit-device-pixel-ratio", MQF_NUMBER, NULL, 0 },
     { "orientation",          MQF_DISCRETE,   mqkw_orientation,  G_N_ELEMENTS(mqkw_orientation) },
     { "scan",                 MQF_DISCRETE,   mqkw_scan,         G_N_ELEMENTS(mqkw_scan) },
     { "overflow-block",       MQF_DISCRETE,   mqkw_overflow_b,   G_N_ELEMENTS(mqkw_overflow_b) },
@@ -177,7 +193,6 @@ typedef struct {
     double denom;
     char   unit[8];
     char   ident[24];
-    gboolean is_ident;
 } mq_value;
 
 typedef enum {
@@ -300,7 +315,6 @@ mq_any_value_ok(const char *p, const char *end)
         else if (c == ']') { if (--bracket < 0) return FALSE; }
         else if (c == '{') brace++;
         else if (c == '}') { if (--brace < 0) return FALSE; }
-        else if (c == ';' || c == '!') return FALSE;
         p++;
     }
     return TRUE;
@@ -478,7 +492,6 @@ mq_value_parse(const char *s, const char *e, mq_feature_type type,
         for (gsize i = 0; i < f->nkw; i++)
             if (strcmp(ident, f->kw[i]) == 0) {
                 g_strlcpy(out->ident, f->kw[i], sizeof out->ident);
-                out->is_ident = TRUE;
                 return TRUE;
             }
         return FALSE;
@@ -494,6 +507,16 @@ mq_value_parse(const char *s, const char *e, mq_feature_type type,
         if (f && g_ascii_strcasecmp(f->name, "grid") == 0 &&
             out->num != 0 && out->num != 1)
             return FALSE;
+        g_strlcpy(out->unit, "", sizeof out->unit);
+        return TRUE;
+    }
+
+    if (type == MQF_NUMBER) {
+        double v = 0;
+        const char *p = NULL;
+        if (!mq_parse_number(s, e, &v, &p) || mq_skip_ws(p, e) != e)
+            return FALSE;
+        out->num = v;
         g_strlcpy(out->unit, "", sizeof out->unit);
         return TRUE;
     }
@@ -634,8 +657,15 @@ mq_parse_feature(const char *s, const char *e)
         if (!ne || mq_skip_ws(ne, colon) != colon) return NULL;
         int minmax = 0;
         const char *base = name;
+        char webkit_base[40];
         if (g_str_has_prefix(name, "min-")) { minmax = 1; base = name + 4; }
         else if (g_str_has_prefix(name, "max-")) { minmax = 2; base = name + 4; }
+        else if (g_str_has_prefix(name, "-webkit-min-") ||
+                 g_str_has_prefix(name, "-webkit-max-")) {
+            minmax = name[9] == 'i' ? 1 : 2;
+            g_snprintf(webkit_base, sizeof webkit_base, "-webkit-%s", name + 12);
+            base = webkit_base;
+        }
         const mq_feature_def *f = mq_feature_lookup(base);
         if (!f) return NULL;
         if (minmax && (f->type == MQF_DISCRETE ||
@@ -903,10 +933,8 @@ mq_discrete_current(const mq_feature_def *f)
 }
 
 static gboolean
-mq_feature_current(const mq_feature_def *f, double *num, double *denom)
+mq_viewport_feature(const char *n, double *num)
 {
-    const char *n = f->name;
-    *denom = 1;
     if (strcmp(n, "width") == 0 || strcmp(n, "inline-size") == 0)
         *num = mq_vw();
     else if (strcmp(n, "height") == 0 || strcmp(n, "block-size") == 0)
@@ -915,14 +943,32 @@ mq_feature_current(const mq_feature_def *f, double *num, double *denom)
         *num = g_mq_device_w;
     else if (strcmp(n, "device-height") == 0)
         *num = g_mq_device_h;
-    else if (strcmp(n, "aspect-ratio") == 0) {
+    else
+        return FALSE;
+    return TRUE;
+}
+
+static gboolean
+mq_ratio_feature(const char *n, double *num, double *denom)
+{
+    if (strcmp(n, "aspect-ratio") == 0) {
         *num = mq_vw();
         *denom = mq_vh();
     } else if (strcmp(n, "device-aspect-ratio") == 0) {
         *num = g_mq_device_w;
         *denom = g_mq_device_h;
-    } else if (strcmp(n, "resolution") == 0)
-        *num = 1.0;
+    } else {
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static gboolean
+mq_display_feature(const char *n, double *num)
+{
+    if (strcmp(n, "resolution") == 0 ||
+        strcmp(n, "-webkit-device-pixel-ratio") == 0)
+        *num = g_mq_dppx;
     else if (strcmp(n, "color") == 0)
         *num = 8;
     else if (strcmp(n, "monochrome") == 0 || strcmp(n, "color-index") == 0 ||
@@ -931,6 +977,15 @@ mq_feature_current(const mq_feature_def *f, double *num, double *denom)
     else
         return FALSE;
     return TRUE;
+}
+
+static gboolean
+mq_feature_current(const mq_feature_def *f, double *num, double *denom)
+{
+    *denom = 1;
+    return mq_viewport_feature(f->name, num) ||
+           mq_ratio_feature(f->name, num, denom) ||
+           mq_display_feature(f->name, num);
 }
 
 static mq_tri
@@ -1021,12 +1076,6 @@ ns_css_set_print_media(gboolean printing)
     if (g_mq_print == !!printing) return;
     g_mq_print = !!printing;
     ns_css_stylesheet_cache_drop();
-}
-
-gboolean
-ns_css_print_media(void)
-{
-    return g_mq_print;
 }
 
 static mq_tri
@@ -1147,6 +1196,10 @@ mq_serialize_value(GString *out, const mq_value *v, mq_feature_type type)
         g_string_append_printf(out, "%gdppx", v->num);
         return;
     }
+    if (type == MQF_NUMBER) {
+        g_string_append_printf(out, "%g", v->num);
+        return;
+    }
     g_string_append_printf(out, "%gpx", v->num);
 }
 
@@ -1184,9 +1237,16 @@ mq_serialize_node(GString *out, const mq_node *n, int depth)
         if (n->nops == 0) {
             g_string_append(out, n->feature->name);
         } else if (n->plain) {
+            const char *fname = n->feature->name;
+            const char *prefix = "";
+            if (g_str_has_prefix(fname, "-webkit-") && n->minmax) {
+                prefix = "-webkit-";
+                fname += 8;
+            }
+            g_string_append(out, prefix);
             if (n->minmax == 1) g_string_append(out, "min-");
             else if (n->minmax == 2) g_string_append(out, "max-");
-            g_string_append(out, n->feature->name);
+            g_string_append(out, fname);
             g_string_append(out, ": ");
             mq_serialize_value(out, &n->v1, n->feature->type);
         } else if (n->nops == 2) {
